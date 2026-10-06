@@ -18,6 +18,9 @@ shelf.glb  : 2.6 m wide x 0.45 m deep x 4.8 m tall display wall unit. Front face
              (material led_warm, nodes "led_strip_<level>") under the front edge of the shelf
              above; node extras carry {"light": {...}} so the app can place a matching light.
              17 original collectibles, one node each ("fig_*"), translation = item floor point.
+             The app lifts the fig_* nodes out and stands them across the two collection
+             shelves itself (FIGURE_LAYOUT in lib/room/shelves.ts); SHELF_ITEMS here is
+             the arrangement for the previews.
 cabinet.glb: the same unit as a trophy cabinet: velvet back, no collectibles, 30 empty plinths
              (2 per niche). Empty nodes "spot_<level>_<niche>_<side>" mark each plinth top
              (side 0 = left, 1 = right); the app stands earned trophies there.

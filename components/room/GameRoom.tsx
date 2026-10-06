@@ -10,7 +10,7 @@ import { navigate, type Dir } from "@/lib/room/nav";
 import { RoomScene3D } from "@/lib/room/scene3d";
 import { LofiPlayer } from "@/lib/audio/lofi";
 import { CASES, DEFAULT_CASE, stepCase } from "@/lib/room/cases";
-import { FIGURES, FIGURE_BY_ID, SHELF_LEVELS, SHELF_UNITS, unitItems, type ShelfItem } from "@/lib/room/shelves";
+import { ALL_CABINET_SPOTS, FIGURES, FIGURE_BY_ID, SHELF_LEVELS, SHELF_UNITS, migrateSpotKey, unitItems, type ShelfItem } from "@/lib/room/shelves";
 import { METALS, METAL_RANK, TROPHY_BY_ID, awardsForEvent, awardsForRun, gameTiers, type TrophyDef } from "@/lib/room/trophies";
 import * as store from "@/lib/room/store";
 import { Architecture } from "./Architecture";
@@ -516,7 +516,11 @@ export function GameRoom() {
       if (ni >= 0 && ni < levelItems(unit, level).length) return focusShelfItem(unit, level, ni);
       const nu = unit + dx;
       if (nu < 0 || nu >= SHELF_UNITS.length) return;
-      focusShelfItem(nu, level, dx > 0 ? 0 : levelItems(nu, level).length - 1);
+      // Same level if the next unit shows something there, else the nearest level that does.
+      const levels = SHELF_LEVELS.map((_, l) => l).filter((l) => levelItems(nu, l).length);
+      if (!levels.length) return;
+      const nl = levels.reduce((a, b) => (Math.abs(b - level) < Math.abs(a - level) ? b : a));
+      focusShelfItem(nu, nl, dx > 0 ? 0 : levelItems(nu, nl).length - 1);
     },
     [focusShelfItem],
   );
@@ -653,8 +657,14 @@ export function GameRoom() {
     trophiesRef.current = earned;
     setTrophies(earned);
     playedRef.current = store.loadPlayed();
-    // Only earned trophies can stand in a cabinet.
-    const savedCabinet = Object.fromEntries(Object.entries(store.loadCabinet()).filter(([, id]) => !!earned[id] && TROPHY_BY_ID[id]));
+    // Only earned trophies can stand in a cabinet; placements from older layouts move with their cabinet.
+    const rawCabinet = store.loadCabinet();
+    const savedCabinet = Object.fromEntries(
+      Object.entries(rawCabinet)
+        .map(([k, id]) => [migrateSpotKey(k), id] as const)
+        .filter(([k, id]) => ALL_CABINET_SPOTS.includes(k) && !!earned[id] && TROPHY_BY_ID[id]),
+    );
+    if (Object.keys(savedCabinet).some((k) => !(k in rawCabinet))) store.saveCabinet(savedCabinet);
     cabinetRef.current = savedCabinet;
     setCabinet(savedCabinet);
     const mq = window.matchMedia("(prefers-reduced-motion: reduce)");

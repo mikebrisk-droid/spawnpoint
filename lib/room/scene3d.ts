@@ -5,7 +5,7 @@ import { mergeGeometries } from "three/addons/utils/BufferGeometryUtils.js";
 import { FloorReflection, LAYER_FLOOR, LAYER_NOREFL, type ReflectionParams } from "./reflection";
 import { GAME_BY_ID } from "../games";
 import { CASE_MOUNT, caseModelUrl } from "./cases";
-import { SHELF_R, SHELF_UNITS, cabinetSpots, unitTheta, type ShelfItem } from "./shelves";
+import { SHELF_R, SHELF_UNITS, cabinetSpots, unitItems, unitTheta, type ShelfItem } from "./shelves";
 import { METALS, TROPHY_BY_ID, TROPHY_SHAPES, type Metal } from "./trophies";
 import { RoomEnvironment } from "three/addons/environments/RoomEnvironment.js";
 import type { Camera } from "./camera";
@@ -286,6 +286,8 @@ export class RoomScene3D {
   private tierMats = new Map<Metal, THREE.MeshStandardMaterial>();
   private cabinet: Record<string, string> = {};
   private trophyGroups: THREE.Object3D[] = [];
+  private figureTpls = new Map<string, THREE.Object3D>();
+  private figureGroups: THREE.Object3D[] = [];
   private shelfKey: THREE.SpotLight;
   private shelfFocus: { unit: string; item: ShelfItem } | null = null;
   private shelfKeyAmt = 0;
@@ -412,6 +414,8 @@ export class RoomScene3D {
           if (this.disposed) return;
           const root = gltf.scene;
           for (const m of this.prepareMaterials(root)) if (!this.accentMats.includes(m)) this.accentMats.push(m);
+          // The collectibles come out of the shelf; each collection shelf stands its own set.
+          const figures = name === "shelf" ? this.extractFigures(root) : null;
           const tpl = STATIC_PROPS.has(name) ? mergeStatic(root) : root;
           if (SHELF_OCCLUDERS.has(name)) {
             // Transparent from the start (opacity 1) so fading never recompiles a program.
@@ -423,7 +427,7 @@ export class RoomScene3D {
             });
           }
           // Compile every shader variant off the main thread before the prop appears.
-          void this.warm(tpl).then(() => {
+          void Promise.all([this.warm(tpl), figures && this.warm(figures)]).then(() => {
             if (this.disposed) return;
             this.templates.set(name, tpl);
             this.placeProps();
@@ -509,6 +513,54 @@ export class RoomScene3D {
   setCabinet(map: Record<string, string>): void {
     this.cabinet = { ...map };
     this.placeTrophies();
+  }
+
+  /** Detach the fig_* nodes from the shelf model as templates at the origin; returns them for warming. */
+  private extractFigures(root: THREE.Object3D): THREE.Group {
+    const nodes: THREE.Object3D[] = [];
+    root.traverse((o) => {
+      if (o.name.startsWith("fig_") && !o.parent?.name.startsWith("fig_")) nodes.push(o);
+    });
+    const all = new THREE.Group();
+    for (const n of nodes) {
+      n.parent?.remove(n);
+      const holder = new THREE.Group();
+      const c = n.clone(true);
+      c.position.set(0, 0, 0);
+      holder.add(c);
+      const tpl = mergeStatic(holder);
+      this.figureTpls.set(n.name, tpl);
+      all.add(tpl.clone(true));
+    }
+    all.traverse((o) => o.layers.set(BACK));
+    return all;
+  }
+
+  /** Stand each collection shelf's figures in their niches, merged per material. */
+  private placeFigures(): void {
+    for (const g of this.figureGroups) g.parent?.remove(g);
+    this.figureGroups = [];
+    if (!this.figureTpls.size) return;
+    for (const u of SHELF_UNITS) {
+      if (u.kind !== "figures") continue;
+      const unit = this.units.get(u.id);
+      if (!unit) continue;
+      const group = new THREE.Group();
+      for (const it of unitItems(u)) {
+        const tpl = this.figureTpls.get(it.key);
+        if (!tpl) continue;
+        const obj = tpl.clone(true);
+        // Blender (x, y, z) → glTF (x, z, -y), in the unit's metres.
+        obj.position.set(it.x, it.z, -it.y);
+        group.add(obj);
+      }
+      if (!group.children.length) continue;
+      const merged = mergeStatic(group);
+      merged.name = "figures";
+      merged.traverse((o) => o.layers.set(BACK));
+      unit.add(merged);
+      this.figureGroups.push(merged);
+    }
   }
 
   /** Rebuild the trophies in each cabinet, merged per material (a few draw calls per cabinet). */
@@ -1045,6 +1097,7 @@ export class RoomScene3D {
       }
       if (SHELF_OCCLUDERS.has(pl.name)) this.fadeProps.push(obj);
     }
+    this.placeFigures();
     this.placeTrophies();
   }
 
