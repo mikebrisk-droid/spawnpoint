@@ -22,12 +22,19 @@ export interface ShelfUnit {
   mirror: boolean;
 }
 
-/** West → east, the order you walk them in shelf view. */
+/**
+ * West → east, the order you walk them in shelf view.
+ *
+ * A unit is 2.6 m wide on a 5 m room radius, so it spans ~32.5° of the circle
+ * at its front corners: neighbours sit 33° apart, and the collection shelves
+ * start 26° past the screens so they clear the pillars (a+4.5°). Closer
+ * spacing makes the units interpenetrate (dividers through figures).
+ */
 export const SHELF_UNITS: ShelfUnit[] = [
-  { id: "cabinet-west", kind: "cabinet", name: "West Trophy Cabinet", side: -1, offsetDeg: 30, mirror: false },
-  { id: "shelf-west", kind: "figures", name: "West Collection", side: -1, offsetDeg: 14, mirror: false },
-  { id: "shelf-east", kind: "figures", name: "East Collection", side: 1, offsetDeg: 14, mirror: true },
-  { id: "cabinet-east", kind: "cabinet", name: "East Trophy Cabinet", side: 1, offsetDeg: 30, mirror: false },
+  { id: "cabinet-west", kind: "cabinet", name: "West Trophy Cabinet", side: -1, offsetDeg: 59, mirror: false },
+  { id: "shelf-west", kind: "figures", name: "West Collection", side: -1, offsetDeg: 26, mirror: false },
+  { id: "shelf-east", kind: "figures", name: "East Collection", side: 1, offsetDeg: 26, mirror: true },
+  { id: "cabinet-east", kind: "cabinet", name: "East Trophy Cabinet", side: 1, offsetDeg: 59, mirror: false },
 ];
 
 /** Back face of each unit, × R from the room axis. */

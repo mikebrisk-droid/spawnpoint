@@ -105,11 +105,13 @@ function placements(arc: number, p: Viewport["preset"]): Placement[] {
     // Floor-standing towers in front of the pillars, beyond the screens, facing the room.
     { name: "speaker", layer: FRONT, theta: -(a + 7.5 * DEG), r: 0.8, scale: 1.12 },
     { name: "speaker", layer: FRONT, theta: a + 7.5 * DEG, r: 0.8, scale: 1.12 },
-    { name: "statue", layer: FRONT, theta: -(a + 13 * DEG), r: 0.86, scale: 0.92 },
+    // Decor in front of the shelves, placed so nothing intersects a shelf, pillar or speaker
+    // (footprints checked top-down for every preset; see SHELF_UNITS).
+    { name: "statue", layer: FRONT, theta: -(a + 20 * DEG), r: 0.76, scale: 0.92 },
     { name: "couch", layer: FRONT, x: -0.88, z: -0.5, yaw: 0.42, facing: "free" },
-    { name: "stairs", layer: FRONT, theta: a + 22 * DEG, r: 0.86, yaw: Math.PI / 2 },
-    { name: "lamp", layer: FRONT, theta: a + 24 * DEG, r: 0.84, yaw: Math.PI },
-    { name: "plant", layer: FRONT, theta: a + 12 * DEG, r: 0.9 },
+    { name: "stairs", layer: FRONT, theta: a + 87 * DEG, r: 0.86, yaw: Math.PI / 2 },
+    { name: "lamp", layer: FRONT, theta: a + 26 * DEG, r: 0.84, yaw: Math.PI },
+    { name: "plant", layer: FRONT, theta: a + 38 * DEG, r: 0.72 },
   ];
   if (p.browse) {
     // Narrow viewports: keep the floor clear around the gamer.
@@ -122,7 +124,7 @@ function placements(arc: number, p: Viewport["preset"]): Placement[] {
 const STATIC_PROPS = new Set<PropName>(["shelf", "cabinet", "statue", "console", "speaker", "pillar", "ring", "stairs", "couch", "plant", "lamp"]);
 
 /** Props standing between the room and the shelves: they fade out in shelf view. */
-const SHELF_OCCLUDERS = new Set<PropName>(["statue", "speaker", "plant", "lamp", "stairs"]);
+const SHELF_OCCLUDERS = new Set<PropName>(["statue", "speaker", "plant", "lamp", "stairs", "couch"]);
 
 /** Speaker drivers stay separate so they can move with the music. */
 const DRIVER = /(woofer_[ab]|mid)_(cone|cap)$|^subwoofer_cone$/;
@@ -254,6 +256,9 @@ export class RoomScene3D {
   private floorMesh: THREE.Mesh | null = null;
   private reduced = false;
   private lastFrame = 0;
+  private loadsTotal = 0;
+  private loadsDone = 0;
+  private progress: ((done: number, total: number) => void) | null = null;
 
   // The player's PC case, standing on a mount inside the gamer set.
   private caseTpls = new Map<string, THREE.Object3D>();
@@ -369,6 +374,20 @@ export class RoomScene3D {
     }
   }
 
+  /** Model loading progress (loaded and shader-warmed, or failed), for the loading splash. */
+  onLoadProgress(cb: ((done: number, total: number) => void) | null): void {
+    this.progress = cb;
+  }
+
+  private loadStarted(): void {
+    this.loadsTotal++;
+  }
+
+  private loadFinished(): void {
+    this.loadsDone++;
+    if (!this.disposed) this.progress?.(this.loadsDone, this.loadsTotal);
+  }
+
   /** Start feeding the reflection from the engine's preview atlas. */
   setAtlas(atlas: HTMLCanvasElement): void {
     this.reflection.setAtlas(atlas);
@@ -386,6 +405,7 @@ export class RoomScene3D {
   load(base = "/models"): void {
     const names: PropName[] = ["gamer", "couch", "stairs", "pillar", "ring", "console", "speaker", "lamp", "plant", "shelf", "cabinet", "statue"];
     for (const name of names) {
+      this.loadStarted();
       this.loader.load(
         `${base}/${name}.glb`,
         (gltf) => {
@@ -407,11 +427,13 @@ export class RoomScene3D {
             if (this.disposed) return;
             this.templates.set(name, tpl);
             this.placeProps();
+            this.loadFinished();
           });
         },
         undefined,
         () => {
           /* model not built yet — the room works without it */
+          this.loadFinished();
         },
       );
     }
@@ -422,13 +444,14 @@ export class RoomScene3D {
 
   /** One model per design; metal materials per tier with a small studio reflection so they read as metal. */
   private loadTrophies(base: string): void {
+    this.loadStarted();
     this.loader.load(
       `${base}/trophies.glb`,
       (gltf) => {
         if (this.disposed) return;
         this.prepareMaterials(gltf.scene);
         const metal = findMaterial(gltf.scene, "trophy_metal");
-        if (!metal) return;
+        if (!metal) return this.loadFinished();
         const pm = new THREE.PMREMGenerator(this.back);
         const env = pm.fromScene(new RoomEnvironment(), 0.04).texture;
         pm.dispose();
@@ -455,11 +478,13 @@ export class RoomScene3D {
         void this.warm(warmGroup, true).then(() => {
           if (this.disposed) return;
           this.placeTrophies();
+          this.loadFinished();
         });
       },
       undefined,
       () => {
         /* trophies not built yet */
+        this.loadFinished();
       },
     );
   }
@@ -669,6 +694,7 @@ export class RoomScene3D {
   private loadCase(id: string): void {
     if (this.caseTpls.has(id) || this.caseLoading.has(id)) return;
     this.caseLoading.add(id);
+    this.loadStarted();
     this.loader.load(
       caseModelUrl(id),
       (gltf) => {
@@ -682,10 +708,14 @@ export class RoomScene3D {
           this.caseBoxes.set(id, new THREE.Box3().setFromObject(tpl));
           this.caseAccents.set(id, accents);
           if (id === this.caseId) this.swapCase();
+          this.loadFinished();
         });
       },
       undefined,
-      () => this.caseLoading.delete(id),
+      () => {
+        this.caseLoading.delete(id);
+        this.loadFinished();
+      },
     );
   }
 
@@ -947,16 +977,14 @@ export class RoomScene3D {
     }
 
     // Warm practicals for the display shelves.
-    for (const s of [-1, 1]) {
-      for (const off of [14, 30]) {
-        const th = s * (arc + off * DEG);
-        const pl = new THREE.PointLight(0xffb070, 0, R * 0.5, 2);
-        const rr = R * 0.9;
-        pl.position.set(rr * Math.sin(th), floor + 0.55 * R, -rr * Math.cos(th));
-        pl.layers.enableAll();
-        this.scene.add(pl);
-        this.shelfLights.push(pl);
-      }
+    for (const u of SHELF_UNITS) {
+      const th = unitTheta(u, arc);
+      const pl = new THREE.PointLight(0xffb070, 0, R * 0.5, 2);
+      const rr = R * 0.9;
+      pl.position.set(rr * Math.sin(th), floor + 0.55 * R, -rr * Math.cos(th));
+      pl.layers.enableAll();
+      this.scene.add(pl);
+      this.shelfLights.push(pl);
     }
 
     // Rim light for the gamer, from the middle of the wall.

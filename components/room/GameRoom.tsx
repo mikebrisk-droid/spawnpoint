@@ -20,6 +20,7 @@ import { GameStage } from "./GameStage";
 import { Hud, type InputMode, type ProfileStats } from "./Hud";
 import { RigPicker } from "./RigPicker";
 import { ShelfView, type ShelfFocusInfo } from "./ShelfView";
+import { Splash, type SplashState } from "./Splash";
 import { TrophyBook } from "./TrophyBook";
 import { TrophyToast } from "./TrophyToast";
 import { SearchOverlay } from "./SearchOverlay";
@@ -120,6 +121,8 @@ export function GameRoom() {
   const [webgl, setWebgl] = useState<boolean | null>(null);
   const [musicOn, setMusicOn] = useState(false);
   const [caseId, setCaseId] = useState(DEFAULT_CASE);
+  const [splash, setSplash] = useState<SplashState>("loading");
+  const [loadProgress, setLoadProgress] = useState(0);
   const [trophies, setTrophies] = useState<Record<string, number>>({});
   const [cabinet, setCabinet] = useState<Record<string, string>>({});
   const [trophyQueue, setTrophyQueue] = useState<string[]>([]);
@@ -711,6 +714,32 @@ export function GameRoom() {
       (window as unknown as { __Lofi?: typeof LofiPlayer }).__Lofi = LofiPlayer;
     }
 
+    // Loading splash: hold the intro at its first frame until the room's models are in
+    // (or a time limit), then let the logo fly in and dissolve as the wall powers on.
+    engine.holdIntro(true);
+    const splashAt = performance.now();
+    const splashTimers: number[] = [];
+    let splashDone = false;
+    const leaveSplash = () => {
+      if (splashDone) return;
+      splashDone = true;
+      const wait = Math.max(0, 1300 - (performance.now() - splashAt));
+      splashTimers.push(
+        window.setTimeout(() => {
+          setSplash("leaving");
+          splashTimers.push(window.setTimeout(() => engine.holdIntro(false), 120));
+          splashTimers.push(window.setTimeout(() => setSplash("gone"), 1200));
+        }, wait),
+      );
+    };
+    if (gl) {
+      gl.onLoadProgress((done, total) => {
+        setLoadProgress(total ? done / total : 1);
+        if (done >= total) leaveSplash();
+      });
+    } else leaveSplash();
+    splashTimers.push(window.setTimeout(leaveSplash, 9000));
+
     if (gl) {
       // WebGL draws the planar floor reflection from the engine's preview atlas.
       gl.setAtlas(engine.useGlReflection());
@@ -721,6 +750,8 @@ export function GameRoom() {
     }
 
     return () => {
+      splashTimers.forEach(clearTimeout);
+      gl?.onLoadProgress(null);
       engine.destroy();
       engineRef.current = null;
       gl?.dispose();
@@ -1619,6 +1650,8 @@ export function GameRoom() {
         />
 
         <TrophyToast queue={trophyQueue} onShown={shiftTrophyQueue} />
+
+        <Splash state={splash} progress={loadProgress} />
 
         <div className="cursor" ref={cursorRef} data-state={cursorState} aria-hidden="true">
           <span className="cursor__ring" />

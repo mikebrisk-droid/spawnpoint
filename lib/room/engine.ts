@@ -148,6 +148,8 @@ export class RoomEngine {
   private time = 0;
   private introAt = 0;
   private introEnd = 2.6;
+  /** The loading splash is up: keep the intro (power-on, camera dolly) at its first frame. */
+  private introHeld = false;
   private focusId: string | null = null;
   private focusGentle = false;
   private matches: Set<string> | null = null;
@@ -441,7 +443,9 @@ export class RoomEngine {
   private maxBrowseYaw(): number {
     if (!this.vp || !this.vp.preset.browse) return 0;
     const halfFov = Math.atan(this.vp.W / 2 / this.vp.F);
-    return Math.max(0, (this.vp.preset.arc * DEG) - halfFov * 0.82);
+    // Far enough to look at the collection shelves beyond the end of the screen wall.
+    const shelves = Math.min(...SHELF_UNITS.map((u) => u.offsetDeg));
+    return Math.max(0, (this.vp.preset.arc + shelves) * DEG - halfFov * 0.35);
   }
 
   beginDrag(): void {
@@ -476,9 +480,14 @@ export class RoomEngine {
     this.browseVel = 0;
   }
 
+  /** Hold the intro at its first frame while the loading splash is up. */
+  holdIntro(on: boolean): void {
+    this.introHeld = on;
+  }
+
   /** Jump to the end of the power-on intro (any input during the intro). */
   skipIntro(): void {
-    if (this.phase !== "intro") return;
+    if (this.phase !== "intro" || this.introHeld) return;
     this.introAt = Math.max(this.introAt, this.introEnd - 0.45);
     for (const s of this.screens) s.powerAt = Math.min(s.powerAt, this.introAt - 0.4);
   }
@@ -706,7 +715,7 @@ export class RoomEngine {
     this.time += dt;
     if (this.phase === "playing") return;
 
-    if (this.phase === "intro") {
+    if (this.phase === "intro" && !this.introHeld) {
       this.introAt += dt;
       if (this.introAt >= this.introEnd) {
         this.phase = "room";
@@ -751,6 +760,10 @@ export class RoomEngine {
     if (tr) return; // the transition drives the camera directly
     if (this.phase === "rig" || this.phase === "shelf") {
       this.updateViewCamera(dt);
+      return;
+    }
+    if (this.introHeld) {
+      this.applyStage();
       return;
     }
     this.viewAmt = 0;
