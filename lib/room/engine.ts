@@ -1073,15 +1073,30 @@ export class RoomEngine {
     ctx.imageSmoothingEnabled = true;
     for (const s of this.screens) {
       if (!s.visible) continue;
-      const b = this.brightness(s);
+      // The focused screen's glow swells only a little: the lift already brightens it on the wall.
+      const b = s.power * (1 - s.dim) * (1 + 0.2 * s.lift);
       if (b < 0.02) continue;
-      const grow = 0.06 + 0.22 * s.lift;
+      const grow = 0.06 + 0.08 * s.lift;
       const w = (s.x1 - s.x0) * k;
       const h = (s.y1 - s.y0) * k;
       ctx.globalAlpha = clamp(b * 0.62, 0, 1);
       ctx.drawImage(s.canvas, s.x0 * k - w * grow, s.y0 * k - h * grow, w * (1 + grow * 2), h * (1 + grow * 2));
     }
     ctx.globalAlpha = 1;
+    // Keep it off the ceiling: fade out whatever spills above the top row (the CSS blur still leaves a soft edge).
+    ctx.globalCompositeOperation = "destination-out";
+    for (const s of this.screens) {
+      if (!s.visible || s.slot.row !== 0) continue;
+      const w = (s.x1 - s.x0) * k;
+      const h = (s.y1 - s.y0) * k;
+      const top = s.y0 * k;
+      const fade = ctx.createLinearGradient(0, top - h * 0.25, 0, top + h * 0.04);
+      fade.addColorStop(0, "#000");
+      fade.addColorStop(1, "rgba(0, 0, 0, 0)");
+      ctx.fillStyle = fade;
+      ctx.fillRect(s.x0 * k - w * 0.04, 0, w * 1.08, top + h * 0.04);
+    }
+    ctx.globalCompositeOperation = "source-over";
   }
 
   private renderReflection(): void {
