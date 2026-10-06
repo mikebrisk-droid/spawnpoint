@@ -135,6 +135,7 @@ interface MoodLight {
   light: THREE.Color;
   strip: THREE.Color;
   sky: THREE.Color;
+  rgb: THREE.Color;
   level: number;
   bulb: number;
 }
@@ -144,9 +145,13 @@ const moodLight = (m: Mood): MoodLight => ({
   light: new THREE.Color(m.light),
   strip: new THREE.Color(m.strip),
   sky: new THREE.Color(m.sky),
+  rgb: new THREE.Color(m.rgb),
   level: m.level ?? 1,
   bulb: m.bulb ?? 1,
 });
+
+/** The house strip color: the ceiling ring's LEDs are tinted by the mood's strip relative to it. */
+const HOUSE_STRIP = new THREE.Color(MOODS[0].strip);
 
 /** Speaker drivers stay separate so they can move with the music. */
 const DRIVER = /(woofer_[ab]|mid)_(cone|cap)$|^subwoofer_cone$/;
@@ -321,6 +326,7 @@ export class RoomScene3D {
   private hemi: THREE.HemisphereLight;
   private lampLight: THREE.PointLight;
   private glowMats: { mat: THREE.MeshStandardMaterial; base: number }[] = [];
+  private ringMats: { mat: THREE.MeshStandardMaterial; emissive: THREE.Color; color: THREE.Color; base: number }[] = [];
   private lampMat: THREE.MeshStandardMaterial | null = null;
   private stripMat: THREE.MeshBasicMaterial | null = null;
   /** The globe in the lamp model's own space, and the placed lamp. */
@@ -459,6 +465,7 @@ export class RoomScene3D {
           const root = gltf.scene;
           for (const m of this.prepareMaterials(root)) if (!this.accentMats.includes(m)) this.accentMats.push(m);
           if (GLOW_PROPS.has(name)) this.collectGlow(root, name);
+          if (name === "ring") this.collectRing(root);
           // The collectibles come out of the shelf; each collection shelf stands its own set.
           const figures = name === "shelf" ? this.extractFigures(root) : null;
           const tpl = STATIC_PROPS.has(name) ? mergeStatic(root) : root;
@@ -766,7 +773,10 @@ export class RoomScene3D {
   /** Recolor the room's practical lights (eased unless `animate` is false). */
   setMood(mood: Mood, animate = true): void {
     this.moodTo = moodLight(mood);
-    if (!animate || this.reduced) this.moodNow = moodLight(mood);
+    if (!animate || this.reduced) {
+      this.moodNow = moodLight(mood);
+      this.accent.copy(this.moodTo.rgb);
+    }
   }
 
   /** The invisible button laid over the lamp globe (click to change the mood). */
@@ -795,6 +805,15 @@ export class RoomScene3D {
     }
   }
 
+  /** The ceiling ring's white LEDs, with their built colors (the mood tints relative to these). */
+  private collectRing(root: THREE.Object3D): void {
+    root.traverse((o) => {
+      const mat = (o as THREE.Mesh).material as THREE.MeshStandardMaterial | undefined;
+      if (!mat || Array.isArray(mat) || !mat.name.startsWith("led_white") || this.ringMats.some((r) => r.mat === mat)) return;
+      this.ringMats.push({ mat, emissive: mat.emissive.clone(), color: mat.color.clone(), base: mat.emissiveIntensity });
+    });
+  }
+
   /** Ease toward the mood and push it into the materials (the lights follow in render). */
   private updateMood(dt: number): void {
     const k = this.lastFrame ? 1 - Math.exp(-dt * 4) : 1;
@@ -814,6 +833,12 @@ export class RoomScene3D {
       mat.emissiveIntensity = base * a.level * a.bulb * boost;
     }
     this.stripMat?.color.copy(a.strip);
+    const tint = this.tmp.setRGB(a.strip.r / HOUSE_STRIP.r, a.strip.g / HOUSE_STRIP.g, a.strip.b / HOUSE_STRIP.b);
+    for (const r of this.ringMats) {
+      r.mat.emissive.copy(r.emissive).multiply(tint);
+      r.mat.color.copy(r.color).multiply(tint);
+      r.mat.emissiveIntensity = r.base * a.bulb;
+    }
     this.hemi.color.copy(a.sky);
   }
 
@@ -1322,8 +1347,10 @@ export class RoomScene3D {
     this.lampLight.color.copy(mood.light);
     this.lampLight.intensity = this.lampObj ? 4e4 * mood.level * (1 + 0.3 * this.lampHoverAmt) * (1 - info.shelf) * (vp.R / 600) ** 2 : 0;
 
-    // Accent: rim light on the gamer and the PC's RGB strip follow the focused game.
-    this.target.set(info.focusId ? GAME_BY_ID[info.focusId]?.accent ?? "#8fa2ff" : "#8fa2ff");
+    // Accent: rim light on the gamer and the PC's RGB strip follow the focused game, and the mood at rest.
+    const game = info.focusId ? GAME_BY_ID[info.focusId] : undefined;
+    if (game) this.target.set(game.accent);
+    else this.target.copy(this.moodTo.rgb);
     this.accent.lerp(this.target, 0.08);
     this.rim.color.copy(this.accent);
     this.rim.intensity = (info.focusId ? 26 : 12) * avg;
