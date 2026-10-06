@@ -853,6 +853,11 @@ def build_speaker(P):
     _driver("speaker_mid", 0.07, (0, yf, 0.9), P)
     _driver("speaker_woofer_a", 0.105, (0, yf, 0.66), P)
     _driver("speaker_woofer_b", 0.105, (0, yf, 0.38), P)
+    # light strips down both edges of the baffle, clear of the woofer bezels; material `led_mood`
+    # is recolored live by the app to the lighting mood
+    mood = lib.mat("led_mood", (1.0, 0.72, 0.45), emission=(1.0, 0.68, 0.4), strength=6.0)
+    for sx in (-1, 1):
+        rbox(f"speaker_light_{sx}", (0.008, 0.006, 1.1), (sx * 0.137, -D / 2 - 0.016, 0.66), mood, r=0.003, k=1)
     # port slot + logo dot
     rbox("speaker_port", (0.18, 0.01, 0.026), (0, yf - 0.001, 0.17), P["matte_black"], r=0.008, k=2)
     cyl("speaker_logo", 0.006, 0.004, (0, yf - 0.002, 0.12), P["led_white"], verts=16, rot=(rad(90), 0, 0))

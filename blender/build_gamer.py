@@ -19,7 +19,8 @@ preview views.
 Exported nodes (children of the root `gamer`): rug, chair_base, chair (origin
 at the seat swivel), gamer_body, gamer_head (origin at the neck pivot, for idle
 motion), subwoofer, subwoofer_cone, cable. Material `led_accent` is used by the
-headset ear-cup rings.
+headset ear-cup rings; `led_mood` by the light strip around the back of the
+backrest, recolored live by the app to the lighting mood (the lamp's color).
 """
 
 import math
@@ -242,6 +243,7 @@ M = dict(P)
 M["led_accent"] = lib.mat("led_accent", (0.3, 0.75, 1.0), emission=(0.25, 0.7, 1.0), strength=9.0)
 M["stitch"] = lib.mat("chair_stitch", (0.34, 0.17, 0.06), rough=0.6)
 M["piping"] = lib.mat("chair_piping", (0.045, 0.042, 0.045), rough=0.22, coat=0.6)
+M["led_mood"] = lib.mat("led_mood", (1.0, 0.72, 0.45), emission=(1.0, 0.68, 0.4), strength=6.0)
 M["sneaker"] = lib.mat("sneaker", (0.02, 0.02, 0.022), rough=0.55)
 M["sole"] = lib.mat("sneaker_sole", (0.32, 0.32, 0.33), rough=0.7)
 M["pants"] = lib.mat("pants", (0.013, 0.013, 0.016), rough=0.85, sheen=0.4)
@@ -319,7 +321,7 @@ for sx, tag in ((-1, "L"), (1, "R")):
     seam = [bp(s, sx * (back_w(s) - 0.098), BACK_B + back_bend(s) * 0.3 + 0.004) for s in ss[1:-1]]
     chair(tube(f"chair_seam_{tag}", seam, 0.0022, M["stitch"], res=5, bevel_res=1))
 
-# --- rear piping + stitch outline (the side the viewer sees)
+# --- rear piping + a light strip inside it (the side the viewer sees)
 def rear_outline(inset, lift, s0=0.06, s1=BACK_TOP - 0.012, n=16):
     pts = []
     for i in range(n + 1):  # up the right side
@@ -340,7 +342,8 @@ def rear_outline(inset, lift, s0=0.06, s1=BACK_TOP - 0.012, n=16):
 
 
 chair(tube("chair_piping", rear_outline(0.016, 0.002), 0.0045, M["piping"], cyclic=True, res=2, bevel_res=1))
-chair(tube("chair_rear_stitch", rear_outline(0.042, 0.0005), 0.0018, M["stitch"], cyclic=True, res=2, bevel_res=0))
+# Sits half-sunk in the leather like a channel strip; thick enough to read from the room camera.
+chair(tube("chair_rear_light", rear_outline(0.042, 0.0015), 0.0045, M["led_mood"], cyclic=True, res=2, bevel_res=1))
 
 # --- headrest + lumbar pillows with straps around the backrest
 def pillow(name, s, half_w, half_h, half_d, d, subdiv=1):

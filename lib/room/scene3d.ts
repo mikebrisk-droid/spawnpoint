@@ -127,7 +127,7 @@ const STATIC_PROPS = new Set<PropName>(["shelf", "cabinet", "statue", "console",
 /** Props standing between the room and the shelves: they fade out in shelf view. */
 const SHELF_OCCLUDERS = new Set<PropName>(["statue", "speaker", "plant", "lamp", "stairs", "couch"]);
 
-/** Props whose warm LEDs ("led_warm") follow the lighting mood. */
+/** Props whose warm LEDs ("led_warm") follow the lighting mood; "led_mood" (chair and speaker strips) does in any model. */
 const GLOW_PROPS = new Set<PropName>(["shelf", "cabinet", "pillar", "lamp"]);
 
 interface MoodLight {
@@ -464,7 +464,7 @@ export class RoomScene3D {
           if (this.disposed) return;
           const root = gltf.scene;
           for (const m of this.prepareMaterials(root)) if (!this.accentMats.includes(m)) this.accentMats.push(m);
-          if (GLOW_PROPS.has(name)) this.collectGlow(root, name);
+          this.collectGlow(root, name);
           if (name === "ring") this.collectRing(root);
           // The collectibles come out of the shelf; each collection shelf stands its own set.
           const figures = name === "shelf" ? this.extractFigures(root) : null;
@@ -790,11 +790,13 @@ export class RoomScene3D {
     this.lampHover = on;
   }
 
-  /** Warm LED materials of a loaded prop, and for the lamp, where its globe hangs. */
+  /** Mood-following LED materials of a loaded prop, and for the lamp, where its globe hangs. */
   private collectGlow(root: THREE.Object3D, name: PropName): void {
+    const warm = GLOW_PROPS.has(name);
     root.traverse((o) => {
       const mat = (o as THREE.Mesh).material as THREE.MeshStandardMaterial | undefined;
-      if (!mat || Array.isArray(mat) || mat.name !== "led_warm" || this.glowMats.some((g) => g.mat === mat)) return;
+      if (!mat || Array.isArray(mat) || this.glowMats.some((g) => g.mat === mat)) return;
+      if (mat.name !== "led_mood" && !(warm && mat.name === "led_warm")) return;
       this.glowMats.push({ mat, base: mat.emissiveIntensity });
       if (name === "lamp") this.lampMat = mat;
     });

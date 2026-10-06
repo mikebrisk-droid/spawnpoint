@@ -49,7 +49,8 @@ write a `build_<id>` function, register it in `CASES` there and in
 - Materials: Principled BSDF only, from `palette()` where possible. Near-black
   base colors (the room is dark), roughness/metal carry the look.
   Emissive parts use the `led_*` materials. A material named exactly
-  **`led_accent`** is recolored live by the app to the focused game's color.
+  **`led_accent`** is recolored live by the app to the focused game's color;
+  one named **`led_mood`** follows the lighting mood (the floor lamp's color).
 - No image textures. Geometry detail and material variety only.
 - Budgets: see each brief. Keep GLBs under ~1.5 MB.
 - Name objects meaningfully (they become glTF nodes).
