@@ -2,8 +2,9 @@
 
 import { AnimatePresence, motion } from "framer-motion";
 import Link from "next/link";
+import { TRACK_NAMES } from "@/lib/audio/lofi";
 import { FILTERS, type FilterId } from "@/lib/games";
-import { ClockIcon, DiceIcon, FilterIcon, GamepadIcon, HeartIcon, LogoMark, SearchIcon, SoundIcon, TrophyIcon, UserIcon } from "./icons";
+import { BackIcon, ClockIcon, DiceIcon, FilterIcon, GamepadIcon, HeartIcon, LogoMark, NextIcon, SearchIcon, SoundIcon, TrophyIcon, UserIcon } from "./icons";
 
 export type InputMode = "mouse" | "keyboard" | "gamepad" | "touch";
 
@@ -35,6 +36,10 @@ interface Props {
   onToggleMute: () => void;
   musicOn: boolean;
   onToggleMusic: () => void;
+  /** Title of the lo-fi song playing; null before the first one is cued. */
+  track: string | null;
+  onPrevSong: () => void;
+  onNextSong: () => void;
   /** Trophies are shown in the WebGL cabinets; hidden without WebGL. */
   trophiesAvailable: boolean;
   /** Earned trophies not yet on a plinth. */
@@ -247,6 +252,45 @@ export function Hud(p: Props) {
           <Hints mode={p.inputMode} />
         </div>
         <div className="hud-actions">
+          <AnimatePresence>
+            {p.musicOn && p.track && (
+              <motion.div
+                className="deck"
+                role="group"
+                aria-label="Lo-fi song"
+                initial={{ opacity: 0, x: 8 }}
+                animate={{ opacity: 1, x: 0 }}
+                exit={{ opacity: 0, x: 6, transition: { duration: 0.18 } }}
+                transition={{ duration: 0.35, ease }}
+              >
+                <button type="button" className="deck__skip" onClick={p.onPrevSong} aria-label="Previous song" data-cursor="ui">
+                  <BackIcon width={13} height={13} />
+                </button>
+                {/* Every title is laid out invisibly in one cell, so the width never jumps between songs. */}
+                <span className="deck__title" aria-live="polite">
+                  {TRACK_NAMES.map((n) => (
+                    <span key={n} className="deck__sizer" aria-hidden="true">
+                      {n}
+                    </span>
+                  ))}
+                  <AnimatePresence initial={false}>
+                    <motion.span
+                      key={p.track}
+                      initial={{ opacity: 0, y: 6 }}
+                      animate={{ opacity: 1, y: 0 }}
+                      exit={{ opacity: 0, y: -6 }}
+                      transition={{ duration: 0.3, ease }}
+                    >
+                      {p.track}
+                    </motion.span>
+                  </AnimatePresence>
+                </span>
+                <button type="button" className="deck__skip" onClick={p.onNextSong} aria-label="Next song" title="Next song (N)" data-cursor="ui">
+                  <NextIcon width={13} height={13} />
+                </button>
+              </motion.div>
+            )}
+          </AnimatePresence>
           <button
             type="button"
             className="music"
@@ -263,7 +307,7 @@ export function Hud(p: Props) {
             </span>
             <span>Lo-fi</span>
           </button>
-          <button type="button" className="random" onClick={p.onRandom} data-cursor="ui">
+          <button type="button" className="random" onClick={p.onRandom} aria-label="Random game" data-cursor="ui">
             <DiceIcon width={14} height={14} />
             <span>Random Game</span>
           </button>

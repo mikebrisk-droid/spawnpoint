@@ -120,6 +120,7 @@ export function GameRoom() {
   const [bestTick, setBestTick] = useState(0);
   const [webgl, setWebgl] = useState<boolean | null>(null);
   const [musicOn, setMusicOn] = useState(false);
+  const [track, setTrack] = useState<string | null>(null);
   const [caseId, setCaseId] = useState(DEFAULT_CASE);
   const [splash, setSplash] = useState<SplashState>("loading");
   const [loadProgress, setLoadProgress] = useState(0);
@@ -262,8 +263,18 @@ export function GameRoom() {
 
   // ------------------------------------------------------------ lo-fi
   const lofi = useCallback(() => {
-    if (!lofiRef.current) lofiRef.current = new LofiPlayer({ volume: 0.55 });
+    if (!lofiRef.current) {
+      lofiRef.current = new LofiPlayer({ volume: 0.55 });
+      lofiRef.current.onTrack(setTrack);
+    }
     return lofiRef.current;
+  }, []);
+
+  const skipSong = useCallback((dir: 1 | -1) => {
+    const p = lofiRef.current;
+    if (!p?.playing) return;
+    if (dir > 0) p.next();
+    else p.prev();
   }, []);
 
   const toggleMusic = useCallback(() => {
@@ -1095,6 +1106,10 @@ export function GameRoom() {
         case "T":
           openTrophies();
           return;
+        case "n":
+        case "N":
+          skipSong(1);
+          return;
         case "[":
         case "]": {
           const i = FILTERS.findIndex((f) => f.id === filter);
@@ -1107,7 +1122,7 @@ export function GameRoom() {
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [applyFocus, chooseFilter, closeRig, closeSearch, closeShelfView, exitGame, filter, filtersOpen, launch, levelShelf, move, openRig, openSearch, openTrophies, pickCase, placeTrophy, profileOpen, random, removeTrophy, stepRig, stepShelf, toggleFavorite, toggleTray, touchInput]);
+  }, [applyFocus, chooseFilter, closeRig, closeSearch, closeShelfView, exitGame, filter, filtersOpen, launch, levelShelf, move, openRig, openSearch, openTrophies, pickCase, placeTrophy, profileOpen, random, removeTrophy, skipSong, stepRig, stepShelf, toggleFavorite, toggleTray, touchInput]);
 
   // ------------------------------------------------------------ gamepad
   useEffect(() => {
@@ -1568,6 +1583,9 @@ export function GameRoom() {
           onToggleMute={toggleMute}
           musicOn={musicOn}
           onToggleMusic={toggleMusic}
+          track={track}
+          onPrevSong={() => skipSong(-1)}
+          onNextSong={() => skipSong(1)}
           trophiesAvailable={webgl === true}
           trophyBadge={unplaced.length}
           onTrophies={openTrophies}

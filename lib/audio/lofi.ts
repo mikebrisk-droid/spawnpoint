@@ -2,21 +2,47 @@
  * "Spawnpoint After Hours": an original lo-fi soundtrack synthesized live
  * with Web Audio. No samples, no files.
  *
- * A shuffled record of three songs (F major 78, C minor 74, Ab major 82),
- * each pass slightly transposed and re-tempoed: FM suitcase Rhodes, round sub
- * bass, a swung boom-bap kit, a muted pulse "cartridge" lead, vinyl crackle,
- * tape wow/flutter, room reverb and a dotted-8th ping-pong echo.
+ * A shuffled record of eight songs, each pass slightly transposed and
+ * re-tempoed. Every song has its own feel: a groove (boom-bap, half-time,
+ * side-stick or a bouncing clap), keys (FM suitcase Rhodes, dusty piano or a
+ * tape pad), a lead (muted pulse "cartridge", flute or bell), sub or walking
+ * bass, and how dusty it sounds. Shared by all: vinyl crackle, tape
+ * wow/flutter, room reverb and a dotted-8th ping-pong echo.
  *
  * Scheduling is bar-based with a short lookahead on AudioContext.currentTime,
  * so timing is sample accurate. Pausing (duck to 0, hidden tab) suspends the
- * context, so the record simply resumes where it was.
+ * context, so the record simply resumes where it was. Skipping fades out the
+ * notes already scheduled and drops the needle on the next song.
  */
 
 type Chord = { v: number[]; b: number };
 type Bar = Chord[];
+
+/** How the band plays a song. */
+interface Feel {
+  /** Base swing (0.5 = straight); each pass adds up to 0.04. */
+  swing: number;
+  groove: "boom" | "half" | "rim" | "bounce";
+  keys: "rhodes" | "piano" | "pad";
+  lead: "chip" | "flute" | "bell";
+  bass: "sub" | "walk";
+  /** keys: the chords alone, then a side-stick count-in. drums: the beat first. filter: the band behind a closed low-pass. */
+  intro: "keys" | "drums" | "filter";
+  /** Master low-pass in Hz. */
+  tone: number;
+  /** Tape wow depth, crackle level and reverb return, relative to the house mix. */
+  wow: number;
+  dust: number;
+  space: number;
+}
+
+const FEEL: Feel = { swing: 0.56, groove: "boom", keys: "rhodes", lead: "chip", bass: "sub", intro: "keys", tone: 7800, wow: 1, dust: 1, space: 1 };
+
 interface Song {
   name: string;
   bpm: number;
+  /** Anything left out comes from FEEL. */
+  feel?: Partial<Feel>;
   scale: number[];
   A: Bar[];
   B: Bar[];
@@ -28,6 +54,7 @@ const c = (v: number[], b: number): Chord => ({ v, b });
 
 const SONGS: Song[] = [
   {
+    // F major, the house feel
     name: "Continue?",
     bpm: 78,
     scale: [5, 7, 9, 0, 2],
@@ -54,8 +81,10 @@ const SONGS: Song[] = [
     outro: [[c([57, 60, 62, 65], pc.Bb)], [c([55, 60, 61, 65], pc.Bb)], [c([57, 60, 64, 67, 74], pc.F)], [c([57, 60, 64, 67, 74], pc.F)]],
   },
   {
+    // C minor
     name: "Low Battery",
     bpm: 74,
+    feel: { groove: "half", lead: "flute", intro: "filter", tone: 5000, wow: 1.8, dust: 1.5, space: 1.2 },
     scale: [0, 3, 5, 7, 10],
     A: [
       [c([58, 62, 63, 67], pc.C)],
@@ -80,8 +109,10 @@ const SONGS: Song[] = [
     outro: [[c([58, 60, 63, 67], pc.Ab)], [c([56, 59, 63, 65], pc.G)], [c([51, 55, 58, 62, 65], pc.C)], [c([51, 55, 58, 62, 65], pc.C)]],
   },
   {
+    // Ab major
     name: "Attract Mode",
     bpm: 82,
+    feel: { groove: "bounce", keys: "piano", lead: "bell", tone: 9500, wow: 0.6, dust: 0.8 },
     scale: [8, 10, 0, 3, 5],
     A: [
       [c([55, 58, 60, 63], pc.Ab)],
@@ -105,9 +136,153 @@ const SONGS: Song[] = [
     ],
     outro: [[c([53, 56, 60, 63], pc.Db)], [c([52, 56, 58, 63], pc.Db)], [c([55, 58, 60, 63, 65], pc.Ab)], [c([55, 58, 60, 63, 65], pc.Ab)]],
   },
+  {
+    // D major: a slow diatonic climb, then down through the minor iv
+    name: "Save Point",
+    bpm: 72,
+    feel: { swing: 0.58, groove: "rim", keys: "pad", lead: "flute", tone: 6500, wow: 1.2, space: 1.4 },
+    scale: [2, 4, 6, 9, 11],
+    A: [
+      [c([54, 57, 61, 64], pc.D)],
+      [c([55, 59, 62, 66], pc.E)],
+      [c([57, 59, 61, 64], pc.Gb)],
+      [c([57, 59, 62, 66], pc.G)],
+      [c([57, 58, 62, 64], pc.G)],
+      [c([57, 59, 61, 64], pc.Gb), c([55, 57, 61, 63], pc.B)],
+      [c([54, 55, 59, 62], pc.E)],
+      [c([55, 57, 59, 62], pc.A), c([55, 58, 61, 66], pc.A)],
+    ],
+    B: [
+      [c([54, 57, 61, 62], pc.B)],
+      [c([54, 57, 59, 61], pc.G)],
+      [c([54, 55, 59, 62], pc.E)],
+      [c([52, 55, 58, 62], pc.Gb)],
+      [c([52, 57, 59, 62], pc.B)],
+      [c([54, 55, 59, 62], pc.E), c([54, 55, 59, 61], pc.A)],
+      [c([54, 57, 59, 62], pc.G), c([52, 55, 58, 62], pc.G)],
+      [c([55, 57, 59, 62], pc.A), c([55, 58, 61, 66], pc.A)],
+    ],
+    outro: [[c([54, 55, 59, 62], pc.E)], [c([55, 58, 61, 66], pc.A)], [c([54, 57, 61, 64, 71], pc.D)], [c([54, 57, 61, 64, 71], pc.D)]],
+  },
+  {
+    // A dorian: an Am9 / D9 vamp that drifts down to the relative major
+    name: "Side Quest",
+    bpm: 86,
+    feel: { swing: 0.54, groove: "bounce", intro: "drums", space: 0.9 },
+    scale: [9, 0, 2, 4, 7],
+    A: [
+      [c([55, 59, 60, 64], pc.A)],
+      [c([54, 57, 60, 64], pc.D)],
+      [c([55, 59, 60, 64], pc.A)],
+      [c([54, 59, 60, 64], pc.D)],
+      [c([55, 57, 60, 64], pc.F)],
+      [c([55, 57, 59, 62], pc.E)],
+      [c([53, 57, 60, 64], pc.D), c([53, 57, 59, 64], pc.G)],
+      [c([55, 59, 60, 64], pc.C), c([56, 60, 62, 65], pc.E)],
+    ],
+    B: [
+      [c([55, 57, 60, 64], pc.F)],
+      [c([55, 57, 59, 64], pc.G)],
+      [c([55, 57, 59, 62], pc.E)],
+      [c([55, 59, 60, 64], pc.A)],
+      [c([53, 57, 60, 64], pc.D)],
+      [c([53, 57, 59, 64], pc.G)],
+      [c([55, 59, 62, 64], pc.C)],
+      [c([53, 57, 59, 62], pc.B), c([53, 56, 60, 62], pc.E)],
+    ],
+    outro: [[c([55, 57, 60, 64], pc.F)], [c([56, 60, 62, 65], pc.E)], [c([55, 60, 62, 64, 71], pc.A)], [c([55, 60, 62, 64, 71], pc.A)]],
+  },
+  {
+    // Eb major: IV to iv with the backdoor Db9, home by way of Bb9sus
+    name: "Pause Menu",
+    bpm: 70,
+    feel: { swing: 0.58, groove: "rim", keys: "piano", lead: "bell", bass: "walk", tone: 7000, dust: 1.2, space: 1.1 },
+    scale: [3, 5, 7, 10, 0],
+    A: [
+      [c([55, 58, 62, 65], pc.Eb)],
+      [c([55, 58, 63, 65], pc.C)],
+      [c([55, 58, 60, 63], pc.Ab)],
+      [c([53, 56, 59, 63], pc.Ab), c([53, 56, 59, 63], pc.Db)],
+      [c([57, 58, 62, 65], pc.G)],
+      [c([55, 58, 61, 64], pc.C)],
+      [c([55, 56, 60, 63], pc.F)],
+      [c([55, 56, 60, 63], pc.Bb), c([55, 56, 60, 62], pc.Bb)],
+    ],
+    B: [
+      [c([55, 58, 60, 63], pc.Ab)],
+      [c([53, 57, 58, 62], pc.G), c([52, 55, 58, 61], pc.C)],
+      [c([51, 55, 56, 60], pc.F)],
+      [c([50, 55, 56, 60], pc.Bb)],
+      [c([51, 55, 58, 62], pc.C)],
+      [c([53, 56, 60, 61], pc.Bb), c([53, 55, 58, 61], pc.Eb)],
+      [c([55, 58, 60, 63], pc.Ab)],
+      [c([53, 56, 59, 63], pc.Ab), c([53, 56, 59, 63], pc.Db)],
+    ],
+    outro: [[c([55, 58, 60, 63], pc.Ab)], [c([53, 56, 59, 63], pc.Db)], [c([55, 58, 62, 65, 72], pc.Eb)], [c([55, 58, 62, 65, 72], pc.Eb)]],
+  },
+  {
+    // G major: I to III7, then a chain of ii-Vs
+    name: "Couch Co-op",
+    bpm: 80,
+    feel: { lead: "flute", bass: "walk", intro: "filter" },
+    scale: [7, 9, 11, 2, 4],
+    A: [
+      [c([54, 57, 59, 62], pc.G)],
+      [c([55, 57, 61, 63], pc.B)],
+      [c([54, 55, 59, 62], pc.E)],
+      [c([53, 57, 60, 64], pc.D), c([53, 57, 59, 64], pc.G)],
+      [c([52, 55, 59, 62], pc.C)],
+      [c([51, 55, 57, 62], pc.C), c([51, 55, 57, 62], pc.F)],
+      [c([52, 57, 59, 62], pc.B), c([53, 56, 59, 62], pc.E)],
+      [c([52, 55, 59, 60], pc.A), c([52, 54, 59, 60], pc.D)],
+    ],
+    B: [
+      [c([52, 55, 59, 62], pc.C)],
+      [c([52, 57, 59, 62], pc.B)],
+      [c([52, 55, 59, 60], pc.A)],
+      [c([52, 55, 57, 60], pc.D)],
+      [c([54, 55, 59, 62], pc.E)],
+      [c([54, 55, 59, 61], pc.A)],
+      [c([52, 55, 59, 62], pc.C), c([51, 55, 57, 62], pc.C)],
+      [c([52, 55, 57, 60], pc.D), c([51, 54, 57, 60], pc.D)],
+    ],
+    outro: [[c([52, 55, 59, 62], pc.C)], [c([51, 55, 57, 62], pc.C)], [c([54, 57, 59, 64, 69], pc.G)], [c([54, 57, 59, 64, 69], pc.G)]],
+  },
+  {
+    // C# minor: a lament bass (C#-B-A-G#), then iv to bVII7 into E
+    name: "Water Level",
+    bpm: 68,
+    feel: { swing: 0.6, groove: "half", keys: "pad", lead: "bell", intro: "filter", tone: 2800, wow: 1.6, dust: 0.7, space: 1.6 },
+    scale: [1, 4, 6, 8, 11],
+    A: [
+      [c([56, 59, 63, 64], pc.Db)],
+      [c([56, 59, 61, 63], pc.B)],
+      [c([56, 59, 61, 64], pc.A)],
+      [c([54, 57, 60, 64], pc.Ab)],
+      [c([56, 57, 61, 64], pc.Gb)],
+      [c([56, 57, 61, 63], pc.B)],
+      [c([54, 56, 59, 63], pc.E)],
+      [c([56, 59, 61, 63], pc.A), c([54, 57, 60, 64], pc.Ab)],
+    ],
+    B: [
+      [c([56, 59, 61, 64], pc.A)],
+      [c([54, 59, 61, 63], pc.Ab)],
+      [c([56, 57, 61, 64], pc.Gb)],
+      [c([56, 57, 61, 63], pc.B)],
+      [c([54, 56, 59, 63], pc.E)],
+      [c([56, 59, 63, 64], pc.Db)],
+      [c([56, 59, 61, 64], pc.A), c([54, 57, 60, 64], pc.A)],
+      [c([54, 56, 61, 63], pc.Ab), c([54, 57, 60, 64], pc.Ab)],
+    ],
+    outro: [[c([56, 57, 61, 64], pc.Gb)], [c([56, 57, 61, 63], pc.B)], [c([52, 56, 59, 63, 66], pc.Db)], [c([52, 56, 59, 63, 66], pc.Db)]],
+  },
 ];
 
+/** Song titles in record order. */
+export const TRACK_NAMES = SONGS.map((s) => s.name);
+
 type Section = "intro" | "A" | "A2" | "B" | "A3" | "outro" | "gap";
+type Bus = "rhodes" | "bass" | "drum" | "snare" | "hat" | "rim" | "lead" | "echo" | "fx";
 interface PlannedBar {
   section: Section;
   index: number;
@@ -156,19 +331,20 @@ export class LofiPlayer {
 
   // graph
   private master!: GainNode;
-  private sum!: GainNode;
-  private rhodesIn!: GainNode;
   private rhodesSC!: GainNode;
-  private bassIn!: GainNode;
   private bassSC!: GainNode;
-  private drumIn!: GainNode;
-  private leadIn!: GainNode;
-  private reverbIn!: GainNode;
-  private echoIn!: GainNode;
   private noise!: AudioBuffer;
-  private snareBus!: AudioNode;
-  private hatBus!: AudioNode;
-  private rimBus!: AudioNode;
+  // per-song knobs (see setFeel)
+  private toneLP!: BiquadFilterNode;
+  private wowAmt!: GainNode;
+  private dust!: GainNode;
+  private space!: GainNode;
+  private keysLP!: BiquadFilterNode;
+  private leadLP!: BiquadFilterNode;
+  private trem!: { osc: OscillatorNode; depth: GainNode };
+  /** Each bus's input, and the current song's gate in front of it (see `cut`). */
+  private busIn!: Record<Bus, AudioNode>;
+  private gate!: Record<Bus, GainNode>;
   private bassTap!: AnalyserNode;
   private midTap!: AnalyserNode;
   private tapBuf = new Float32Array(new ArrayBuffer(256 * 4));
@@ -179,9 +355,12 @@ export class LofiPlayer {
   private song!: Song;
   private songIndex = -1;
   private order: number[] = [];
+  private history: number[] = [];
+  private listeners = new Set<(name: string) => void>();
   private transpose = 0;
   private bpm = 78;
   private swing = 0.58;
+  private feel: Feel = FEEL;
   private plan: PlannedBar[] = [];
   private barTime = 0;
   private rhodesHistory: string[] = [];
@@ -195,6 +374,32 @@ export class LofiPlayer {
 
   get playing(): boolean {
     return this.wanted;
+  }
+
+  /** Title of the song on the platter; null until the first one is cued. */
+  get track(): string | null {
+    return this.songIndex < 0 ? null : this.song.name;
+  }
+
+  /** Called with the title whenever a new song starts. Returns an unsubscribe. */
+  onTrack(fn: (name: string) => void): () => void {
+    this.listeners.add(fn);
+    return () => this.listeners.delete(fn);
+  }
+
+  /** Skip to the next song in the shuffle. */
+  next(): void {
+    this.cut();
+  }
+
+  /** Back to the previous song, or the top of this one if it was the first. */
+  prev(): void {
+    if (!this.ctx || !this.history.length) return;
+    const cur = this.history.pop()!;
+    const back = this.history.pop();
+    const replay = back === undefined ? [cur] : [back, cur];
+    this.order = [...replay, ...this.order.filter((i) => !replay.includes(i))];
+    this.cut();
   }
 
   /** Must first be called from a user gesture (autoplay policy). */
@@ -260,6 +465,7 @@ export class LofiPlayer {
 
   dispose(): void {
     this.wanted = false;
+    this.listeners.clear();
     if (this.timer) clearInterval(this.timer);
     this.timer = null;
     if (typeof document !== "undefined") document.removeEventListener("visibilitychange", this.onVisibility);
@@ -343,16 +549,19 @@ export class LofiPlayer {
     // master: sum -> wow -> tone -> saturation -> compressor -> master -> out
     this.master = ctx.createGain();
     this.master.gain.value = 0;
-    this.sum = ctx.createGain();
+    const sum = ctx.createGain();
     const wow = ctx.createDelay(0.2);
     wow.delayTime.value = 0.012;
-    this.lfo(0.33, 0.00095, wow.delayTime, "sine");
-    this.lfo(6.1, 0.000015, wow.delayTime, "sine");
-    this.lfo(0.11, 0.0006, wow.delayTime, "triangle");
+    this.wowAmt = ctx.createGain();
+    this.wowAmt.connect(wow.delayTime);
+    this.lfo(0.33, 0.00095, this.wowAmt, "sine");
+    this.lfo(6.1, 0.000015, this.wowAmt, "sine");
+    this.lfo(0.11, 0.0006, this.wowAmt, "triangle");
     const tone = ctx.createBiquadFilter();
     tone.type = "lowpass";
     tone.frequency.value = 7800;
     tone.Q.value = 0.5;
+    this.toneLP = tone;
     const shelf = ctx.createBiquadFilter();
     shelf.type = "highshelf";
     shelf.frequency.value = 5000;
@@ -370,7 +579,7 @@ export class LofiPlayer {
     comp.release.value = 0.25;
     const post = ctx.createGain();
     post.gain.value = 1.0;
-    this.sum.connect(wow);
+    sum.connect(wow);
     wow.connect(tone);
     tone.connect(shelf);
     shelf.connect(pre);
@@ -398,20 +607,21 @@ export class LofiPlayer {
     midF.connect(this.midTap);
 
     // reverb (generated IR) and dotted-8th ping-pong echo
-    this.reverbIn = ctx.createGain();
+    const reverbIn = ctx.createGain();
     const conv = ctx.createConvolver();
     conv.buffer = this.impulse(2.0, 1.7);
     const rvHP = this.filter("highpass", 220, 0.7);
     const rvLP = this.filter("lowpass", 4800, 0.7);
     const rvOut = ctx.createGain();
     rvOut.gain.value = 0.5;
-    this.reverbIn.connect(conv);
+    this.space = rvOut;
+    reverbIn.connect(conv);
     conv.connect(rvHP);
     rvHP.connect(rvLP);
     rvLP.connect(rvOut);
-    rvOut.connect(this.sum);
+    rvOut.connect(sum);
 
-    this.echoIn = ctx.createGain();
+    const echoIn = ctx.createGain();
     const eHP = this.filter("highpass", 350, 0.7);
     const dL = ctx.createDelay(2);
     const dR = ctx.createDelay(2);
@@ -425,7 +635,7 @@ export class LofiPlayer {
     pR.pan.value = 0.5;
     const eOut = ctx.createGain();
     eOut.gain.value = 0.38;
-    this.echoIn.connect(eHP);
+    echoIn.connect(eHP);
     eHP.connect(dL);
     dL.connect(pL);
     pL.connect(eOut);
@@ -436,48 +646,49 @@ export class LofiPlayer {
     dR.connect(eLP);
     eLP.connect(fb2);
     fb2.connect(dL);
-    eOut.connect(this.sum);
+    eOut.connect(sum);
     this.echoDelays = [dL, dR];
 
     // rhodes bus: HP -> LP -> tremolo -> autopan -> sidechain -> level
-    this.rhodesIn = ctx.createGain();
+    const rhodesIn = ctx.createGain();
     const rHP = this.filter("highpass", 110, 0.7);
     const rLP = this.filter("lowpass", 2800, 0.6);
+    this.keysLP = rLP;
     const trem = ctx.createGain();
     trem.gain.value = 0.88;
-    this.tremLfo = this.lfo(78 / 30, 0.1, trem.gain, "sine");
+    this.trem = this.lfo(78 / 30, 0.1, trem.gain, "sine");
     const pan = ctx.createStereoPanner();
-    this.panLfo = this.lfo(0.17, 0.22, pan.pan, "sine");
+    this.lfo(0.17, 0.22, pan.pan, "sine");
     this.rhodesSC = ctx.createGain();
     const rLevel = ctx.createGain();
     rLevel.gain.value = 1.7;
-    this.rhodesIn.connect(rHP);
+    rhodesIn.connect(rHP);
     rHP.connect(rLP);
     rLP.connect(trem);
     trem.connect(pan);
     pan.connect(this.rhodesSC);
     this.rhodesSC.connect(rLevel);
-    rLevel.connect(this.sum);
+    rLevel.connect(sum);
     const rSend = ctx.createGain();
     rSend.gain.value = 0.2;
     rLevel.connect(rSend);
-    rSend.connect(this.reverbIn);
+    rSend.connect(reverbIn);
 
     // bass bus
-    this.bassIn = ctx.createGain();
+    const bassIn = ctx.createGain();
     const bLP = this.filter("lowpass", 900, 0.6);
     const bHP = this.filter("highpass", 32, 0.7);
     this.bassSC = ctx.createGain();
     const bLevel = ctx.createGain();
     bLevel.gain.value = 0.5;
-    this.bassIn.connect(bLP);
+    bassIn.connect(bLP);
     bLP.connect(bHP);
     bHP.connect(this.bassSC);
     this.bassSC.connect(bLevel);
-    bLevel.connect(this.sum);
+    bLevel.connect(sum);
 
     // drums
-    this.drumIn = ctx.createGain();
+    const drumIn = ctx.createGain();
     const dLP = this.filter("lowpass", 8800, 0.4);
     const dShelf = ctx.createBiquadFilter();
     dShelf.type = "lowshelf";
@@ -485,19 +696,18 @@ export class LofiPlayer {
     dShelf.gain.value = 2;
     const dLevel = ctx.createGain();
     dLevel.gain.value = 0.72;
-    this.drumIn.connect(dLP);
+    drumIn.connect(dLP);
     dLP.connect(dShelf);
     dShelf.connect(dLevel);
-    dLevel.connect(this.sum);
+    dLevel.connect(sum);
     const sHP = this.filter("highpass", 700, 0.7);
     const sBP = this.filter("bandpass", 2000, 0.6);
     sHP.connect(sBP);
-    sBP.connect(this.drumIn);
+    sBP.connect(drumIn);
     const sSend = ctx.createGain();
     sSend.gain.value = 0.14;
     sBP.connect(sSend);
-    sSend.connect(this.reverbIn);
-    this.snareBus = sHP;
+    sSend.connect(reverbIn);
     const hHP = this.filter("highpass", 6500, 0.5);
     const hLP = this.filter("lowpass", 10000, 0.5);
     const hPan = ctx.createStereoPanner();
@@ -507,32 +717,31 @@ export class LofiPlayer {
     hHP.connect(hLP);
     hLP.connect(hPan);
     hPan.connect(hLevel);
-    hLevel.connect(this.drumIn);
-    this.hatBus = hHP;
+    hLevel.connect(drumIn);
     const rimBP = this.filter("bandpass", 2600, 2.2);
-    rimBP.connect(this.drumIn);
+    rimBP.connect(drumIn);
     const rimSend = ctx.createGain();
     rimSend.gain.value = 0.22;
     rimBP.connect(rimSend);
-    rimSend.connect(this.reverbIn);
-    this.rimBus = rimBP;
+    rimSend.connect(reverbIn);
 
     // cartridge lead: muted pulse -> LP -> level, sends to echo + reverb
-    this.leadIn = ctx.createGain();
+    const leadIn = ctx.createGain();
     const lLP = this.filter("lowpass", 1700, 0.8);
+    this.leadLP = lLP;
     const lLevel = ctx.createGain();
     lLevel.gain.value = 0.3;
-    this.leadIn.connect(lLP);
+    leadIn.connect(lLP);
     lLP.connect(lLevel);
-    lLevel.connect(this.sum);
+    lLevel.connect(sum);
     const lEcho = ctx.createGain();
     lEcho.gain.value = 0.3;
     lLevel.connect(lEcho);
-    lEcho.connect(this.echoIn);
+    lEcho.connect(echoIn);
     const lRev = ctx.createGain();
     lRev.gain.value = 0.25;
     lLevel.connect(lRev);
-    lRev.connect(this.reverbIn);
+    lRev.connect(reverbIn);
 
     // vinyl crackle loop (post-wow so it doesn't warble)
     const crackle = ctx.createBufferSource();
@@ -541,17 +750,59 @@ export class LofiPlayer {
     const cHP = this.filter("highpass", 900, 0.5);
     const cLevel = ctx.createGain();
     cLevel.gain.value = 0.11;
+    this.dust = cLevel;
     crackle.connect(cHP);
     cHP.connect(cLevel);
     cLevel.connect(post);
     crackle.start();
 
+    this.busIn = { rhodes: rhodesIn, bass: bassIn, drum: drumIn, snare: sHP, hat: hHP, rim: rimBP, lead: leadIn, echo: echoIn, fx: sum };
+    this.openGates();
     this.order = [];
+    // first downbeat 120 ms in, so humanized hits never land before t=0 (offline renders start there)
+    this.barTime = ctx.currentTime + 0.12;
+  }
+
+  /** Fresh per-song inputs in front of every bus, so a skip can silence notes already scheduled. */
+  private openGates(): void {
+    const gate = {} as Record<Bus, GainNode>;
+    for (const k of Object.keys(this.busIn) as Bus[]) {
+      gate[k] = this.ctx!.createGain();
+      gate[k].connect(this.busIn[k]);
+    }
+    this.gate = gate;
+  }
+
+  /** Fade out what's queued (reverb and echo tails ring on) and drop the needle on the next song. */
+  private cut(): void {
+    const ctx = this.ctx;
+    if (!ctx || this.songIndex < 0) return;
+    const now = ctx.currentTime;
+    const old = Object.values(this.gate);
+    for (const g of old) {
+      g.gain.setValueAtTime(1, now);
+      g.gain.linearRampToValueAtTime(0, now + 0.25);
+    }
+    setTimeout(() => old.forEach((g) => g.disconnect()), 1000);
+    this.openGates();
+    // drop the sidechain dips the old song's kicks had booked
+    for (const p of [this.rhodesSC.gain, this.bassSC.gain]) {
+      p.cancelScheduledValues(now);
+      p.setTargetAtTime(1, now, 0.02);
+    }
+    const lp = this.toneLP.frequency;
+    const hz = lp.value;
+    lp.cancelScheduledValues(now);
+    lp.setValueAtTime(hz, now);
+    this.lastBass = null;
+    this.openHat = null;
+    this.plan = [];
+    this.barTime = now + 0.3;
+    this.nextSong();
+    this.tick();
   }
 
   private echoDelays: DelayNode[] = [];
-  private tremLfo: OscillatorNode | null = null;
-  private panLfo: OscillatorNode | null = null;
 
   private filter(type: BiquadFilterType, freq: number, q: number): BiquadFilterNode {
     const f = this.ctx!.createBiquadFilter();
@@ -561,7 +812,7 @@ export class LofiPlayer {
     return f;
   }
 
-  private lfo(rate: number, depth: number, target: AudioParam, type: OscillatorType): OscillatorNode {
+  private lfo(rate: number, depth: number, target: AudioParam | AudioNode, type: OscillatorType): { osc: OscillatorNode; depth: GainNode } {
     const ctx = this.ctx!;
     const o = ctx.createOscillator();
     o.type = type;
@@ -569,9 +820,10 @@ export class LofiPlayer {
     const g = ctx.createGain();
     g.gain.value = depth;
     o.connect(g);
-    g.connect(target);
+    if (target instanceof AudioParam) g.connect(target);
+    else g.connect(target);
     o.start();
-    return o;
+    return { osc: o, depth: g };
   }
 
   private impulse(len: number, rt60: number): AudioBuffer {
@@ -637,27 +889,32 @@ export class LofiPlayer {
 
   private nextSong(): void {
     if (!this.order.length) {
-      const idx = [0, 1, 2];
-      if (this.songIndex >= 0) {
-        // shuffle, avoiding an immediate repeat
-        for (let i = idx.length - 1; i > 0; i--) {
-          const j = Math.floor(this.rand() * (i + 1));
-          [idx[i], idx[j]] = [idx[j], idx[i]];
-        }
-        if (idx[0] === this.songIndex) idx.push(idx.shift()!);
+      const idx = SONGS.map((_, i) => i);
+      for (let i = idx.length - 1; i > 0; i--) {
+        const j = Math.floor(this.rand() * (i + 1));
+        [idx[i], idx[j]] = [idx[j], idx[i]];
       }
+      // the record opens on its theme; later passes avoid an immediate repeat
+      if (this.songIndex < 0) idx.unshift(...idx.splice(idx.indexOf(0), 1));
+      else if (idx[0] === this.songIndex) idx.push(idx.shift()!);
       this.order = idx;
     }
     const first = this.songIndex < 0;
     this.songIndex = this.order.shift()!;
     this.song = SONGS[this.songIndex];
+    this.history.push(this.songIndex);
+    if (this.history.length > 32) this.history.shift();
     this.transpose = first ? 0 : Math.floor(this.rand() * 5) - 2;
     this.bpm = this.song.bpm + (first ? 0 : Math.floor(this.rand() * 5) - 2);
-    this.swing = 0.56 + this.rand() * 0.04;
+    this.feel = { ...FEEL, ...this.song.feel };
+    this.swing = this.feel.swing + this.rand() * 0.04;
     const ctx = this.ctx!;
     const beat = 60 / this.bpm;
-    if (this.tremLfo) this.tremLfo.frequency.setValueAtTime(this.bpm / 30, Math.max(ctx.currentTime, this.barTime));
-    for (const d of this.echoDelays) d.delayTime.setValueAtTime(beat * 0.75, Math.max(ctx.currentTime, this.barTime));
+    const t0 = Math.max(ctx.currentTime, this.barTime);
+    this.trem.osc.frequency.setValueAtTime(this.bpm / 30, t0);
+    // glide (not jump) to the new tempo: after a skip the old echo tail is still ringing
+    for (const d of this.echoDelays) d.delayTime.setTargetAtTime(beat * 0.75, t0, 0.06);
+    this.setFeel(t0, beat * 16);
 
     const s = this.song;
     const sections: [Section, Bar[]][] = [
@@ -675,7 +932,25 @@ export class LofiPlayer {
     }
     for (let i = 0; i < plan.length - 1; i++) plan[i].next = plan[i + 1].chords.length ? plan[i + 1].chords : null;
     this.plan = plan;
-    this.needleDrop(Math.max(ctx.currentTime, this.barTime));
+    this.needleDrop(t0);
+    for (const fn of this.listeners) fn(s.name);
+  }
+
+  /** Re-voice the band and the master for this song, from its needle drop at t. */
+  private setFeel(t: number, introSec: number): void {
+    const f = this.feel;
+    const lp = this.toneLP.frequency;
+    lp.cancelScheduledValues(t);
+    if (f.intro === "filter") {
+      lp.setValueAtTime(380, t);
+      lp.exponentialRampToValueAtTime(f.tone, t + introSec);
+    } else lp.setValueAtTime(f.tone, t);
+    this.wowAmt.gain.setTargetAtTime(f.wow, t, 0.3);
+    this.dust.gain.setTargetAtTime(0.11 * f.dust, t, 0.3);
+    this.space.gain.setTargetAtTime(0.5 * f.space, t, 0.3);
+    this.keysLP.frequency.setValueAtTime({ rhodes: 2800, piano: 4400, pad: 2000 }[f.keys], t);
+    this.trem.depth.gain.setValueAtTime({ rhodes: 0.1, piano: 0, pad: 0.05 }[f.keys], t);
+    this.leadLP.frequency.setValueAtTime({ chip: 1700, flute: 2400, bell: 4200 }[f.lead], t);
   }
 
   private pick<T>(weighted: [T, number][]): T {
@@ -694,8 +969,12 @@ export class LofiPlayer {
     const swingDelay = (this.swing - 0.5) * 2 * s16;
     const at = (step: number) => t0 + step * s16 + (step % 2 ? swingDelay : 0);
     const sec = bar.section;
-    const drums = sec === "A" || sec === "A2" || sec === "A3" || sec === "B";
     const intro = sec === "intro";
+    const style = this.feel.intro;
+    // a "drums" intro gives the beat two bars alone; a "filter" intro is the whole band behind the sweep
+    const drums = sec === "A" || sec === "A2" || sec === "A3" || sec === "B" || (intro && style !== "keys");
+    const keys = !(intro && style === "drums" && bar.index < 2);
+    const bass = intro ? style === "filter" || (style === "drums" && bar.index >= 2) : !(sec === "outro" && bar.index > 1);
     const lastOfOutro = sec === "outro" && bar.index >= bar.length - 2;
 
     // ---- keys
@@ -703,12 +982,12 @@ export class LofiPlayer {
       // held final chord continues from the previous bar
     } else if (lastOfOutro) {
       this.chord(bar.chords[0].v, at(0), at(0) + s16 * 30, 0.7, true);
-    } else {
+    } else if (keys) {
       this.comp(bar, at, s16);
     }
 
     // ---- bass
-    if (!intro && !(sec === "outro" && bar.index > 1)) this.bassBar(bar, at, s16);
+    if (bass) this.bassBar(bar, at, s16);
 
     // ---- drums
     if (drums) this.drumBar(bar, at);
@@ -725,6 +1004,13 @@ export class LofiPlayer {
   private comp(bar: PlannedBar, at: (s: number) => number, s16: number): void {
     const sec = bar.section;
     const end = (s: number, d: number) => at(s) + d * s16 - 0.02;
+    const arpeggiate = sec === "outro" || (sec === "intro" && this.feel.intro === "keys");
+    if (this.feel.keys === "pad" && !arpeggiate) {
+      // a pad breathes once per chord
+      const len = 16 / bar.chords.length;
+      bar.chords.forEach((ch, i) => this.chord(ch.v, at(i * len), end(i * len, len), 0.66));
+      return;
+    }
     if (bar.chords.length === 2) {
       const [x, y] = bar.chords;
       const pat = sec === "intro" || sec === "outro" ? "H1" : this.pick<string>([["H1", 0.6], ["H2", 0.4]]);
@@ -740,8 +1026,8 @@ export class LofiPlayer {
     }
     const v = bar.chords[0].v;
     let options: [string, number][];
-    if (sec === "intro" || sec === "outro") options = [["P4", 1]];
-    else if (sec === "A") options = [["P1", 0.45], ["P2", 0.4], ["P3", 0.15]];
+    if (arpeggiate) options = [["P4", 1]];
+    else if (sec === "A" || sec === "intro") options = [["P1", 0.45], ["P2", 0.4], ["P3", 0.15]];
     else if (sec === "A2") options = [["P2", 0.5], ["P4", 0.25], ["P5", 0.25]];
     else if (sec === "B") options = [["P3", 0.5], ["P1", 0.3], ["P4", 0.2]];
     else options = [["P2", 0.4], ["P5", 0.35], ["P1", 0.25]];
@@ -766,7 +1052,7 @@ export class LofiPlayer {
         this.chord(v.slice(1), at(8), end(8, 7), 0.5);
         break;
       case "P4":
-        v.forEach((n, i) => this.rhodes(n, at(i * 2), end(0, 15), [0.55, 0.5, 0.55, 0.62, 0.6][i] ?? 0.55));
+        v.forEach((n, i) => this.keyNote(n, at(i * 2), end(0, 15), [0.55, 0.5, 0.55, 0.62, 0.6][i] ?? 0.55));
         break;
       case "P5":
         this.chord(v, at(2), end(2, 5), 0.6);
@@ -775,7 +1061,7 @@ export class LofiPlayer {
     }
     // top-note echo throw at the end of 4-bar phrases
     if ((bar.index === 3 || bar.index === 7) && this.rand() < 0.5) {
-      this.rhodes(v[v.length - 1], at(14), end(14, 2), 0.4, true);
+      this.keyNote(v[v.length - 1], at(14), end(14, 2), 0.4, true);
     }
   }
 
@@ -783,12 +1069,19 @@ export class LofiPlayer {
     const strum = roll ? 0.04 + this.rand() * 0.015 : 0.01 + this.rand() * 0.012;
     v.forEach((n, i) => {
       const pos = i === 0 ? 0.95 : i === v.length - 1 ? 1.06 : 0.88;
-      this.rhodes(n, t + i * strum, tOff, Math.min(1, vel * pos * (0.94 + this.rand() * 0.12)));
+      this.keyNote(n, t + i * strum, tOff, Math.min(1, vel * pos * (0.94 + this.rand() * 0.12)));
     });
   }
 
+  private keyNote(note: number, t: number, tOff: number, vel: number, throwEcho = false): void {
+    if (this.feel.keys === "pad") this.pad(note, t, tOff, vel);
+    else this.rhodes(note, t, tOff, vel, throwEcho);
+  }
+
+  /** FM suitcase Rhodes; as "piano", brighter and always fading, with a detuned second string and no tine. */
   private rhodes(note: number, t: number, tOff: number, vel: number, throwEcho = false): void {
     const ctx = this.ctx!;
+    const piano = this.feel.keys === "piano";
     const n = note + this.transpose;
     const f = mtof(n);
     const k = Math.max(0.55, Math.min(1.25, 1.25 - (n - 48) / 40));
@@ -797,25 +1090,36 @@ export class LofiPlayer {
     mod.frequency.value = f;
     mod.detune.value = det;
     const modGain = ctx.createGain();
-    const i0 = Math.min(1.6, (0.5 + 0.7 * vel) * k);
+    const i0 = piano ? Math.min(2.6, (1 + 1.3 * vel) * k) : Math.min(1.6, (0.5 + 0.7 * vel) * k);
     modGain.gain.setValueAtTime(f * i0, t);
-    modGain.gain.setTargetAtTime(f * 0.12 * k, t + 0.004, 0.25);
+    modGain.gain.setTargetAtTime(f * (piano ? 0.3 : 0.12) * k, t + 0.004, piano ? 0.1 : 0.25);
     const car = ctx.createOscillator();
     car.frequency.value = f;
     car.detune.value = det;
     mod.connect(modGain);
     modGain.connect(car.frequency);
     const amp = ctx.createGain();
-    const peak = 0.08 * Math.pow(vel, 1.4);
+    const peak = (piano ? 0.055 : 0.08) * Math.pow(vel, 1.4);
     amp.gain.setValueAtTime(0, t);
     amp.gain.linearRampToValueAtTime(peak, t + 0.003);
-    amp.gain.setTargetAtTime(0.6 * peak, t + 0.003, 0.12);
-    if (tOff > t + 0.35) amp.gain.setTargetAtTime(0.0001, t + 0.35, 2.4 * Math.pow(2, -(n - 48) / 24));
+    if (piano) amp.gain.setTargetAtTime(0.0001, t + 0.003, 1.1 * Math.pow(2, -(n - 48) / 24));
+    else {
+      amp.gain.setTargetAtTime(0.6 * peak, t + 0.003, 0.12);
+      if (tOff > t + 0.35) amp.gain.setTargetAtTime(0.0001, t + 0.35, 2.4 * Math.pow(2, -(n - 48) / 24));
+    }
     amp.gain.setTargetAtTime(0.0001, Math.max(tOff, t + 0.05), 0.09);
     car.connect(amp);
+    let car2: OscillatorNode | null = null;
+    if (piano) {
+      car2 = ctx.createOscillator();
+      car2.frequency.value = f;
+      car2.detune.value = det + 7;
+      modGain.connect(car2.frequency);
+      car2.connect(amp);
+    }
     let tine: OscillatorNode | null = null;
     const tf = n > 70 ? f * 2 : f * 4;
-    if (tf < 6000) {
+    if (!piano && tf < 6000) {
       tine = ctx.createOscillator();
       tine.frequency.value = tf;
       tine.detune.value = det + 3;
@@ -828,25 +1132,56 @@ export class LofiPlayer {
       tine.start(t);
       tine.stop(t + 0.35);
     }
-    amp.connect(this.rhodesIn);
+    amp.connect(this.gate.rhodes);
     let send: GainNode | null = null;
     if (throwEcho) {
       send = ctx.createGain();
       send.gain.value = 0.35;
       amp.connect(send);
-      send.connect(this.echoIn);
+      send.connect(this.gate.echo);
     }
     const stopAt = Math.max(tOff, t + 0.05) + 0.6;
     mod.start(t);
     car.start(t);
+    car2?.start(t);
     mod.stop(stopAt);
     car.stop(stopAt);
+    car2?.stop(stopAt);
     car.onended = () => {
       amp.disconnect();
       modGain.disconnect();
       send?.disconnect();
       tine?.disconnect();
     };
+  }
+
+  /** Tape pad: two detuned saws behind a slowly opening low-pass, swelling in and out. */
+  private pad(note: number, t: number, tOff: number, vel: number): void {
+    const ctx = this.ctx!;
+    const f = mtof(note + this.transpose);
+    const lp = ctx.createBiquadFilter();
+    lp.type = "lowpass";
+    lp.Q.value = 0.6;
+    lp.frequency.setValueAtTime(500, t);
+    lp.frequency.linearRampToValueAtTime(900 + 900 * vel, t + 0.8);
+    const amp = ctx.createGain();
+    const off = Math.max(tOff, t + 0.5);
+    amp.gain.setValueAtTime(0, t);
+    amp.gain.linearRampToValueAtTime(0.034 * Math.pow(vel, 1.2), t + 0.45);
+    amp.gain.setTargetAtTime(0.0001, off, 0.35);
+    const oscs = [-9, 7].map((d) => {
+      const o = ctx.createOscillator();
+      o.type = "sawtooth";
+      o.frequency.value = f;
+      o.detune.value = d + (this.rand() - 0.5) * 4;
+      o.connect(lp);
+      o.start(t);
+      o.stop(off + 2);
+      return o;
+    });
+    lp.connect(amp);
+    amp.connect(this.gate.rhodes);
+    oscs[0].onended = () => amp.disconnect();
   }
 
   private bassBar(bar: PlannedBar, at: (s: number) => number, s16: number): void {
@@ -858,6 +1193,15 @@ export class LofiPlayer {
     const nextRoot = nextBar ? root(nextBar[0]) : R;
     const approach = nextRoot === R ? five : nextRoot + (nextRoot > R ? -1 : 1);
     const end = (s: number, d: number) => at(s) + d * s16 - 0.02;
+    if (this.feel.bass === "walk") {
+      // upright-style quarters: root, third, fifth, then a step into the next root
+      const iv = ch.v.map((n) => (n - ch.b + 120) % 12);
+      const third = R + (iv.includes(3) ? 3 : iv.includes(4) ? 4 : 5);
+      const fifth = R + (iv.includes(6) && !iv.includes(7) ? 6 : 7);
+      const line = bar.chords.length === 2 ? [R, fifth, root(bar.chords[1]), approach] : [R, third, fifth, approach];
+      line.forEach((m, i) => this.bass(m, at(i * 4), end(i * 4, 3.3), i === 0 ? 0.9 : 0.74));
+      return;
+    }
     if (bar.chords.length === 2) {
       const R2 = root(bar.chords[1]);
       this.bass(R, at(0), end(0, 6), 0.88);
@@ -933,7 +1277,7 @@ export class LofiPlayer {
     lp.connect(g2);
     g1.connect(amp);
     g2.connect(amp);
-    amp.connect(this.bassIn);
+    amp.connect(this.gate.bass);
     const stopAt = Math.max(tOff, t + 0.05) + 0.3;
     o1.start(t);
     o2.start(t);
@@ -944,7 +1288,11 @@ export class LofiPlayer {
   }
 
   private drumBar(bar: PlannedBar, at: (s: number) => number): void {
-    const half = bar.section === "B";
+    const groove = this.feel.groove;
+    if (groove === "rim") return this.rimBar(bar, at);
+    // half-time songs open up to the full beat for the bridge; the rest drop to half-time there
+    const half = groove === "half" ? bar.section !== "B" : bar.section === "B";
+    if (!half && groove === "bounce") return this.bounceBar(bar, at);
     const r = () => this.rand();
     const hum = () => (r() - 0.5) * 0.006;
     if (!half) {
@@ -988,6 +1336,44 @@ export class LofiPlayer {
         const v = st === 0 || st === 8 ? 0.42 : st % 2 ? 0.2 : 0.34;
         this.hat(at(st) + hum(), v + (r() - 0.5) * 0.08, false);
       }
+    }
+  }
+
+  /** Brushy jazz: soft kick, side-stick backbeat, ride-style "ding, ding-a ding" hats. */
+  private rimBar(bar: PlannedBar, at: (s: number) => number): void {
+    const r = () => this.rand();
+    const hum = () => (r() - 0.5) * 0.008;
+    this.kick(at(0), 0.85);
+    if (r() < 0.55) this.kick(at(10), 0.62);
+    else this.kick(at(11), 0.58);
+    if (r() < 0.25) this.kick(at(7), 0.42);
+    this.rim(at(4), 0.62);
+    this.rim(at(12), 0.58);
+    if (r() < 0.3) this.rim(at(15), 0.22);
+    if (r() < 0.2) this.rim(at(9), 0.18);
+    const ride: [number, number][] = [[0, 0.34], [4, 0.4], [6, 0.22], [8, 0.34], [12, 0.4], [14, 0.22]];
+    for (const [st, v] of ride) this.hat(at(st) + hum(), v + (r() - 0.5) * 0.06, false);
+    if (bar.index === bar.length - 1) this.hat(at(14) + hum(), 0.26, true);
+  }
+
+  /** Head-nod bounce: syncopated kick, clap on the backbeat, rolling 16th hats. */
+  private bounceBar(bar: PlannedBar, at: (s: number) => number): void {
+    const r = () => this.rand();
+    const hum = () => (r() - 0.5) * 0.005;
+    this.kick(at(0), 1);
+    this.kick(at(7), 0.62);
+    this.kick(at(10), 0.85);
+    if (r() < 0.4) this.kick(at(14), 0.5);
+    for (const st of [4, 12]) {
+      this.snare(at(st) + 0.01, 0.5);
+      this.clap(at(st) + 0.012, st === 4 ? 0.9 : 0.85);
+    }
+    if (r() < 0.3) this.snare(at(15) + 0.004, 0.18, true);
+    const accent = [0.44, 0.16, 0.3, 0.2];
+    for (let st = 0; st < 16; st++) {
+      if (st % 4 === 3 && r() < 0.25) continue;
+      if (st === 14 && bar.index % 4 === 3) this.hat(at(st) + hum(), 0.3, true);
+      else this.hat(at(st) + hum(), accent[st % 4] + (r() - 0.5) * 0.06, false);
     }
   }
 
@@ -1035,11 +1421,11 @@ export class LofiPlayer {
     g.gain.linearRampToValueAtTime(0.55 * vv, t + 0.003);
     g.gain.setTargetAtTime(0.0001, t + 0.02, 0.12);
     o.connect(g);
-    g.connect(this.drumIn);
+    g.connect(this.gate.drum);
     o.start(t);
     o.stop(t + 0.6);
     o.onended = () => g.disconnect();
-    this.tone("triangle", 220, 90, 0.08, t, 0.1 * vv, 0.04, 0.25, this.drumIn);
+    this.tone("triangle", 220, 90, 0.08, t, 0.1 * vv, 0.04, 0.25, this.gate.drum);
     if (v >= 0.5) {
       this.duckBus(this.bassSC, 0.6, t, 0.05, 0.08);
       this.duckBus(this.rhodesSC, 0.88, t, 0.05, 0.09);
@@ -1053,13 +1439,19 @@ export class LofiPlayer {
 
   private snare(t: number, v: number, ghost = false): void {
     const vv = Math.pow(v, 1.5);
-    this.tone("triangle", 190, 165, 0.04, t, 0.14 * vv, 0.045, 0.3, this.drumIn);
-    this.noiseVoice(t, this.snareBus, 0.32 * vv, 0.002, ghost || v < 0.35 ? 0.04 : 0.065, 0.45);
+    this.tone("triangle", 190, 165, 0.04, t, 0.14 * vv, 0.045, 0.3, this.gate.drum);
+    this.noiseVoice(t, this.gate.snare, 0.32 * vv, 0.002, ghost || v < 0.35 ? 0.04 : 0.065, 0.45);
+  }
+
+  private clap(t: number, v: number): void {
+    const vv = Math.pow(v, 1.5);
+    for (const [dt, p] of [[0, 0.16], [0.011, 0.14], [0.022, 0.12]]) this.noiseVoice(t + dt, this.gate.snare, p * vv, 0.001, 0.007, 0.06);
+    this.noiseVoice(t + 0.03, this.gate.snare, 0.26 * vv, 0.002, 0.07, 0.4);
   }
 
   private rim(t: number, v: number): void {
-    this.tone("triangle", 560, 560, 0, t, 0.2 * v, 0.012, 0.1, this.rimBus);
-    this.noiseVoice(t, this.rimBus, 0.16 * v, 0.001, 0.009, 0.08);
+    this.tone("triangle", 560, 560, 0, t, 0.2 * v, 0.012, 0.1, this.gate.rim);
+    this.noiseVoice(t, this.gate.rim, 0.16 * v, 0.001, 0.009, 0.08);
   }
 
   private hat(t: number, v: number, open: boolean): void {
@@ -1078,7 +1470,7 @@ export class LofiPlayer {
     g.gain.linearRampToValueAtTime(peak, t + 0.001);
     g.gain.setTargetAtTime(0.0001, t + 0.002, open ? 0.12 : 0.016 + 0.012 * v);
     src.connect(g);
-    g.connect(this.hatBus);
+    g.connect(this.gate.hat);
     src.start(t, Math.random() * 1.5);
     src.stop(t + (open ? 0.6 : 0.15));
     src.onended = () => g.disconnect();
@@ -1108,6 +1500,13 @@ export class LofiPlayer {
   }
 
   private lead(note: number, t: number, dur: number, vel: number): void {
+    if (this.feel.lead === "flute") this.flute(note, t, dur, vel);
+    else if (this.feel.lead === "bell") this.bell(note, t, vel);
+    else this.chip(note, t, dur, vel);
+  }
+
+  /** Muted pulse "cartridge" lead. */
+  private chip(note: number, t: number, dur: number, vel: number): void {
     const ctx = this.ctx!;
     const f = mtof(note + this.transpose);
     const o = ctx.createOscillator();
@@ -1127,7 +1526,7 @@ export class LofiPlayer {
     g.gain.setTargetAtTime(peak * 0.7, t + 0.02, 0.1);
     g.gain.setTargetAtTime(0.0001, t + dur, 0.06);
     o.connect(g);
-    g.connect(this.leadIn);
+    g.connect(this.gate.lead);
     o.start(t);
     vib.start(t);
     o.stop(t + dur + 0.4);
@@ -1138,10 +1537,72 @@ export class LofiPlayer {
     };
   }
 
+  /** Breathy flute: triangle with a puff of air and delayed vibrato. */
+  private flute(note: number, t: number, dur: number, vel: number): void {
+    const ctx = this.ctx!;
+    const f = mtof(note + this.transpose);
+    const o = ctx.createOscillator();
+    o.type = "triangle";
+    o.frequency.value = f;
+    const vib = ctx.createOscillator();
+    vib.frequency.value = 4.8;
+    const vg = ctx.createGain();
+    vg.gain.setValueAtTime(0, t);
+    vg.gain.linearRampToValueAtTime(f * 0.006, t + 0.35);
+    vib.connect(vg);
+    vg.connect(o.frequency);
+    const g = ctx.createGain();
+    const peak = 0.11 * vel;
+    g.gain.setValueAtTime(0.0001, t);
+    g.gain.linearRampToValueAtTime(peak, t + 0.06);
+    g.gain.setTargetAtTime(peak * 0.85, t + 0.07, 0.15);
+    g.gain.setTargetAtTime(0.0001, t + dur, 0.09);
+    o.connect(g);
+    g.connect(this.gate.lead);
+    this.noiseVoice(t, this.gate.lead, 0.03 * vel, 0.012, 0.04, 0.2);
+    o.start(t);
+    vib.start(t);
+    o.stop(t + dur + 0.5);
+    vib.stop(t + dur + 0.5);
+    o.onended = () => {
+      g.disconnect();
+      vg.disconnect();
+    };
+  }
+
+  /** Music-box bell an octave up: inharmonic FM that rings out on its own. */
+  private bell(note: number, t: number, vel: number): void {
+    const ctx = this.ctx!;
+    const f = mtof(note + 12 + this.transpose);
+    const mod = ctx.createOscillator();
+    mod.frequency.value = f * 3.5;
+    const mg = ctx.createGain();
+    mg.gain.setValueAtTime(f * 1.4, t);
+    mg.gain.setTargetAtTime(f * 0.08, t, 0.12);
+    const car = ctx.createOscillator();
+    car.frequency.value = f;
+    mod.connect(mg);
+    mg.connect(car.frequency);
+    const g = ctx.createGain();
+    g.gain.setValueAtTime(0.0001, t);
+    g.gain.linearRampToValueAtTime(0.06 * vel, t + 0.002);
+    g.gain.setTargetAtTime(0.0001, t + 0.003, 0.5);
+    car.connect(g);
+    g.connect(this.gate.lead);
+    mod.start(t);
+    car.start(t);
+    mod.stop(t + 2.5);
+    car.stop(t + 2.5);
+    car.onended = () => {
+      g.disconnect();
+      mg.disconnect();
+    };
+  }
+
   /** Needle drop + a little coin "glint" arpeggio at the start of each song. */
   private needleDrop(t: number): void {
-    this.noiseVoice(t, this.sum, 0.05, 0.002, 0.03, 0.12);
-    this.tone("sine", 70, 45, 0.15, t, 0.06, 0.08, 0.3, this.sum);
+    this.noiseVoice(t, this.gate.fx, 0.05, 0.002, 0.03, 0.12);
+    this.tone("sine", 70, 45, 0.15, t, 0.06, 0.08, 0.3, this.gate.fx);
     const base = 72 + this.song.scale[0] + this.transpose;
     [0, 4, 7, 12].forEach((iv, i) => {
       const ctx = this.ctx!;
@@ -1154,8 +1615,8 @@ export class LofiPlayer {
       g.gain.linearRampToValueAtTime(0.035, at + 0.005);
       g.gain.setTargetAtTime(0.0001, at + 0.01, 0.12);
       o.connect(g);
-      g.connect(this.echoIn);
-      g.connect(this.sum);
+      g.connect(this.gate.echo);
+      g.connect(this.gate.fx);
       o.start(at);
       o.stop(at + 0.8);
       o.onended = () => g.disconnect();

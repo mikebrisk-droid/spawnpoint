@@ -70,6 +70,12 @@ export const BackIcon = (p: P) => (
   </svg>
 );
 
+export const NextIcon = (p: P) => (
+  <svg {...base(p)}>
+    <path d="m9.5 6 6 6-6 6" />
+  </svg>
+);
+
 export const PlayIcon = (p: P) => (
   <svg {...base(p)} fill="currentColor" stroke="none">
     <path d="M8 5.5v13l10.5-6.5Z" />

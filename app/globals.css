@@ -874,10 +874,11 @@ a:focus-visible {
 }
 
 .hud-actions {
+  --actions-gap: clamp(16px, 2vw, 28px);
   justify-self: end;
   display: flex;
   align-items: center;
-  gap: clamp(16px, 2vw, 28px);
+  gap: var(--actions-gap);
 }
 
 .music {
@@ -889,6 +890,7 @@ a:focus-visible {
   font-weight: 500;
   letter-spacing: 0.24em;
   text-transform: uppercase;
+  white-space: nowrap;
   color: rgba(255, 255, 255, 0.6);
   transition: color 0.3s var(--ease);
 }
@@ -896,6 +898,56 @@ a:focus-visible {
 .music:hover,
 .music[aria-pressed="true"] {
   color: #fff;
+}
+
+/* Now-playing deck: sits left of the Lo-fi button so turning music on never moves it. */
+.deck {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  /* tucked closer to the Lo-fi button than the actions' own gap, so the two read as one control */
+  margin-right: calc(12px - var(--actions-gap));
+  height: 28px;
+  color: var(--text-dim);
+}
+
+.deck__skip {
+  display: inline-grid;
+  place-items: center;
+  width: 24px;
+  height: 28px;
+  color: var(--text-faint);
+  transition: color 0.3s var(--ease);
+}
+
+.deck__skip:hover {
+  color: #fff;
+}
+
+.deck__skip:focus-visible {
+  outline: 1px solid rgba(255, 255, 255, 0.7);
+  outline-offset: -4px;
+  border-radius: 6px;
+}
+
+.deck__title {
+  display: grid;
+  font-size: 10px;
+  font-weight: 500;
+  letter-spacing: 0.24em;
+  text-transform: uppercase;
+  white-space: nowrap;
+}
+
+.deck__title > * {
+  grid-area: 1 / 1;
+  text-align: center;
+  /* letter-spacing trails the last glyph; pad the front to keep the text optically centered */
+  padding-left: 0.24em;
+}
+
+.deck__sizer {
+  visibility: hidden;
 }
 
 .eq {
@@ -1374,6 +1426,11 @@ a:focus-visible {
   .hints {
     gap: 12px;
     font-size: 9px;
+  }
+  /* no room for the song deck and every label: the eq bars stand in for "Lo-fi", Random goes icon-only like the top nav */
+  .hud-actions:has(.deck) .music > span:not(.eq),
+  .hud-actions:has(.deck) .random span {
+    display: none;
   }
   .chips {
     bottom: 128px;
