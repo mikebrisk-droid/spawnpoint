@@ -75,6 +75,11 @@ interface Scr {
   y0: number;
   x1: number;
   y1: number;
+  /** Projected top edge, left corner to right corner (it slants on the curved wall). */
+  tx0: number;
+  ty0: number;
+  tx1: number;
+  ty1: number;
   mok: boolean;
   mx0: number;
   my0: number;
@@ -272,6 +277,10 @@ export class RoomEngine {
         y0: 0,
         x1: 0,
         y1: 0,
+        tx0: 0,
+        ty0: 0,
+        tx1: 0,
+        ty1: 0,
         mok: false,
         mx0: 0,
         my0: 0,
@@ -966,6 +975,13 @@ export class RoomEngine {
       const pz = cz + sx * az;
       const py = s.slot.y + sy * hh;
       if (ok && this.proj.project(px, py, pz, P)) {
+        if (i === 0) {
+          s.tx0 = P.x;
+          s.ty0 = P.y;
+        } else if (i === 1) {
+          s.tx1 = P.x;
+          s.ty1 = P.y;
+        }
         if (P.x < x0) x0 = P.x;
         if (P.x > x1) x1 = P.x;
         if (P.y < y0) y0 = P.y;
@@ -1083,18 +1099,41 @@ export class RoomEngine {
       ctx.drawImage(s.canvas, s.x0 * k - w * grow, s.y0 * k - h * grow, w * (1 + grow * 2), h * (1 + grow * 2));
     }
     ctx.globalAlpha = 1;
-    // Keep it off the ceiling: fade out whatever spills above the top row (the CSS blur still leaves a soft edge).
+    // Keep it off the ceiling: erase everything above each top-row screen's (slanted) top edge, feathered over the
+    // top tenth of the screen so the CSS blur has little left to push back up past the edge.
     ctx.globalCompositeOperation = "destination-out";
     for (const s of this.screens) {
-      if (!s.visible || s.slot.row !== 0) continue;
-      const w = (s.x1 - s.x0) * k;
-      const h = (s.y1 - s.y0) * k;
-      const top = s.y0 * k;
-      const fade = ctx.createLinearGradient(0, top - h * 0.25, 0, top + h * 0.04);
+      if (!s.visible || !s.ok || s.slot.row !== 0) continue;
+      const ax = s.tx0 * k;
+      const ay = s.ty0 * k;
+      const bx = s.tx1 * k;
+      const by = s.ty1 * k;
+      const len = Math.hypot(bx - ax, by - ay);
+      if (len < 1) continue;
+      const ex = (bx - ax) / len;
+      const ey = (by - ay) / len;
+      // Unit normal pointing down the screen (+y); overhang the corners a little to close the gaps between screens.
+      const nx = ex >= 0 ? -ey : ey;
+      const ny = ex >= 0 ? ex : -ex;
+      const feather = (s.y1 - s.y0) * k * 0.1;
+      const pad = len * 0.04;
+      const lx = ax - ex * pad;
+      const ly = ay - ey * pad;
+      const rx = bx + ex * pad;
+      const ry = by + ey * pad;
+      const mx = (ax + bx) / 2;
+      const my = (ay + by) / 2;
+      const fade = ctx.createLinearGradient(mx, my, mx + nx * feather, my + ny * feather);
       fade.addColorStop(0, "#000");
       fade.addColorStop(1, "rgba(0, 0, 0, 0)");
       ctx.fillStyle = fade;
-      ctx.fillRect(s.x0 * k - w * 0.04, 0, w * 1.08, top + h * 0.04);
+      ctx.beginPath();
+      ctx.moveTo(lx + nx * feather, ly + ny * feather);
+      ctx.lineTo(rx + nx * feather, ry + ny * feather);
+      ctx.lineTo(rx, -1);
+      ctx.lineTo(lx, -1);
+      ctx.closePath();
+      ctx.fill();
     }
     ctx.globalCompositeOperation = "source-over";
   }
