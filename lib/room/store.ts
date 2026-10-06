@@ -1,6 +1,7 @@
 /** Favorites, recently played and best scores — all in localStorage. */
 
 import { CASE_BY_ID, DEFAULT_CASE } from "./cases";
+import { DEFAULT_MOOD, MOOD_BY_ID } from "./moods";
 
 const FAV = "spawnpoint:favorites";
 const RECENT = "spawnpoint:recent";
@@ -107,6 +108,25 @@ export function loadCase(): string {
 export function saveCase(id: string): void {
   try {
     window.localStorage.setItem(CASE, id);
+  } catch {
+    /* ignore */
+  }
+}
+
+const MOOD = "spawnpoint:mood";
+
+export function loadMood(): string {
+  try {
+    const id = window.localStorage.getItem(MOOD);
+    return id && MOOD_BY_ID[id] ? id : DEFAULT_MOOD;
+  } catch {
+    return DEFAULT_MOOD;
+  }
+}
+
+export function saveMood(id: string): void {
+  try {
+    window.localStorage.setItem(MOOD, id);
   } catch {
     /* ignore */
   }

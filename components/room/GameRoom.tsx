@@ -10,6 +10,7 @@ import { navigate, type Dir } from "@/lib/room/nav";
 import { RoomScene3D } from "@/lib/room/scene3d";
 import { LofiPlayer } from "@/lib/audio/lofi";
 import { CASES, DEFAULT_CASE, stepCase } from "@/lib/room/cases";
+import { DEFAULT_MOOD, MOOD_BY_ID, nextMood } from "@/lib/room/moods";
 import { ALL_CABINET_SPOTS, FIGURES, FIGURE_BY_ID, SHELF_LEVELS, SHELF_UNITS, migrateSpotKey, unitItems, type ShelfItem } from "@/lib/room/shelves";
 import { METALS, METAL_RANK, TROPHY_BY_ID, awardsForEvent, awardsForRun, gameTiers, type TrophyDef } from "@/lib/room/trophies";
 import * as store from "@/lib/room/store";
@@ -88,6 +89,8 @@ export function GameRoom() {
   const glBackRef = useRef<HTMLCanvasElement>(null);
   const glFrontRef = useRef<HTMLCanvasElement>(null);
   const hotspotRef = useRef<HTMLButtonElement>(null);
+  const lampRef = useRef<HTMLButtonElement>(null);
+  const moodRef = useRef(DEFAULT_MOOD);
   const shelfHotRefs = useRef(new Map<string, HTMLElement>());
   const engineRef = useRef<RoomEngine | null>(null);
   const glRef = useRef<RoomScene3D | null>(null);
@@ -112,7 +115,7 @@ export function GameRoom() {
   const [gameFailed, setGameFailed] = useState(false);
   const [inputMode, setInputMode] = useState<InputMode>("mouse");
   const [hudQuiet, setHudQuiet] = useState(false);
-  const [cursorState, setCursorState] = useState<"default" | "play" | "ui" | "rig" | "shelf" | "cabinet" | "hidden">("hidden");
+  const [cursorState, setCursorState] = useState<"default" | "play" | "ui" | "rig" | "lamp" | "shelf" | "cabinet" | "hidden">("hidden");
   const [toast, setToast] = useState<{ text: string; key: number } | null>(null);
   const [muted, setMuted] = useState(false);
   const [padConnected, setPadConnected] = useState(false);
@@ -122,6 +125,7 @@ export function GameRoom() {
   const [musicOn, setMusicOn] = useState(false);
   const [track, setTrack] = useState<string | null>(null);
   const [caseId, setCaseId] = useState(DEFAULT_CASE);
+  const [mood, setMood] = useState(DEFAULT_MOOD);
   const [splash, setSplash] = useState<SplashState>("loading");
   const [loadProgress, setLoadProgress] = useState(0);
   const [trophies, setTrophies] = useState<Record<string, number>>({});
@@ -458,6 +462,18 @@ export function GameRoom() {
     void engine.openRig();
   }, [applyFocus, closeSearch]);
 
+  // ------------------------------------------------------------ lighting mood
+  const cycleMood = useCallback(() => {
+    const gl = glRef.current;
+    if (!gl) return;
+    const m = nextMood(moodRef.current);
+    moodRef.current = m.id;
+    setMood(m.id);
+    store.saveMood(m.id);
+    gl.setMood(m);
+    showToast(`${m.label} mood`);
+  }, [showToast]);
+
   // ------------------------------------------------------------ shelves & trophy cabinets
   const focusShelfItem = useCallback((unit: number, level: number, index: number, open = false) => {
     const items = levelItems(unit, level);
@@ -664,6 +680,9 @@ export function GameRoom() {
     const savedCase = store.loadCase();
     caseRef.current = savedCase;
     setCaseId(savedCase);
+    const savedMood = store.loadMood();
+    moodRef.current = savedMood;
+    setMood(savedMood);
     const earned = store.loadTrophies();
     trophiesRef.current = earned;
     setTrophies(earned);
@@ -695,6 +714,8 @@ export function GameRoom() {
       gl = new RoomScene3D(glBackRef.current!, glFrontRef.current!, { mobile: v.preset.browse, reducedMotion: isReduced });
       gl.setHotspot(hotspotRef.current);
       gl.setCase(savedCase, false);
+      gl.setLampHotspot(lampRef.current);
+      gl.setMood(MOOD_BY_ID[savedMood], false);
       gl.setShelfHotspots(shelfHotRefs.current);
       gl.setCabinet(savedCabinet);
       gl.load();
@@ -833,19 +854,22 @@ export function GameRoom() {
       const overInput = !!t?.closest?.("input");
       const ph = phaseRef.current;
       const overCase = !!t?.closest?.(".case-hotspot");
+      const overLamp = !!t?.closest?.(".lamp-hotspot");
       const shelfHot = t?.closest?.<HTMLElement>(".shelf-hotspot");
       setCursorState(
         ph === "playing" || ph === "launching" || overInput
           ? "hidden"
           : ph === "room" && overCase
             ? "rig"
-            : ph === "room" && shelfHot
+            : ph === "room" && overLamp
+              ? "lamp"
+              : ph === "room" && shelfHot
               ? shelfHot.dataset.kind === "cabinet"
                 ? "cabinet"
                 : "shelf"
               : ph === "room" && t?.closest?.(".screen")
                 ? "play"
-                : overUi && !overCase && !shelfHot
+                : overUi && !overCase && !overLamp && !shelfHot
                   ? "ui"
                   : "default",
       );
@@ -879,7 +903,7 @@ export function GameRoom() {
       const rig = phaseRef.current === "rig";
       const shelfView = phaseRef.current === "shelf";
       if (!rig && !shelfView && (!vp?.preset.browse || phaseRef.current !== "room")) return;
-      if ((e.target as HTMLElement).closest(".hud, .focus-card, .search, .game-stage, .rig button, .case-hotspot, .shelfview button, .tray, .book")) return;
+      if ((e.target as HTMLElement).closest(".hud, .focus-card, .search, .game-stage, .rig button, .case-hotspot, .lamp-hotspot, .shelfview button, .tray, .book")) return;
       drag = { id: e.pointerId, x: e.clientX, y: e.clientY, last: e.clientX, t: performance.now(), v: 0, moved: false };
       if (!rig && !shelfView) engineRef.current?.beginDrag();
     };
@@ -1110,6 +1134,10 @@ export function GameRoom() {
         case "N":
           skipSong(1);
           return;
+        case "l":
+        case "L":
+          cycleMood();
+          return;
         case "[":
         case "]": {
           const i = FILTERS.findIndex((f) => f.id === filter);
@@ -1122,7 +1150,7 @@ export function GameRoom() {
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [applyFocus, chooseFilter, closeRig, closeSearch, closeShelfView, exitGame, filter, filtersOpen, launch, levelShelf, move, openRig, openSearch, openTrophies, pickCase, placeTrophy, profileOpen, random, removeTrophy, skipSong, stepRig, stepShelf, toggleFavorite, toggleTray, touchInput]);
+  }, [applyFocus, chooseFilter, closeRig, closeSearch, closeShelfView, cycleMood, exitGame, filter, filtersOpen, launch, levelShelf, move, openRig, openSearch, openTrophies, pickCase, placeTrophy, profileOpen, random, removeTrophy, skipSong, stepRig, stepShelf, toggleFavorite, toggleTray, touchInput]);
 
   // ------------------------------------------------------------ gamepad
   useEffect(() => {
@@ -1519,6 +1547,24 @@ export function GameRoom() {
             if (!suppressClick.current) openRig();
           }}
         />
+        <button
+          type="button"
+          className="lamp-hotspot"
+          ref={lampRef}
+          aria-label={`Change the lighting mood (now ${MOOD_BY_ID[mood].label})`}
+          tabIndex={phase === "room" && webgl ? 0 : -1}
+          onPointerEnter={(e) => {
+            if (e.pointerType === "mouse") glRef.current?.setLampHover(true);
+          }}
+          onPointerLeave={() => glRef.current?.setLampHover(false)}
+          onFocus={(e) => {
+            if (e.currentTarget.matches(":focus-visible")) glRef.current?.setLampHover(true);
+          }}
+          onBlur={() => glRef.current?.setLampHover(false)}
+          onClick={() => {
+            if (!suppressClick.current) cycleMood();
+          }}
+        />
         {SHELF_UNITS.map((u, i) => (
           <button
             key={u.id}
@@ -1684,7 +1730,7 @@ export function GameRoom() {
         <div className="cursor" ref={cursorRef} data-state={cursorState} aria-hidden="true">
           <span className="cursor__ring" />
           <span className="cursor__label">
-            {cursorState === "rig" ? "Customize" : cursorState === "shelf" ? "Collection" : cursorState === "cabinet" ? "Trophies" : "Play"}
+            {cursorState === "rig" ? "Customize" : cursorState === "lamp" ? "Mood" : cursorState === "shelf" ? "Collection" : cursorState === "cabinet" ? "Trophies" : "Play"}
           </span>
         </div>
 

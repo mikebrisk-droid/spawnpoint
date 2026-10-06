@@ -1462,7 +1462,8 @@ a:focus-visible {
 /* ------------------------------------------------------------------ rig (PC case picker) */
 
 /* Invisible button over the PC (positioned by scene3d); visible only once the case is placed. */
-.case-hotspot {
+.case-hotspot,
+.lamp-hotspot {
   position: absolute;
   left: 0;
   top: 0;
@@ -1472,16 +1473,19 @@ a:focus-visible {
   will-change: transform;
 }
 
-.room:not([data-phase="room"]) .case-hotspot {
+.room:not([data-phase="room"]) .case-hotspot,
+.room:not([data-phase="room"]) .lamp-hotspot {
   pointer-events: none;
 }
 
-.case-hotspot:focus-visible {
+.case-hotspot:focus-visible,
+.lamp-hotspot:focus-visible {
   outline: 1px solid rgba(255, 255, 255, 0.7);
   outline-offset: 6px;
 }
 
-.cursor[data-state="rig"] .cursor__ring {
+.cursor[data-state="rig"] .cursor__ring,
+.cursor[data-state="lamp"] .cursor__ring {
   left: -48px;
   top: -15px;
   width: 96px;
@@ -1491,7 +1495,8 @@ a:focus-visible {
   border-color: rgba(255, 255, 255, 0.85);
 }
 
-.cursor[data-state="rig"] .cursor__label {
+.cursor[data-state="rig"] .cursor__label,
+.cursor[data-state="lamp"] .cursor__label {
   opacity: 1;
 }
 

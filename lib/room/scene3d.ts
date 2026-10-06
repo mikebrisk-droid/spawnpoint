@@ -7,6 +7,7 @@ import { GAME_BY_ID } from "../games";
 import { CASE_MOUNT, caseModelUrl } from "./cases";
 import { SHELF_R, SHELF_UNITS, cabinetSpots, unitItems, unitTheta, type ShelfItem } from "./shelves";
 import { METALS, TROPHY_BY_ID, TROPHY_SHAPES, type Metal } from "./trophies";
+import { MOODS, type Mood } from "./moods";
 import { RoomEnvironment } from "three/addons/environments/RoomEnvironment.js";
 import type { Camera } from "./camera";
 import type { Viewport } from "./config";
@@ -125,6 +126,27 @@ const STATIC_PROPS = new Set<PropName>(["shelf", "cabinet", "statue", "console",
 
 /** Props standing between the room and the shelves: they fade out in shelf view. */
 const SHELF_OCCLUDERS = new Set<PropName>(["statue", "speaker", "plant", "lamp", "stairs", "couch"]);
+
+/** Props whose warm LEDs ("led_warm") follow the lighting mood. */
+const GLOW_PROPS = new Set<PropName>(["shelf", "cabinet", "pillar", "lamp"]);
+
+interface MoodLight {
+  glow: THREE.Color;
+  light: THREE.Color;
+  strip: THREE.Color;
+  sky: THREE.Color;
+  level: number;
+  bulb: number;
+}
+
+const moodLight = (m: Mood): MoodLight => ({
+  glow: new THREE.Color(m.glow),
+  light: new THREE.Color(m.light),
+  strip: new THREE.Color(m.strip),
+  sky: new THREE.Color(m.sky),
+  level: m.level ?? 1,
+  bulb: m.bulb ?? 1,
+});
 
 /** Speaker drivers stay separate so they can move with the music. */
 const DRIVER = /(woofer_[ab]|mid)_(cone|cap)$|^subwoofer_cone$/;
@@ -295,6 +317,23 @@ export class RoomScene3D {
   private shelfHotspot = new Map<string, string>();
   private tmpP = new THREE.Vector3();
 
+  // Lighting mood, set by clicking the floor lamp (see moods.ts).
+  private hemi: THREE.HemisphereLight;
+  private lampLight: THREE.PointLight;
+  private glowMats: { mat: THREE.MeshStandardMaterial; base: number }[] = [];
+  private lampMat: THREE.MeshStandardMaterial | null = null;
+  private stripMat: THREE.MeshBasicMaterial | null = null;
+  /** The globe in the lamp model's own space, and the placed lamp. */
+  private lampGlobe: THREE.Box3 | null = null;
+  private lampObj: THREE.Object3D | null = null;
+  private lampHover = false;
+  private lampHoverAmt = 0;
+  private lampHotspot: HTMLElement | null = null;
+  private sLampHotspot = "";
+  private moodNow = moodLight(MOODS[0]);
+  private moodTo = moodLight(MOODS[0]);
+  private tmpBox = new THREE.Box3();
+
   constructor(back: HTMLCanvasElement, front: HTMLCanvasElement, opts: { mobile: boolean; reducedMotion?: boolean }) {
     this.mobile = opts.mobile;
     this.reduced = !!opts.reducedMotion;
@@ -320,9 +359,14 @@ export class RoomScene3D {
     this.scene.add(this.reflection.screens);
     this.camera.matrixAutoUpdate = true;
 
-    const hemi = new THREE.HemisphereLight(0x1d2133, 0x050506, 0.6);
-    hemi.layers.enableAll();
-    this.scene.add(hemi);
+    this.hemi = new THREE.HemisphereLight(0x1d2133, 0x050506, 0.6);
+    this.hemi.layers.enableAll();
+    this.scene.add(this.hemi);
+
+    // The floor lamp's throw, in the mood's color. On every layer and never hidden (dark when there is no lamp).
+    this.lampLight = new THREE.PointLight(0xffb070, 0, 0, 2);
+    this.lampLight.layers.enableAll();
+    this.scene.add(this.lampLight);
 
     this.rim = new THREE.SpotLight(0x8fa2ff, 0, 0, 0.17, 0.65, 0);
     this.rim.layers.set(FRONT);
@@ -414,6 +458,7 @@ export class RoomScene3D {
           if (this.disposed) return;
           const root = gltf.scene;
           for (const m of this.prepareMaterials(root)) if (!this.accentMats.includes(m)) this.accentMats.push(m);
+          if (GLOW_PROPS.has(name)) this.collectGlow(root, name);
           // The collectibles come out of the shelf; each collection shelf stands its own set.
           const figures = name === "shelf" ? this.extractFigures(root) : null;
           const tpl = STATIC_PROPS.has(name) ? mergeStatic(root) : root;
@@ -716,6 +761,62 @@ export class RoomScene3D {
     return accents;
   }
 
+  // ---------------------------------------------------------------- lighting mood
+
+  /** Recolor the room's practical lights (eased unless `animate` is false). */
+  setMood(mood: Mood, animate = true): void {
+    this.moodTo = moodLight(mood);
+    if (!animate || this.reduced) this.moodNow = moodLight(mood);
+  }
+
+  /** The invisible button laid over the lamp globe (click to change the mood). */
+  setLampHotspot(el: HTMLElement | null): void {
+    this.lampHotspot = el;
+    this.sLampHotspot = "";
+  }
+
+  /** Pointer is over the lamp: it brightens a little. */
+  setLampHover(on: boolean): void {
+    this.lampHover = on;
+  }
+
+  /** Warm LED materials of a loaded prop, and for the lamp, where its globe hangs. */
+  private collectGlow(root: THREE.Object3D, name: PropName): void {
+    root.traverse((o) => {
+      const mat = (o as THREE.Mesh).material as THREE.MeshStandardMaterial | undefined;
+      if (!mat || Array.isArray(mat) || mat.name !== "led_warm" || this.glowMats.some((g) => g.mat === mat)) return;
+      this.glowMats.push({ mat, base: mat.emissiveIntensity });
+      if (name === "lamp") this.lampMat = mat;
+    });
+    const globe = name === "lamp" ? root.getObjectByName("lamp_globe") : undefined;
+    if (globe) {
+      root.updateMatrixWorld(true);
+      this.lampGlobe = new THREE.Box3().setFromObject(globe);
+    }
+  }
+
+  /** Ease toward the mood and push it into the materials (the lights follow in render). */
+  private updateMood(dt: number): void {
+    const k = this.lastFrame ? 1 - Math.exp(-dt * 4) : 1;
+    const a = this.moodNow;
+    const b = this.moodTo;
+    a.glow.lerp(b.glow, k);
+    a.light.lerp(b.light, k);
+    a.strip.lerp(b.strip, k);
+    a.sky.lerp(b.sky, k);
+    a.level += (b.level - a.level) * k;
+    a.bulb += (b.bulb - a.bulb) * k;
+    this.lampHoverAmt += ((this.lampHover ? 1 : 0) - this.lampHoverAmt) * (1 - Math.exp(-dt * 10));
+    for (const { mat, base } of this.glowMats) {
+      const boost = mat === this.lampMat ? 1 + 0.6 * this.lampHoverAmt : 1;
+      mat.emissive.copy(a.glow);
+      mat.color.copy(a.glow);
+      mat.emissiveIntensity = base * a.level * a.bulb * boost;
+    }
+    this.stripMat?.color.copy(a.strip);
+    this.hemi.color.copy(a.sky);
+  }
+
   // ---------------------------------------------------------------- PC case
 
   /** Stand this case beside the chair (fetched on first use). */
@@ -816,20 +917,26 @@ export class RoomScene3D {
     return 1;
   }
 
-  /** Lay the hotspot over the case's projected bounds (at least a 44 px target). */
+  /** Lay the hotspot over the case's projected bounds. */
   private updateHotspot(): void {
-    const el = this.hotspot;
-    const vp = this.vp;
     const cur = this.caseCur;
     const box = cur ? this.caseBoxes.get(cur.id) : undefined;
-    if (!el || !vp || !this.caseMount || !box) {
-      if (el && this.sHotspot !== "none") {
-        el.style.visibility = "hidden";
-        this.sHotspot = "none";
-      }
-      return;
-    }
-    const m = this.caseMount.matrixWorld;
+    const rect = this.caseMount && box ? this.screenRect(box, this.caseMount.matrixWorld) : null;
+    this.sHotspot = this.layHotspot(this.hotspot, rect, this.sHotspot);
+  }
+
+  /** Lay the lamp hotspot over its globe, with a few centimetres to spare. */
+  private updateLampHotspot(): void {
+    const g = this.lampGlobe;
+    const obj = this.lampObj;
+    const rect = g && obj ? this.screenRect(this.tmpBox.copy(g).expandByScalar(0.03), obj.matrixWorld) : null;
+    this.sLampHotspot = this.layHotspot(this.lampHotspot, rect, this.sLampHotspot);
+  }
+
+  /** Screen rect "x,y,w,h" of `box` under `m`, grown to at least a 44 px target; null if it's behind the camera. */
+  private screenRect(box: THREE.Box3, m: THREE.Matrix4): string | null {
+    const vp = this.vp;
+    if (!vp) return null;
     let x0 = Infinity;
     let y0 = Infinity;
     let x1 = -Infinity;
@@ -837,23 +944,13 @@ export class RoomScene3D {
     for (let i = 0; i < 8; i++) {
       const c = this.corner.set(i & 1 ? box.max.x : box.min.x, i & 2 ? box.max.y : box.min.y, i & 4 ? box.max.z : box.min.z);
       c.applyMatrix4(m).project(this.camera);
-      if (c.z > 1) {
-        x0 = Infinity;
-        break;
-      }
+      if (c.z > 1) return null;
       const px = ((c.x + 1) / 2) * vp.W;
       const py = ((1 - c.y) / 2) * vp.H;
       x0 = Math.min(x0, px);
       y0 = Math.min(y0, py);
       x1 = Math.max(x1, px);
       y1 = Math.max(y1, py);
-    }
-    if (!Number.isFinite(x0)) {
-      if (this.sHotspot !== "none") {
-        el.style.visibility = "hidden";
-        this.sHotspot = "none";
-      }
-      return;
     }
     const min = 44;
     if (x1 - x0 < min) {
@@ -866,13 +963,23 @@ export class RoomScene3D {
       y0 = cy - min / 2;
       y1 = cy + min / 2;
     }
-    const str = `${x0.toFixed(0)},${y0.toFixed(0)},${(x1 - x0).toFixed(0)},${(y1 - y0).toFixed(0)}`;
-    if (str === this.sHotspot) return;
-    this.sHotspot = str;
+    return `${x0.toFixed(0)},${y0.toFixed(0)},${(x1 - x0).toFixed(0)},${(y1 - y0).toFixed(0)}`;
+  }
+
+  /** Show `el` over `rect`, or hide it; returns the new cached state. */
+  private layHotspot(el: HTMLElement | null, rect: string | null, prev: string): string {
+    const str = rect ?? "none";
+    if (!el || str === prev) return prev;
+    if (str === "none") {
+      el.style.visibility = "hidden";
+      return str;
+    }
+    const [x, y, w, h] = str.split(",");
     el.style.visibility = "visible";
-    el.style.transform = `translate3d(${x0.toFixed(1)}px, ${y0.toFixed(1)}px, 0)`;
-    el.style.width = `${(x1 - x0).toFixed(1)}px`;
-    el.style.height = `${(y1 - y0).toFixed(1)}px`;
+    el.style.transform = `translate3d(${x}px, ${y}px, 0)`;
+    el.style.width = `${w}px`;
+    el.style.height = `${h}px`;
+    return str;
   }
 
   /** Mount point for the case inside the (unrotated) gamer set, plus its key light. */
@@ -987,7 +1094,8 @@ export class RoomScene3D {
     // Behind the screens, above them, below them, and the side walls.
     this.band(R + 6, floor, top + 0.04 * R, -arc - 3 * DEG, arc + 3 * DEG, this.material(0x0a0a0d, 0.7, 0.2), 96);
     this.band(R - 0.006 * R, top + 0.018 * R, ceil, -wide, wide, this.material(0x121318, 0.42, 0.65), 96);
-    const ledMat = new THREE.MeshBasicMaterial({ color: 0xfff1e2, side: THREE.BackSide, toneMapped: false });
+    const ledMat = new THREE.MeshBasicMaterial({ color: this.moodNow.strip, side: THREE.BackSide, toneMapped: false });
+    this.stripMat = ledMat;
     this.band(R - 0.008 * R, top + 0.018 * R, top + 0.022 * R, -wide, wide, ledMat, 96);
     const baseTop = bottom - 0.018 * R;
     this.band(R - 0.03 * R, floor, baseTop, -wide, wide, this.material(0x101116, 0.36, 0.55), 96);
@@ -1055,6 +1163,7 @@ export class RoomScene3D {
     this.drivers = [];
     this.units.clear();
     this.fadeProps = [];
+    this.lampObj = null;
     const R = vp.R;
     const scale = R / METRES_PER_R;
     const floor = -vp.preset.floorY * R;
@@ -1096,6 +1205,13 @@ export class RoomScene3D {
         this.shelfHotspot.delete(pl.unit);
       }
       if (SHELF_OCCLUDERS.has(pl.name)) this.fadeProps.push(obj);
+      if (pl.name === "lamp" && this.lampGlobe) {
+        obj.updateMatrixWorld(true);
+        this.lampObj = obj;
+        this.lampGlobe.getCenter(this.lampLight.position).applyMatrix4(obj.matrixWorld);
+        this.lampLight.distance = R * 0.8;
+        this.sLampHotspot = "";
+      }
     }
     this.placeFigures();
     this.placeTrophies();
@@ -1193,7 +1309,18 @@ export class RoomScene3D {
     }
     const avg = this.wallLights.length ? total / this.wallLights.length : 0;
     const shelves = this.templates.has("shelf") ? 1 : 0;
-    for (const pl of this.shelfLights) pl.intensity = shelves * 5e4 * (0.35 + 0.65 * Math.min(1, avg)) * (vp.R / 600) ** 2;
+    const now = performance.now();
+    const dt = this.lastFrame ? Math.min(0.05, (now - this.lastFrame) / 1000) : 0;
+    this.updateMood(dt);
+    this.lastFrame = now;
+    const mood = this.moodNow;
+    for (const pl of this.shelfLights) {
+      pl.color.copy(mood.light);
+      pl.intensity = shelves * 5e4 * mood.level * (0.35 + 0.65 * Math.min(1, avg)) * (vp.R / 600) ** 2;
+    }
+    // The lamp fades with the other props in shelf view, and its light with it.
+    this.lampLight.color.copy(mood.light);
+    this.lampLight.intensity = this.lampObj ? 4e4 * mood.level * (1 + 0.3 * this.lampHoverAmt) * (1 - info.shelf) * (vp.R / 600) ** 2 : 0;
 
     // Accent: rim light on the gamer and the PC's RGB strip follow the focused game.
     this.target.set(info.focusId ? GAME_BY_ID[info.focusId]?.accent ?? "#8fa2ff" : "#8fa2ff");
@@ -1204,9 +1331,6 @@ export class RoomScene3D {
       m.emissive.copy(this.accent);
       m.color.copy(this.accent);
     }
-    const now = performance.now();
-    const dt = this.lastFrame ? Math.min(0.05, (now - this.lastFrame) / 1000) : 0;
-    this.lastFrame = now;
     this.updateCase(dt);
     this.updateShelfView(info.shelf, dt);
     const glow = 1 + 0.7 * this.caseHoverAmt * (1 - info.rig);
@@ -1282,6 +1406,7 @@ export class RoomScene3D {
     c.layers.enable(LAYER_NOREFL);
     this.front.render(this.scene, c);
     this.updateHotspot();
+    this.updateLampHotspot();
     this.updateShelfHotspots();
   }
 }
