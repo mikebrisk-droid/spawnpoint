@@ -42,3 +42,6 @@ next-env.d.ts
 
 # local render output
 /.render
+
+# python bytecode (blender scripts)
+__pycache__/
