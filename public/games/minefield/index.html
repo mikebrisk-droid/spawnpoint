@@ -1,0 +1,1010 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover,user-scalable=no">
+<title>Minefield</title>
+</head>
+<body>
+<script src="../_shared/arcade.js"></script>
+<script>
+(function () {
+  "use strict";
+
+  var W = 384, H = 216, BAR = 22;
+  var DIFFS = [
+    { name: "EASY", cols: 9, rows: 9, mines: 10, cs: 20 },
+    { name: "MEDIUM", cols: 16, rows: 16, mines: 40, cs: 12 },
+    { name: "HARD", cols: 30, rows: 16, mines: 99, cs: 12 },
+  ];
+  var HIDDEN = 0, OPEN = 1, FLAG = 2;
+  var NUMC = ["", "#4fd1ff", "#7cff6b", "#ff5f5f", "#b78cff", "#ffa04f", "#4fffe0", "#ffd23f", "#e8eef8"];
+  var C = {
+    bg: "#0b0f16", bar: "#1e2836", barHi: "#3a4a60", barLo: "#111823",
+    tile: "#3e4f68", tileHi: "#8fa3bf", tileMid: "#5d7290", tileLo: "#1c2533", hover: "#4f6584",
+    open: "#161e2a", openLine: "#0e141d", text: "#dfe7f2", dim: "#6c7d96", accent: "#8fa3bf",
+    red: "#ff4f4f", cyan: "#4fd1ff", gold: "#ffd23f",
+  };
+
+  // ------------------------------------------------------------------ helpers
+  var G = null;
+  function rgbOf(hex) { var n = parseInt(hex.slice(1), 16); return [(n >> 16) & 255, (n >> 8) & 255, n & 255]; }
+  function rgba(hex, a) { var c = rgbOf(hex); return "rgba(" + c[0] + "," + c[1] + "," + c[2] + "," + a + ")"; }
+  function canvas(w, h) { var c = document.createElement("canvas"); c.width = w; c.height = h; return c; }
+  function clamp01(t) { return t < 0 ? 0 : t > 1 ? 1 : t; }
+  function easeOut(t) { t = clamp01(t); return 1 - (1 - t) * (1 - t); }
+  function inBox(p, b) { return p.x >= b.x && p.x < b.x + b.w && p.y >= b.y && p.y < b.y + b.h; }
+  function fmtTime(s) { return s.toFixed(1) + "S"; }
+
+  // ------------------------------------------------------------------ art
+  var SPR = {}, BG = null;
+  var FLAG_ROWS = [
+    "..rrr...",
+    "..rrrRr.",
+    "..rrrrRR",
+    "..rrrr..",
+    "..r.....",
+    "..p.....",
+    "..p.....",
+    ".bbbb...",
+    "bbbbbb..",
+  ];
+  var MINE_ROWS = [
+    "....s....",
+    ".s..k..s.",
+    "..kkkkk..",
+    "..kwwkkk.",
+    "skkwkkkks",
+    "..kkkkkk.",
+    "..kkkkk..",
+    ".s..k..s.",
+    "....s....",
+  ];
+  var FACE = {
+    smile: [
+      "...yyyyyy...",
+      "..yyyyyyyy..",
+      ".yyyyyyyyyy.",
+      "yyykyyyykyyy",
+      "yyykyyyykyyy",
+      "yyyyyyyyyyyy",
+      "yykyyyyyykyy",
+      "yyykyyyykyyy",
+      ".yyykkkkyyy.",
+      ".yyyyyyyyyy.",
+      "..yyyyyyyy..",
+      "...yyyyyy...",
+    ],
+    oh: [
+      "...yyyyyy...",
+      "..yyyyyyyy..",
+      ".yyyyyyyyyy.",
+      "yykkyyyykkyy",
+      "yykkyyyykkyy",
+      "yyyyyyyyyyyy",
+      "yyyyykkyyyyy",
+      "yyyykyykyyyy",
+      ".yyykyykyyy.",
+      ".yyyykkyyyy.",
+      "..yyyyyyyy..",
+      "...yyyyyy...",
+    ],
+    dead: [
+      "...yyyyyy...",
+      "..yyyyyyyy..",
+      ".yyyyyyyyyy.",
+      "yykykyykykyy",
+      "yyykyyyykyyy",
+      "yykykyykykyy",
+      "yyyyyyyyyyyy",
+      "yyyykkkkyyyy",
+      ".yykyyyykyy.",
+      ".yyyyyyyyyy.",
+      "..yyyyyyyy..",
+      "...yyyyyy...",
+    ],
+    cool: [
+      "...yyyyyy...",
+      "..yyyyyyyy..",
+      ".yyyyyyyyyy.",
+      "ykkkkkkkkkky",
+      "yykkkyykkkyy",
+      "yyykyyyykyyy",
+      "yyyyyyyyyyyy",
+      "yykyyyyyykyy",
+      ".yykkkkkkyy.",
+      ".yyyyyyyyyy.",
+      "..yyyyyyyy..",
+      "...yyyyyy...",
+    ],
+  };
+  var PICK_ROWS = [
+    "..ssss..",
+    ".s....s.",
+    "s..ww..s",
+    "...ww...",
+    "...ww...",
+    "...ww...",
+    "...ww...",
+    "...ww...",
+  ];
+  function scaleSprite(img, k) {
+    var c = canvas(img.width * k, img.height * k), x = c.getContext("2d");
+    x.imageSmoothingEnabled = false;
+    x.drawImage(img, 0, 0, img.width * k, img.height * k);
+    return c;
+  }
+  function makeArt(g) {
+    var flagPal = { r: C.red, R: "#b82a2a", p: "#c8d0dc", b: "#232d3c" };
+    var minePal = { s: "#9fb0c8", k: "#05070b", w: "#ffffff" };
+    SPR.flag = g.sprite(FLAG_ROWS, flagPal);
+    SPR.flag2 = scaleSprite(SPR.flag, 2);
+    SPR.mine = g.sprite(MINE_ROWS, minePal);
+    SPR.mine2 = scaleSprite(SPR.mine, 2);
+    var fp = { y: C.gold, k: "#1c1404" };
+    SPR.face = {};
+    Object.keys(FACE).forEach(function (k) { SPR.face[k] = g.sprite(FACE[k], fp); });
+    SPR.pick = g.sprite(PICK_ROWS, { s: "#c8d0dc", w: "#8a6a3a" });
+    // tiles
+    [12, 20].forEach(function (cs) {
+      SPR["tile" + cs] = makeTile(cs, C.tile);
+      SPR["hover" + cs] = makeTile(cs, C.hover);
+      SPR["open" + cs] = makeOpen(cs);
+    });
+    BG = makeBg();
+  }
+  function makeTile(cs, base) {
+    var c = canvas(cs, cs), x = c.getContext("2d");
+    var b = cs >= 20 ? 2 : 1;
+    x.fillStyle = base;
+    x.fillRect(0, 0, cs, cs);
+    x.fillStyle = C.tileHi;
+    x.fillRect(0, 0, cs, b);
+    x.fillRect(0, 0, b, cs);
+    x.fillStyle = C.tileLo;
+    x.fillRect(0, cs - b, cs, b);
+    x.fillRect(cs - b, 0, b, cs);
+    x.fillStyle = C.tileMid;
+    x.fillRect(b, b, cs - b * 2, 1);
+    // tiny rivet
+    x.fillStyle = "rgba(255,255,255,0.10)";
+    x.fillRect(Math.floor(cs / 2) - 1, Math.floor(cs / 2) - 1, 2, 2);
+    return c;
+  }
+  function makeOpen(cs) {
+    var c = canvas(cs, cs), x = c.getContext("2d");
+    x.fillStyle = C.open;
+    x.fillRect(0, 0, cs, cs);
+    x.fillStyle = C.openLine;
+    x.fillRect(0, 0, cs, 1);
+    x.fillRect(0, 0, 1, cs);
+    return c;
+  }
+  function makeBg() {
+    var c = canvas(W, H), x = c.getContext("2d");
+    var gr = x.createLinearGradient(0, 0, 0, H);
+    gr.addColorStop(0, "#101722");
+    gr.addColorStop(1, "#0a0e15");
+    x.fillStyle = gr;
+    x.fillRect(0, 0, W, H);
+    x.fillStyle = "rgba(143,163,191,0.05)";
+    for (var yy = BAR; yy < H; yy += 8) for (var xx = (yy / 8) % 2 ? 4 : 0; xx < W; xx += 8) x.fillRect(xx, yy, 1, 1);
+    var rg = x.createRadialGradient(W / 2, H / 2 + 10, 20, W / 2, H / 2 + 10, 230);
+    rg.addColorStop(0, "rgba(79,209,255,0.10)");
+    rg.addColorStop(1, "rgba(79,209,255,0)");
+    x.fillStyle = rg;
+    x.fillRect(0, 0, W, H);
+    // HUD bar
+    x.fillStyle = C.bar;
+    x.fillRect(0, 0, W, BAR);
+    x.fillStyle = C.barHi;
+    x.fillRect(0, 0, W, 1);
+    x.fillStyle = C.barLo;
+    x.fillRect(0, BAR - 1, W, 1);
+    x.fillStyle = "rgba(0,0,0,0.35)";
+    x.fillRect(0, BAR, W, 2);
+    return c;
+  }
+
+  // 7-segment LED digits (8×14)
+  var SEGS = { 0: "abcdef", 1: "bc", 2: "abged", 3: "abgcd", 4: "fgbc", 5: "afgcd", 6: "afgedc", 7: "abc", 8: "abcdefg", 9: "abcdfg", "-": "g", " ": "" };
+  var SEGR = { a: [2, 0, 4, 2], b: [6, 2, 2, 4], c: [6, 8, 2, 4], d: [2, 12, 4, 2], e: [0, 8, 2, 4], f: [0, 2, 2, 4], g: [2, 6, 4, 2] };
+  function led(ctx, str, x, y) {
+    var w = str.length * 10 + 4;
+    ctx.fillStyle = "#070304";
+    ctx.fillRect(x, y, w, 18);
+    ctx.fillStyle = "#2a1214";
+    ctx.fillRect(x, y + 17, w, 1);
+    for (var i = 0; i < str.length; i++) {
+      var on = SEGS[str[i]] || "";
+      var dx = x + 3 + i * 10, dy = y + 2;
+      for (var k in SEGR) {
+        var r = SEGR[k];
+        ctx.fillStyle = on.indexOf(k) >= 0 ? C.red : "#2b0c0e";
+        ctx.fillRect(dx + r[0], dy + r[1], r[2], r[3]);
+      }
+    }
+    ctx.globalCompositeOperation = "lighter";
+    ctx.fillStyle = "rgba(255,60,60,0.10)";
+    ctx.fillRect(x, y, w, 18);
+    ctx.globalCompositeOperation = "source-over";
+    return w;
+  }
+  function pad3(n) {
+    if (n < 0) return "-" + String(Math.min(99, -n)).padStart(2, "0");
+    return String(Math.min(999, n)).padStart(3, "0");
+  }
+
+  // ------------------------------------------------------------------ sound
+  function snd(fn) { if (S && !S.demo) fn(); }
+  var SFX = {
+    click: function () { snd(function () { G.tone({ freq: 900, dur: 0.025, vol: 0.12, type: "square" }); }); },
+    open: function (n) {
+      snd(function () {
+        G.noise({ dur: 0.05, vol: 0.12, filter: 2500 });
+        var k = Math.min(8, Math.floor(n / 6));
+        for (var i = 0; i < k; i++) G.tone({ freq: 500 + i * 90, dur: 0.04, vol: 0.08, type: "triangle", delay: 0.03 + i * 0.03 });
+      });
+    },
+    flag: function () { snd(function () { G.tone({ freq: 300, to: 620, dur: 0.07, vol: 0.18, type: "square" }); G.noise({ dur: 0.03, vol: 0.1, filter: 1200 }); }); },
+    unflag: function () { snd(function () { G.tone({ freq: 520, to: 260, dur: 0.07, vol: 0.14, type: "square" }); }); },
+    chord: function () { snd(function () { G.tone({ freq: 700, dur: 0.03, vol: 0.12, type: "square" }); G.tone({ freq: 1050, dur: 0.04, vol: 0.1, type: "square", delay: 0.04 }); }); },
+    deny: function () { snd(function () { G.tone({ freq: 160, dur: 0.08, vol: 0.14, type: "square" }); }); },
+    boom: function () { snd(function () { G.noise({ dur: 0.9, vol: 0.8, filter: 2200, to: 80 }); G.tone({ freq: 120, to: 30, dur: 0.6, vol: 0.5, type: "sawtooth" }); }); },
+    pop: function (i) { snd(function () { G.noise({ dur: 0.12, vol: 0.18, filter: 900 + (i % 5) * 300, to: 120 }); }); },
+    move: function () { snd(function () { G.tone({ freq: 1500, dur: 0.012, vol: 0.05, type: "square" }); }); },
+    win: function () { snd(function () { [523, 659, 784, 1047, 784, 1047, 1319].forEach(function (f, i) { G.tone({ freq: f, dur: 0.14, vol: 0.2, type: "triangle", delay: i * 0.08 }); }); }); },
+    toggle: function () { snd(function () { G.tone({ freq: 600, dur: 0.04, vol: 0.14, type: "square" }); G.tone({ freq: 900, dur: 0.04, vol: 0.12, type: "square", delay: 0.04 }); }); },
+  };
+
+  // ------------------------------------------------------------------ state
+  var S = null, ptrLock = false, lastDiff = 0;
+
+  function newState(demo) {
+    return { demo: demo, phase: "menu", menuSel: lastDiff, menuT: 0, clock: 0, flagMode: false, kbd: false, rep: { dir: "", t: 0 }, press: null, hint: 0, rWas: false, nWas: false };
+  }
+  function setupBoard(d) {
+    var D = DIFFS[d];
+    S.diff = d;
+    S.cols = D.cols;
+    S.rows = D.rows;
+    S.mines = D.mines;
+    S.cs = D.cs;
+    var bw = S.cols * S.cs, bh = S.rows * S.cs;
+    S.ox = Math.round((W - bw) / 2);
+    S.oy = BAR + Math.round((H - BAR - bh) / 2) + 1;
+    var n = S.cols * S.rows;
+    S.mine = new Uint8Array(n);
+    S.num = new Uint8Array(n);
+    S.st = new Uint8Array(n);
+    S.at = new Float32Array(n); // reveal animation start time
+    S.fxDone = new Uint8Array(n);
+    S.placed = false;
+    S.elapsed = 0;
+    S.opened = 0;
+    S.flags = 0;
+    S.cx = Math.floor(S.cols / 2);
+    S.cy = Math.floor(S.rows / 2);
+    S.phase = "play";
+    S.boom = -1;
+    S.chain = [];
+    S.chainT = 0;
+    S.endT = 0;
+    S.deny = null;
+    S.winT = -1;
+    S.press = null;
+  }
+  function idx(x, y) { return y * S.cols + x; }
+  function forN(i, fn) {
+    var x = i % S.cols, y = (i / S.cols) | 0;
+    for (var dy = -1; dy <= 1; dy++) {
+      for (var dx = -1; dx <= 1; dx++) {
+        if (!dx && !dy) continue;
+        var nx = x + dx, ny = y + dy;
+        if (nx < 0 || ny < 0 || nx >= S.cols || ny >= S.rows) continue;
+        fn(ny * S.cols + nx);
+      }
+    }
+  }
+  function placeMines(safe) {
+    var n = S.cols * S.rows, cand = [];
+    var sx = safe % S.cols, sy = (safe / S.cols) | 0;
+    for (var i = 0; i < n; i++) {
+      var x = i % S.cols, y = (i / S.cols) | 0;
+      if (Math.abs(x - sx) <= 1 && Math.abs(y - sy) <= 1) continue;
+      cand.push(i);
+    }
+    for (i = cand.length - 1; i > 0; i--) {
+      var j = Math.floor(Math.random() * (i + 1));
+      var t = cand[i]; cand[i] = cand[j]; cand[j] = t;
+    }
+    for (i = 0; i < S.mines && i < cand.length; i++) S.mine[cand[i]] = 1;
+    for (i = 0; i < n; i++) {
+      var c = 0;
+      forN(i, function (k) { c += S.mine[k]; });
+      S.num[i] = c;
+    }
+    S.placed = true;
+  }
+
+  function cellPos(i) { return { x: S.ox + (i % S.cols) * S.cs, y: S.oy + ((i / S.cols) | 0) * S.cs }; }
+  function cellAt(px, py) {
+    if (S.phase !== "play" && S.phase !== "dead" && S.phase !== "won") return -1;
+    var x = Math.floor((px - S.ox) / S.cs), y = Math.floor((py - S.oy) / S.cs);
+    if (x < 0 || y < 0 || x >= S.cols || y >= S.rows) return -1;
+    return idx(x, y);
+  }
+
+  function open(i) {
+    if (S.phase !== "play") return;
+    if (!S.placed) placeMines(i);
+    if (S.st[i] !== HIDDEN) return;
+    if (S.mine[i]) {
+      explode(i);
+      return;
+    }
+    var q = [i], depth = [0];
+    S.st[i] = OPEN;
+    S.at[i] = S.clock;
+    S.opened++;
+    for (var k = 0; k < q.length; k++) {
+      var c = q[k];
+      if (S.num[c]) continue;
+      var d = depth[k] + 1;
+      forN(c, function (nb) {
+        if (S.st[nb] === HIDDEN && !S.mine[nb]) {
+          S.st[nb] = OPEN;
+          S.at[nb] = S.clock + d * 0.016;
+          S.opened++;
+          q.push(nb);
+          depth.push(d);
+        }
+      });
+    }
+    if (q.length > 1) SFX.open(q.length);
+    else SFX.click();
+    if (q.length > 12 && !S.demo) G.shake(1, 0.08);
+    checkWin();
+  }
+  function chord(i) {
+    if (S.phase !== "play" || S.st[i] !== OPEN || !S.num[i]) return false;
+    var f = 0, hidden = [];
+    forN(i, function (k) {
+      if (S.st[k] === FLAG) f++;
+      else if (S.st[k] === HIDDEN) hidden.push(k);
+    });
+    if (!hidden.length) return false;
+    if (f !== S.num[i]) {
+      S.deny = { cells: hidden, t: 0 };
+      SFX.deny();
+      return false;
+    }
+    SFX.chord();
+    for (var k = 0; k < hidden.length && S.phase === "play"; k++) open(hidden[k]);
+    return true;
+  }
+  function toggleFlag(i) {
+    if (S.phase !== "play") return;
+    if (S.st[i] === HIDDEN) {
+      S.st[i] = FLAG;
+      S.flags++;
+      S.at[i] = S.clock;
+      SFX.flag();
+      var p = cellPos(i);
+      G.burst(p.x + S.cs / 2, p.y + S.cs / 2, { n: S.demo ? 3 : 6, colors: [C.red, "#ffffff", "#ff9a9a"], speed: 50, life: 0.35 });
+    } else if (S.st[i] === FLAG) {
+      S.st[i] = HIDDEN;
+      S.flags--;
+      SFX.unflag();
+    } else if (S.st[i] === OPEN) {
+      chord(i);
+    }
+  }
+  function primary(i) {
+    if (S.phase !== "play") return;
+    if (S.st[i] === OPEN) chord(i);
+    else if (S.st[i] === HIDDEN) open(i);
+  }
+
+  function explode(i) {
+    S.phase = "dead";
+    S.boom = i;
+    S.st[i] = OPEN;
+    S.at[i] = S.clock;
+    S.endT = 0;
+    var p = cellPos(i), cx = p.x + S.cs / 2, cy = p.y + S.cs / 2;
+    G.burst(cx, cy, { n: S.demo ? 20 : 60, colors: [C.red, "#ffb04f", "#ffffff", "#ffd23f"], speed: 200, life: 0.9, size: 2, gravity: 80 });
+    G.burst(cx, cy, { n: 20, colors: ["#3a4a60", "#8fa3bf"], speed: 120, life: 0.7, size: 1, gravity: 160 });
+    G.shake(S.demo ? 3 : 7, 0.5);
+    if (!S.demo) G.flash("#ff4f4f", 0.35, 0.5);
+    SFX.boom();
+    // other mines go off in a ring outward
+    var ix = i % S.cols, iy = (i / S.cols) | 0, list = [];
+    for (var k = 0; k < S.mine.length; k++) {
+      if (!S.mine[k] || k === i || S.st[k] === FLAG) continue;
+      var dx = (k % S.cols) - ix, dy = ((k / S.cols) | 0) - iy;
+      list.push({ k: k, d: Math.sqrt(dx * dx + dy * dy) });
+    }
+    list.sort(function (a, b) { return a.d - b.d; });
+    S.chain = list;
+    S.chainT = 0;
+    S.chainN = 0;
+  }
+  function checkWin() {
+    if (S.phase !== "play") return;
+    if (S.opened < S.cols * S.rows - S.mines) return;
+    S.phase = "won";
+    S.endT = 0;
+    S.winT = S.clock;
+    for (var i = 0; i < S.mine.length; i++) {
+      if (S.mine[i] && S.st[i] !== FLAG) {
+        S.st[i] = FLAG;
+        S.flags++;
+        var x = i % S.cols, y = (i / S.cols) | 0;
+        S.at[i] = S.clock + 0.2 + (x + y) * 0.02;
+      }
+    }
+    SFX.win();
+    if (!S.demo) G.flash("#4fd1ff", 0.3, 0.3);
+  }
+
+  function finish() {
+    if (S.demo) {
+      var d = S.diff;
+      setupBoard(d);
+      return;
+    }
+    var D = DIFFS[S.diff];
+    var pct = Math.floor((S.opened / (S.cols * S.rows - S.mines)) * 100);
+    if (S.phase === "won") {
+      var key = "best" + S.diff;
+      var prev = G.load(key, 0);
+      var t = Math.round(S.elapsed * 10) / 10;
+      var nb = !prev || t < prev;
+      if (nb) G.save(key, t);
+      G.gameOver({ win: true, level: S.diff + 1, message: "FIELD CLEARED!", sub: D.name + "  ·  " + fmtTime(t) + (nb ? "  ·  NEW BEST!" : "  ·  BEST " + fmtTime(prev)), silent: true });
+    } else {
+      G.gameOver({ message: "BOOM!", sub: D.name + "  ·  " + pct + "% CLEARED  ·  " + fmtTime(Math.round(S.elapsed * 10) / 10) });
+    }
+  }
+
+  // ------------------------------------------------------------------ demo AI
+  function aiStep() {
+    if (S.phase !== "play") return;
+    var n = S.cols * S.rows;
+    if (!S.placed) {
+      aiAct(idx((S.cols / 2) | 0, (S.rows / 2) | 0), "open");
+      return;
+    }
+    for (var i = 0; i < n; i++) {
+      if (S.st[i] !== OPEN || !S.num[i]) continue;
+      var f = 0, hid = [];
+      forN(i, function (k) {
+        if (S.st[k] === FLAG) f++;
+        else if (S.st[k] === HIDDEN) hid.push(k);
+      });
+      if (!hid.length) continue;
+      if (S.num[i] - f === hid.length) { aiAct(hid[0], "flag"); return; }
+      if (S.num[i] === f) { aiAct(i, "chord"); return; }
+    }
+    // guess: prefer a hidden cell touching the frontier least
+    var cand = [];
+    for (i = 0; i < n; i++) if (S.st[i] === HIDDEN) cand.push(i);
+    if (cand.length) aiAct(cand[Math.floor(Math.random() * cand.length)], "open");
+  }
+  function aiAct(i, kind) {
+    S.ai = { i: i, kind: kind, t: 0 };
+  }
+  function demoTick(dt) {
+    if (S.phase === "dead" || S.phase === "won") return;
+    if (S.ai) {
+      // glide the cursor to the target, then act
+      var tx = S.ai.i % S.cols, ty = (S.ai.i / S.cols) | 0;
+      S.ai.t += dt;
+      S.fcx += (tx - S.fcx) * Math.min(1, dt * 14);
+      S.fcy += (ty - S.fcy) * Math.min(1, dt * 14);
+      if (S.ai.t > 0.2) {
+        S.cx = tx;
+        S.cy = ty;
+        var a = S.ai;
+        S.ai = null;
+        if (a.kind === "flag") toggleFlag(a.i);
+        else if (a.kind === "chord") chord(a.i);
+        else open(a.i);
+        S.aiWait = 0.12;
+      }
+      return;
+    }
+    S.aiWait -= dt;
+    if (S.aiWait <= 0) aiStep();
+  }
+
+  // ------------------------------------------------------------------ HUD geometry
+  var FACE_BTN = { x: W / 2 - 11, y: 1, w: 22, h: 20 };
+  var MODE_BTN = { x: W / 2 + 16, y: 1, w: 22, h: 20 };
+  var MENU_BTN = { x: W / 2 - 60, y: 3, w: 40, h: 16 };
+  function menuCards() {
+    var cw = 104, ch = 118, gap = 12, total = cw * 3 + gap * 2;
+    var x0 = Math.round(W / 2 - total / 2), y0 = 54;
+    return DIFFS.map(function (d, i) { return { x: x0 + i * (cw + gap), y: y0, w: cw, h: ch }; });
+  }
+
+  // ------------------------------------------------------------------ update
+  function updateMenu(dt) {
+    var inp = G.input, pt = G.pointer;
+    S.menuT += dt;
+    if (inp.pressed("left") || inp.pressed("up")) { S.menuSel = (S.menuSel + 2) % 3; SFX.move(); }
+    if (inp.pressed("right") || inp.pressed("down")) { S.menuSel = (S.menuSel + 1) % 3; SFX.move(); }
+    var cards = menuCards();
+    if (!ptrLock && pt.moved && pt.type === "mouse") {
+      for (var i = 0; i < 3; i++) if (inBox(pt, cards[i]) && S.menuSel !== i) { S.menuSel = i; SFX.move(); }
+    }
+    var pick = -1;
+    if (S.menuT > 0.15 && (inp.pressed("a") || inp.pressed("start"))) pick = S.menuSel;
+    if (!ptrLock && pt.tap) for (i = 0; i < 3; i++) if (inBox(pt, cards[i])) pick = i;
+    if (pick >= 0) {
+      lastDiff = pick;
+      G.save("diff", pick);
+      setupBoard(pick);
+      G.time = 0;
+      G.sfx("select");
+    }
+  }
+
+  function moveCursor(dx, dy) {
+    S.cx = Math.max(0, Math.min(S.cols - 1, S.cx + dx));
+    S.cy = Math.max(0, Math.min(S.rows - 1, S.cy + dy));
+    S.kbd = true;
+    SFX.move();
+  }
+  function keyRepeat(dt) {
+    var inp = G.input;
+    var dirs = [["left", -1, 0], ["right", 1, 0], ["up", 0, -1], ["down", 0, 1]];
+    for (var i = 0; i < 4; i++) {
+      var d = dirs[i];
+      if (inp.pressed(d[0])) {
+        moveCursor(d[1], d[2]);
+        S.rep = { dir: d[0], t: 0 };
+      }
+    }
+    if (S.rep.dir && inp[S.rep.dir]) {
+      S.rep.t += dt;
+      if (S.rep.t > 0.24) {
+        S.rep.t -= 0.055;
+        for (i = 0; i < 4; i++) if (dirs[i][0] === S.rep.dir) moveCursor(dirs[i][1], dirs[i][2]);
+      }
+    } else S.rep.dir = "";
+  }
+
+  function restart() {
+    setupBoard(S.diff);
+    G.time = 0;
+    G.sfx("select");
+  }
+  function toMenu() {
+    var d = S.diff;
+    S.phase = "menu";
+    S.menuSel = d == null ? lastDiff : d;
+    S.menuT = 0;
+    SFX.toggle();
+  }
+
+  function updatePlay(dt) {
+    var inp = G.input, pt = G.pointer;
+    if (S.phase === "play" && S.placed) S.elapsed += dt;
+    keyRepeat(dt);
+    // keys
+    var rk = !!inp.keys.KeyR, nk = !!inp.keys.KeyN;
+    if (rk && !S.rWas) { restart(); S.rWas = rk; return; }
+    if (nk && !S.nWas) { toMenu(); S.nWas = nk; return; }
+    S.rWas = rk;
+    S.nWas = nk;
+    var ci = idx(S.cx, S.cy);
+    if (inp.pressed("a") || inp.pressed("start")) { S.kbd = true; primary(ci); }
+    if (inp.pressed("b") || inp.pressed("c")) { S.kbd = true; toggleFlag(ci); }
+    if (ptrLock) return;
+    // pointer
+    var cell = cellAt(pt.x, pt.y);
+    if (pt.moved && pt.type === "mouse" && cell >= 0) {
+      S.cx = cell % S.cols;
+      S.cy = (cell / S.cols) | 0;
+      S.kbd = false;
+    }
+    if (pt.pressed && cell >= 0) S.press = { i: cell, t: 0, touch: pt.type !== "mouse" };
+    if (S.press) {
+      S.press.t += dt;
+      if (!pt.down) S.press = null;
+    }
+    if (pt.alt) {
+      S.press = null;
+      if (cell >= 0) {
+        S.kbd = false;
+        if (S.flagMode) primary(cell);
+        else toggleFlag(cell);
+        return;
+      }
+    }
+    if (pt.tap) {
+      if (inBox(pt, FACE_BTN)) { restart(); return; }
+      if (inBox(pt, MODE_BTN)) { S.flagMode = !S.flagMode; SFX.toggle(); G.toast(S.flagMode ? "TAP PLACES FLAGS" : "TAP DIGS"); return; }
+      if (inBox(pt, MENU_BTN)) { toMenu(); return; }
+      if (cell >= 0) {
+        S.kbd = false;
+        S.cx = cell % S.cols;
+        S.cy = (cell / S.cols) | 0;
+        if (S.flagMode) toggleFlag(cell);
+        else primary(cell);
+      }
+    }
+  }
+
+  function tickEnd(dt) {
+    S.endT += dt;
+    if (S.phase === "dead") {
+      S.chainT += dt;
+      var rate = 0.05 * Math.max(0.25, 1 - S.chainN / 40);
+      while (S.chain.length && S.chainT > rate) {
+        S.chainT -= rate;
+        var c = S.chain.shift();
+        S.st[c.k] = OPEN;
+        S.at[c.k] = S.clock;
+        S.chainN++;
+        var p = cellPos(c.k);
+        G.burst(p.x + S.cs / 2, p.y + S.cs / 2, { n: S.demo ? 3 : 7, colors: [C.red, "#ffb04f", "#ffffff"], speed: 90, life: 0.45, size: 1 });
+        if (S.chainN % 2 === 1) SFX.pop(S.chainN);
+        if (!S.demo && S.chainN % 6 === 0) G.shake(2, 0.1);
+      }
+      if (!S.chain.length && S.chainT > 0.9) finish();
+    } else if (S.phase === "won") {
+      if (S.endT > 0.2 && S.endT < 1.2 && Math.random() < 0.5) {
+        var rx = S.ox + Math.random() * S.cols * S.cs, ry = S.oy + Math.random() * S.rows * S.cs;
+        G.burst(rx, ry, { n: 4, colors: [C.cyan, C.gold, "#ffffff", "#7cff6b"], speed: 60, life: 0.6, size: 1 });
+      }
+      if (S.endT > 1.6) finish();
+    }
+  }
+
+  function tickFx(dt) {
+    S.clock += dt;
+    if (S.hint > 0) S.hint -= dt;
+    if (S.deny) {
+      S.deny.t += dt;
+      if (S.deny.t > 0.3) S.deny = null;
+    }
+    if (S.phase === "menu" || !S.st) return;
+    // dust as flood-filled tiles lift off
+    var budget = S.demo ? 2 : 6;
+    for (var i = 0; i < S.st.length && budget > 0; i++) {
+      if (S.st[i] === OPEN && !S.fxDone[i] && S.at[i] <= S.clock) {
+        S.fxDone[i] = 1;
+        if (i === S.boom || S.mine[i]) continue;
+        if ((i * 7) % 3 === 0) {
+          var p = cellPos(i);
+          G.burst(p.x + S.cs / 2, p.y + S.cs / 2, { n: 2, colors: [C.tileHi, C.tile], speed: 40, life: 0.3, gravity: 120 });
+          budget--;
+        }
+      }
+    }
+  }
+
+  // ------------------------------------------------------------------ drawing
+  var NUM_IMG = {};
+  function numberImage(n, sc) {
+    var key = n + "_" + sc;
+    if (NUM_IMG[key]) return NUM_IMG[key];
+    var c = canvas(5 * sc, 8 * sc), x = c.getContext("2d");
+    Arcade.text(x, String(n), 0, sc, { scale: sc, color: "#05080d" });
+    Arcade.text(x, String(n), 0, 0, { scale: sc, color: NUMC[n] });
+    NUM_IMG[key] = c;
+    return c;
+  }
+  function drawNumber(ctx, n, x, y, cs) {
+    var sc = cs >= 20 ? 2 : 1;
+    ctx.drawImage(numberImage(n, sc), x + Math.round((cs - 5 * sc) / 2), y + Math.round((cs - 7 * sc) / 2));
+  }
+  function drawBoard(g, ctx) {
+    var cs = S.cs, big = cs >= 20;
+    var tileImg = SPR["tile" + cs], hoverImg = SPR["hover" + cs], openImg = SPR["open" + cs];
+    var n = S.cols * S.rows;
+    var hoverCell = !S.kbd && g.pointer.inside && g.pointer.type === "mouse" ? cellAt(g.pointer.x, g.pointer.y) : -1;
+    var pressCell = S.press && S.press.t < 0.45 && S.phase === "play" ? S.press.i : -1;
+    // frame
+    var bw = S.cols * cs, bh = S.rows * cs;
+    ctx.fillStyle = "#06090e";
+    ctx.fillRect(S.ox - 3, S.oy - 3, bw + 6, bh + 6);
+    ctx.fillStyle = C.barHi;
+    ctx.fillRect(S.ox - 2, S.oy + bh + 1, bw + 4, 1);
+    ctx.fillRect(S.ox + bw + 1, S.oy - 2, 1, bh + 4);
+    ctx.fillStyle = "#030508";
+    ctx.fillRect(S.ox - 2, S.oy - 2, bw + 4, 1);
+    ctx.fillRect(S.ox - 2, S.oy - 2, 1, bh + 4);
+    var now = S.clock;
+    for (var i = 0; i < n; i++) {
+      var x = S.ox + (i % S.cols) * cs, y = S.oy + ((i / S.cols) | 0) * cs;
+      var st = S.st[i];
+      var revealed = st === OPEN && S.at[i] <= now;
+      if (revealed) {
+        ctx.drawImage(openImg, x, y);
+        if (S.mine[i]) {
+          if (i === S.boom) {
+            var pulse = 0.75 + 0.25 * Math.sin(now * 14);
+            ctx.fillStyle = rgba(C.red, pulse);
+            ctx.fillRect(x, y, cs, cs);
+          } else {
+            ctx.fillStyle = "rgba(255,79,79,0.18)";
+            ctx.fillRect(x, y, cs, cs);
+          }
+          var m = big ? SPR.mine2 : SPR.mine;
+          var age = now - S.at[i];
+          var sc = age < 0.12 ? 1 + (0.12 - age) * 4 : 1;
+          var mw = Math.round(m.width * sc);
+          ctx.drawImage(m, Math.round(x + (cs - mw) / 2), Math.round(y + (cs - mw) / 2), mw, mw);
+        } else if (S.num[i]) {
+          drawNumber(ctx, S.num[i], x, y, cs);
+        }
+        // lift-off flash
+        var a2 = now - S.at[i];
+        if (a2 < 0.12 && !S.mine[i]) {
+          ctx.fillStyle = "rgba(200,220,255," + (0.5 * (1 - a2 / 0.12)) + ")";
+          ctx.fillRect(x, y, cs, cs);
+        }
+      } else {
+        var hot = i === hoverCell && S.phase === "play" && st !== OPEN;
+        var pressed = i === pressCell && st === HIDDEN;
+        if (pressed) ctx.drawImage(openImg, x, y);
+        else ctx.drawImage(hot ? hoverImg : tileImg, x, y);
+        if (st === FLAG) {
+          var f = big ? SPR.flag2 : SPR.flag;
+          var fa = now - S.at[i];
+          var drop = fa >= 0 && fa < 0.15 ? Math.round((1 - fa / 0.15) * -5) : 0;
+          if (fa < 0) continue;
+          ctx.drawImage(f, x + Math.round((cs - f.width) / 2) + (big ? 1 : 1), y + Math.round((cs - f.height) / 2) + drop);
+          if (S.phase === "dead" && !S.mine[i]) {
+            // wrong flag
+            ctx.fillStyle = "#ffffff";
+            for (var k = 1; k < cs - 1; k++) {
+              ctx.fillRect(x + k, y + k, 1, 1);
+              ctx.fillRect(x + cs - 1 - k, y + k, 1, 1);
+            }
+          }
+        }
+      }
+    }
+    // chord deny flash
+    if (S.deny) {
+      ctx.fillStyle = "rgba(255,79,79," + (0.4 * (1 - S.deny.t / 0.3)) + ")";
+      for (i = 0; i < S.deny.cells.length; i++) {
+        var p = cellPos(S.deny.cells[i]);
+        ctx.fillRect(p.x, p.y, cs, cs);
+      }
+    }
+    // long-press progress ring (touch)
+    if (S.press && S.press.touch && S.phase === "play" && S.press.t > 0.12 && S.press.t < 0.45) {
+      var pp = cellPos(S.press.i);
+      var prog = (S.press.t - 0.12) / 0.33;
+      var cx = pp.x + cs / 2, cy = pp.y + cs / 2, r = cs * 0.9;
+      ctx.fillStyle = S.flagMode ? C.cyan : C.red;
+      var steps = 24;
+      for (k = 0; k < steps * prog; k++) {
+        var ang = -Math.PI / 2 + (k / steps) * Math.PI * 2;
+        ctx.fillRect(Math.round(cx + Math.cos(ang) * r) - 1, Math.round(cy + Math.sin(ang) * r) - 1, 2, 2);
+      }
+    }
+    // keyboard / demo cursor
+    if ((S.kbd || S.demo) && (S.phase === "play" || S.demo)) {
+      var ccx = S.demo && S.fcx != null ? S.fcx : S.cx, ccy = S.demo && S.fcy != null ? S.fcy : S.cy;
+      var px = Math.round(S.ox + ccx * cs), py = Math.round(S.oy + ccy * cs);
+      var bl = 1 + Math.round((Math.sin(now * 8) + 1) / 2);
+      ctx.fillStyle = C.gold;
+      var L = Math.max(3, Math.round(cs / 3));
+      ctx.fillRect(px - bl, py - bl, L, 2);
+      ctx.fillRect(px - bl, py - bl, 2, L);
+      ctx.fillRect(px + cs + bl - L, py - bl, L, 2);
+      ctx.fillRect(px + cs + bl - 2, py - bl, 2, L);
+      ctx.fillRect(px - bl, py + cs + bl - 2, L, 2);
+      ctx.fillRect(px - bl, py + cs + bl - L, 2, L);
+      ctx.fillRect(px + cs + bl - L, py + cs + bl - 2, L, 2);
+      ctx.fillRect(px + cs + bl - 2, py + cs + bl - L, 2, L);
+    }
+    // win sweep
+    if (S.phase === "won") {
+      var sw = (S.clock - S.winT) * 420 - 60;
+      ctx.save();
+      ctx.beginPath();
+      ctx.rect(S.ox, S.oy, bw, bh);
+      ctx.clip();
+      ctx.globalCompositeOperation = "lighter";
+      var gr = ctx.createLinearGradient(S.ox + sw - 40, 0, S.ox + sw + 40, 0);
+      gr.addColorStop(0, "rgba(79,209,255,0)");
+      gr.addColorStop(0.5, "rgba(140,230,255,0.35)");
+      gr.addColorStop(1, "rgba(79,209,255,0)");
+      ctx.fillStyle = gr;
+      ctx.fillRect(S.ox, S.oy, bw, bh);
+      ctx.restore();
+    }
+  }
+
+  function drawHud(g, ctx) {
+    var left = S.phase === "menu" ? 0 : S.mines - S.flags;
+    led(ctx, pad3(left), 6, 2);
+    G.text(S.phase === "menu" ? "" : DIFFS[S.diff].name, 46, 8, { color: C.dim });
+    if (S.phase === "menu") {
+      led(ctx, "000", W - 6 - 34, 2);
+      return;
+    }
+    // face
+    var face = S.phase === "dead" ? "dead" : S.phase === "won" ? "cool" : (g.pointer.down && S.press && S.phase === "play") ? "oh" : "smile";
+    var fb = FACE_BTN;
+    var pt = g.pointer;
+    var hotF = !S.demo && pt.inside && pt.type === "mouse" && inBox(pt, fb);
+    bevelBox(ctx, fb, hotF);
+    ctx.drawImage(SPR.face[face], fb.x + 5, fb.y + 4);
+    // mode toggle
+    var mb = MODE_BTN;
+    var hotM = !S.demo && pt.inside && pt.type === "mouse" && inBox(pt, mb);
+    bevelBox(ctx, mb, hotM, S.flagMode);
+    if (S.flagMode) ctx.drawImage(SPR.flag, mb.x + 7, mb.y + 5);
+    else ctx.drawImage(SPR.pick, mb.x + 7, mb.y + 6);
+    // menu
+    var nb = MENU_BTN;
+    var hotN = !S.demo && pt.inside && pt.type === "mouse" && inBox(pt, nb);
+    bevelBox(ctx, nb, hotN);
+    G.text("MENU", nb.x + nb.w / 2, nb.y + 4, { align: "center", color: hotN ? "#ffffff" : C.text });
+    // timer
+    var secs = S.phase === "menu" ? 0 : Math.floor(S.elapsed);
+    led(ctx, pad3(secs), W - 6 - 34, 2);
+    var key = S.phase === "menu" ? "" : g.isTouch ? (S.flagMode ? "FLAG MODE" : "HOLD = FLAG") : "R RESTART";
+    G.text(key, W - 46, 8, { color: S.flagMode ? C.cyan : C.dim, align: "right" });
+  }
+  function bevelBox(ctx, b, hot, on) {
+    ctx.fillStyle = on ? "#24485c" : hot ? "#4a5d78" : "#33425a";
+    ctx.fillRect(b.x, b.y, b.w, b.h);
+    ctx.fillStyle = on ? "#4fd1ff" : C.tileHi;
+    ctx.fillRect(b.x, b.y, b.w, 1);
+    ctx.fillRect(b.x, b.y, 1, b.h);
+    ctx.fillStyle = C.barLo;
+    ctx.fillRect(b.x, b.y + b.h - 1, b.w, 1);
+    ctx.fillRect(b.x + b.w - 1, b.y, 1, b.h);
+  }
+
+  var MINI = {};
+  function miniField(i, mcs) {
+    if (MINI[i]) return MINI[i];
+    var D = DIFFS[i];
+    var c = canvas(D.cols * mcs + 2, D.rows * mcs + 2), x = c.getContext("2d");
+    x.fillStyle = "#0a0e15";
+    x.fillRect(0, 0, c.width, c.height);
+    c.blink = [];
+    for (var yy = 0; yy < D.rows; yy++) {
+      for (var xx = 0; xx < D.cols; xx++) {
+        var h = ((xx * 73856093) ^ (yy * 19349663) ^ (i * 83492791)) >>> 0;
+        var openCell = (Math.abs(xx - D.cols / 2) + Math.abs(yy - D.rows / 2)) < D.rows * 0.35;
+        x.fillStyle = openCell ? (h % 7 === 0 ? NUMC[1 + (h % 3)] : "#161e2a") : h % 2 ? "#4a5d78" : "#3e4f68";
+        x.fillRect(1 + xx * mcs, 1 + yy * mcs, mcs - (mcs > 3 ? 1 : 0), mcs - (mcs > 3 ? 1 : 0));
+        if (!openCell && h % 11 === 0) c.blink.push([xx, yy]);
+      }
+    }
+    MINI[i] = c;
+    return c;
+  }
+  function drawMenu(g, ctx) {
+    var t = S.menuT;
+    G.text("CHOOSE YOUR FIELD", W / 2, 30, { scale: 2, align: "center", color: "#ffffff", shadow: "#3a4a60" });
+    var cards = menuCards();
+    for (var i = 0; i < 3; i++) {
+      var c = cards[i], D = DIFFS[i], sel = S.menuSel === i;
+      var appear = easeOut((t - i * 0.06) / 0.25);
+      var lift = sel ? -3 : 0;
+      var y = Math.round(c.y + (1 - appear) * 20) + lift;
+      ctx.globalAlpha = appear;
+      ctx.fillStyle = "rgba(0,0,0,0.4)";
+      ctx.fillRect(c.x + 2, y + 4, c.w, c.h);
+      ctx.fillStyle = sel ? "#2a3a52" : "#1b2433";
+      ctx.fillRect(c.x, y, c.w, c.h);
+      ctx.fillStyle = sel ? C.gold : C.barHi;
+      ctx.fillRect(c.x, y, c.w, 2);
+      ctx.fillRect(c.x, y + c.h - 1, c.w, 1);
+      ctx.fillRect(c.x, y, 1, c.h);
+      ctx.fillRect(c.x + c.w - 1, y, 1, c.h);
+      G.text(D.name, c.x + c.w / 2, y + 9, { scale: 2, align: "center", color: sel ? C.gold : C.text });
+      // mini field preview (cached) with a few blinking mines when selected
+      var mcs = i === 0 ? 5 : 3;
+      var mini = miniField(i, mcs);
+      var mx = Math.round(c.x + c.w / 2 - mini.width / 2), my = y + 30 + Math.round((48 - mini.height) / 2);
+      ctx.drawImage(mini, mx, my);
+      if (sel) {
+        ctx.fillStyle = C.red;
+        for (var k2 = 0; k2 < mini.blink.length; k2++) {
+          var bc = mini.blink[k2];
+          if (Math.floor(t * 3 + k2) % 4 === 0) ctx.fillRect(mx + 1 + bc[0] * mcs, my + 1 + bc[1] * mcs, mcs - (mcs > 3 ? 1 : 0), mcs - (mcs > 3 ? 1 : 0));
+        }
+      }
+      G.text(D.cols + "×" + D.rows, c.x + c.w / 2, y + 84, { align: "center", color: C.text });
+      var ml = D.mines + " MINES", mlw = G.textWidth(ml);
+      var mx0 = Math.round(c.x + c.w / 2 - (mlw + 12) / 2);
+      ctx.drawImage(SPR.mine, mx0, y + 94);
+      G.text(ml, mx0 + 12, y + 95, { color: C.dim });
+      var best = G.load("best" + i, 0);
+      G.text(best ? "BEST " + fmtTime(best) : "BEST --", c.x + c.w / 2, y + 106, { align: "center", color: best ? C.cyan : "#5a6880" });
+      ctx.globalAlpha = 1;
+    }
+    var hint = g.isTouch ? "TAP A FIELD TO START" : g.gamepad ? "D-PAD CHOOSE   A START" : "←→ CHOOSE   ENTER START   OR CLICK";
+    if (Math.floor(g.clock * 2) % 2 === 0) G.text(hint, W / 2, H - 22, { align: "center", color: C.accent });
+    var help = g.isTouch ? "TAP DIG · HOLD FLAG · TAP A NUMBER TO CHORD" : "CLICK DIG · RIGHT-CLICK OR F FLAG · CLICK A NUMBER TO CHORD";
+    G.text(help, W / 2, H - 11, { align: "center", color: "#46536a" });
+  }
+
+  function draw(g, ctx) {
+    ctx.drawImage(BG, 0, 0);
+    if (S.phase === "menu") {
+      drawHud(g, ctx);
+      drawMenu(g, ctx);
+      return;
+    }
+    drawBoard(g, ctx);
+    drawHud(g, ctx);
+  }
+
+  // ------------------------------------------------------------------ boot
+  var IS_TOUCH = false;
+  try {
+    IS_TOUCH = ("ontouchstart" in window || (navigator.maxTouchPoints || 0) > 0) && !!window.matchMedia && window.matchMedia("(pointer: coarse)").matches;
+  } catch (e) { IS_TOUCH = false; }
+
+  function startDemo() {
+    S = newState(true);
+    setupBoard(1);
+    S.fcx = S.cx;
+    S.fcy = S.cy;
+    S.aiWait = 0.6;
+  }
+
+  Arcade.run({
+    id: "minefield",
+    title: "Minefield",
+    tagline: "Think twice. Click once.",
+    accent: "#8fa3bf",
+    width: W,
+    height: H,
+    bg: "#0b0f16",
+    touch: "pointer",
+    hideScore: true,
+    keys: { KeyF: "b", KeyE: "b" },
+    controls: IS_TOUCH ? [["TAP", "DIG"], ["HOLD", "FLAG"], ["TAP NUMBER", "CHORD"]] : [["CLICK", "DIG"], ["RIGHT-CLICK / F", "FLAG"], ["ARROWS + SPACE", "PLAY BY KEYS"]],
+
+    init: function (g) {
+      G = g;
+      makeArt(g);
+      lastDiff = Math.max(0, Math.min(2, g.load("diff", 0) | 0));
+      startDemo();
+    },
+    start: function (g) {
+      S = newState(false);
+      S.menuSel = lastDiff;
+      ptrLock = true;
+    },
+    attract: function (g, dt) {
+      tickFx(dt);
+      if (S.phase === "dead" || S.phase === "won") tickEnd(dt);
+      else demoTick(dt);
+    },
+    update: function (g, dt) {
+      var pt = g.pointer;
+      if (ptrLock && !pt.down && !pt.pressed && !pt.released) ptrLock = false;
+      tickFx(dt);
+      if (S.phase === "menu") {
+        updateMenu(dt);
+        return;
+      }
+      if (S.phase === "dead" || S.phase === "won") {
+        tickEnd(dt);
+        return;
+      }
+      updatePlay(dt);
+    },
+    draw: draw,
+  });
+})();
+</script>
+</body>
+</html>

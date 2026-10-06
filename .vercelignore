@@ -1,0 +1,10 @@
+# Local tooling output (preview/harness/Blender renders)
+.render
+.claude
+blender
+docs
+scripts
+*.md
+!README.md
+.env*
+.vercel

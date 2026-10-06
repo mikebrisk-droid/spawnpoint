@@ -1,0 +1,1012 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover,user-scalable=no">
+<title>Keystorm</title>
+</head>
+<body>
+<script src="../_shared/arcade.js"></script>
+<script src="words.js"></script>
+<script>
+(function () {
+  "use strict";
+
+  var WB = window.KS_WORDS;
+  var W = 320, H = 180, PR = 2;
+  var GROUND = 150; // street level
+  var PLAY_TOP = 12;
+  var C = {
+    bg: "#0f0a04", deep: "#2b1a08", brown: "#5a3a10", amber: "#ffb347", green: "#7dff8a", red: "#ff5d5d", cream: "#f2e6d0",
+    dim: "#a8742e", ink: "#070502", gold: "#ffd84a",
+  };
+  var TURRET = { x: 160, y: 151 };
+
+  var g, S;
+  var skyLayer, cloudLayer, crtLayer, glows = {};
+
+  // ------------------------------------------------------------------ utils
+  function cnv(w, h) {
+    var c = document.createElement("canvas");
+    c.width = Math.max(1, w);
+    c.height = Math.max(1, h);
+    return c;
+  }
+  function hexA(hex, a) {
+    var n = parseInt(hex.slice(1), 16);
+    return "rgba(" + (n >> 16) + "," + ((n >> 8) & 255) + "," + (n & 255) + "," + a + ")";
+  }
+  function hash(a, b) {
+    var h = (a * 374761393 + b * 668265263) | 0;
+    h = Math.imul(h ^ (h >>> 13), 1274126177);
+    return ((h ^ (h >>> 16)) >>> 0) / 4294967296;
+  }
+  function makeGlow(color, r) {
+    var s = Math.ceil(r * PR);
+    var c = cnv(s * 2, s * 2), x = c.getContext("2d");
+    var gr = x.createRadialGradient(s, s, 0, s, s, s);
+    gr.addColorStop(0, hexA(color, 0.8));
+    gr.addColorStop(0.35, hexA(color, 0.3));
+    gr.addColorStop(1, hexA(color, 0));
+    x.fillStyle = gr;
+    x.fillRect(0, 0, s * 2, s * 2);
+    c.rad = r;
+    return c;
+  }
+  function glow(ctx, name, x, y, scale, a) {
+    var sp = glows[name];
+    if (!sp || a <= 0.01) return;
+    var r = sp.rad * scale;
+    ctx.globalCompositeOperation = "lighter";
+    ctx.globalAlpha = Math.min(1, a);
+    ctx.drawImage(sp, x - r, y - r, r * 2, r * 2);
+    ctx.globalAlpha = 1;
+    ctx.globalCompositeOperation = "source-over";
+  }
+  function roundRect(x, rx, ry, rw, rh, r) {
+    x.beginPath();
+    x.moveTo(rx + r, ry);
+    x.lineTo(rx + rw - r, ry);
+    x.quadraticCurveTo(rx + rw, ry, rx + rw, ry + r);
+    x.lineTo(rx + rw, ry + rh - r);
+    x.quadraticCurveTo(rx + rw, ry + rh, rx + rw - r, ry + rh);
+    x.lineTo(rx + r, ry + rh);
+    x.quadraticCurveTo(rx, ry + rh, rx, ry + rh - r);
+    x.lineTo(rx, ry + r);
+    x.quadraticCurveTo(rx, ry, rx + r, ry);
+    x.closePath();
+  }
+
+  // ------------------------------------------------------------------ art
+  function makeSky() {
+    var c = cnv(W * PR, H * PR), x = c.getContext("2d");
+    x.scale(PR, PR);
+    var gr = x.createLinearGradient(0, 0, 0, H);
+    gr.addColorStop(0, "#1e1107");
+    gr.addColorStop(0.35, "#33200c");
+    gr.addColorStop(0.68, "#5e3810");
+    gr.addColorStop(0.84, "#8a5416");
+    gr.addColorStop(1, "#2b1a08");
+    x.fillStyle = gr;
+    x.fillRect(0, 0, W, H);
+    var haze = x.createRadialGradient(W / 2, GROUND, 10, W / 2, GROUND, 190);
+    haze.addColorStop(0, "rgba(255,179,71,0.35)");
+    haze.addColorStop(0.5, "rgba(255,140,50,0.12)");
+    haze.addColorStop(1, "rgba(255,179,71,0)");
+    x.fillStyle = haze;
+    x.fillRect(0, 0, W, H);
+    // Stars.
+    for (var i = 0; i < 70; i++) {
+      var sx = hash(i, 1) * W, sy = 34 + hash(i, 2) * 64;
+      x.fillStyle = hexA(C.cream, 0.15 + hash(i, 3) * 0.45);
+      var big = hash(i, 4) < 0.15;
+      x.fillRect(Math.round(sx), Math.round(sy), big ? 1 : 0.5, big ? 1 : 0.5);
+    }
+    // Distant skyline silhouette.
+    var bx = 0, k = 0;
+    while (bx < W) {
+      var bw = 6 + Math.floor(hash(k, 7) * 12);
+      var bh = 10 + Math.floor(hash(k, 8) * 26);
+      x.fillStyle = "#2a1808";
+      x.fillRect(bx, GROUND - 22 - bh, bw, bh + 30);
+      x.fillStyle = hexA(C.amber, 0.18);
+      x.fillRect(bx, GROUND - 22 - bh, bw, 1);
+      for (var wy = GROUND - 20 - bh; wy < GROUND - 18; wy += 3) {
+        for (var wx = bx + 1; wx < bx + bw - 1; wx += 2) {
+          if (hash(wx * 3 + k, wy) < 0.2) {
+            x.fillStyle = hexA(C.amber, 0.35);
+            x.fillRect(wx, wy, 1, 1);
+          }
+        }
+      }
+      bx += bw + 1;
+      k++;
+    }
+    return c;
+  }
+  function makeClouds() {
+    var cw = W * 2;
+    var c = cnv(cw * PR, 52 * PR), x = c.getContext("2d");
+    x.scale(PR, PR);
+    for (var layer = 0; layer < 3; layer++) {
+      var col = ["#32200e", "#422a12", "#563818"][layer];
+      for (var i = 0; i < 46; i++) {
+        var cx = hash(i, 10 + layer) * cw;
+        var cy = 6 + layer * 7 + hash(i, 20 + layer) * 14;
+        var r = 8 + hash(i, 30 + layer) * 14;
+        for (var dx = -1; dx <= 1; dx++) {
+          x.fillStyle = col;
+          x.beginPath();
+          x.arc(cx + dx * cw, cy, r, 0, Math.PI * 2);
+          x.fill();
+          x.fillStyle = hexA("#c07a30", 0.16);
+          x.beginPath();
+          x.arc(cx + dx * cw + r * 0.1, cy + r * 0.45, r * 0.55, 0, Math.PI * 2);
+          x.fill();
+          x.fillStyle = hexA("#7a5020", 0.2);
+          x.beginPath();
+          x.arc(cx + dx * cw - r * 0.2, cy - r * 0.35, r * 0.6, 0, Math.PI * 2);
+          x.fill();
+        }
+      }
+    }
+    c.logicalW = cw;
+    return c;
+  }
+  function makeCRT() {
+    var c = cnv(W * PR, H * PR), x = c.getContext("2d");
+    x.fillStyle = "rgba(0,0,0,0.22)";
+    for (var y = 0; y < H * PR; y += 2) x.fillRect(0, y, W * PR, 1);
+    var v = x.createRadialGradient(W * PR / 2, H * PR / 2, H * PR * 0.35, W * PR / 2, H * PR / 2, W * PR * 0.62);
+    v.addColorStop(0, "rgba(0,0,0,0)");
+    v.addColorStop(1, "rgba(0,0,0,0.55)");
+    x.fillStyle = v;
+    x.fillRect(0, 0, W * PR, H * PR);
+    return c;
+  }
+
+  // ------------------------------------------------------------------ city
+  function makeCity() {
+    var b = [];
+    var widths = [30, 26, 34, 28, 0, 30, 34, 26, 30];
+    var heights = [26, 38, 22, 44, 0, 40, 24, 34, 28];
+    var x = 6;
+    for (var i = 0; i < widths.length; i++) {
+      if (!widths[i]) {
+        x += 30; // turret plaza
+        continue;
+      }
+      b.push({ x: x, w: widths[i], h: heights[i], alive: true, hitT: 0, fire: 0, seed: i * 17 + 3, roof: i % 3 });
+      x += widths[i] + 4;
+    }
+    return b;
+  }
+  function aliveCount() {
+    var n = 0;
+    for (var i = 0; i < S.city.length; i++) if (S.city[i].alive) n++;
+    return n;
+  }
+
+  // ------------------------------------------------------------------ state
+  function newState(demo) {
+    return {
+      demo: demo,
+      wave: 0, phase: "intro", phaseT: 0, toSpawn: 0, spawnT: 0, giantDone: false,
+      words: [], target: null,
+      combo: 0, bestCombo: 0, correct: 0, mistakes: 0, kills: 0, score: 0,
+      waveCorrect: 0, waveMistakes: 0, bonus: 0,
+      city: makeCity(),
+      bolts: [], beams: [], rings: [],
+      bolt: null, nextBolt: 2 + Math.random() * 3, skyFlash: 0,
+      turretA: -Math.PI / 2, recoil: 0,
+      errFlash: 0, ending: 0,
+      typeT: 0, ai: { t: 0, err: 0 },
+      cloudX: 0, pulseT: 0, pulseBeat: 0,
+      inputLog: [],
+    };
+  }
+  function mult() {
+    return Math.min(8, 1 + Math.floor(S.combo / 4));
+  }
+
+  // ------------------------------------------------------------------ words
+  function pickLength(n) {
+    var lo = Math.min(7, 3 + Math.floor((n - 1) / 2));
+    var hi = Math.min(11, 4 + n);
+    var r = g.rand();
+    return Math.round(lo + (hi - lo) * r * r);
+  }
+  function usedFirst() {
+    var u = {};
+    for (var i = 0; i < S.words.length; i++) if (!S.words[i].dead) u[S.words[i].text[0]] = 1;
+    return u;
+  }
+  function pickWord(len, used) {
+    for (var tries = 0; tries < 30; tries++) {
+      var L = Math.max(3, Math.min(11, len + (tries > 10 ? g.randInt(-2, 2) : 0)));
+      var list = WB.byLen[L];
+      if (!list) continue;
+      var w = g.pick(list);
+      if (!used[w[0]] || tries > 24) return w;
+    }
+    return "storm";
+  }
+  function spawnWord(kind, text) {
+    var alive = S.city.filter(function (b) { return b.alive; });
+    if (!alive.length) return null;
+    var b = g.pick(alive);
+    var tx = b.x + 4 + g.rand() * (b.w - 8);
+    var ty = GROUND - b.h;
+    var used = usedFirst();
+    var n = Math.max(1, S.wave);
+    if (!text) {
+      if (kind === "repair") text = g.pick(WB.repair);
+      else if (kind === "nova") text = "nova";
+      else if (kind === "giant") text = g.pick(WB.giant);
+      else text = pickWord(pickLength(n), used);
+    }
+    var tw = Arcade.textWidth(text);
+    var x0;
+    // Find a spawn x whose plate doesn't overlap fresh words near the top.
+    for (var tries = 0; tries < 12; tries++) {
+      x0 = g.rand(tw / 2 + 8, W - tw / 2 - 8);
+      var ok = true;
+      for (var i = 0; i < S.words.length; i++) {
+        var o = S.words[i];
+        if (o.y < 40 && Math.abs(o.x - x0) < (o.tw + tw) / 2 + 8) ok = false;
+      }
+      if (ok) break;
+    }
+    var speed = (13 + n * 2.3) * g.rand(0.85, 1.15);
+    if (kind === "fast") speed *= 1.6;
+    if (kind === "giant") speed = 7.5;
+    if (kind === "repair" || kind === "nova") speed *= 0.85;
+    var y0 = -6;
+    var dx = tx - x0, dy = ty - y0, len = Math.sqrt(dx * dx + dy * dy);
+    var w = {
+      text: text, tw: tw, kind: kind || "normal", typed: 0, x: x0, y: y0, vx: (dx / len) * speed, vy: (dy / len) * speed,
+      tx: tx, ty: ty, building: b, t: 0, shake: 0, dead: false, hitFlash: 0,
+    };
+    S.words.push(w);
+    return w;
+  }
+
+  function startWave(n) {
+    S.wave = n;
+    S.phase = "intro";
+    S.phaseT = 0;
+    S.toSpawn = 6 + n * 2;
+    S.spawnT = 0.6;
+    S.giantDone = n % 5 !== 0;
+    S.waveCorrect = 0;
+    S.waveMistakes = 0;
+    if (!S.demo) {
+      g.tone({ freq: 392, dur: 0.1, vol: 0.2, type: "square" });
+      g.tone({ freq: 587, dur: 0.16, vol: 0.2, type: "square", delay: 0.1 });
+    }
+  }
+
+  // ------------------------------------------------------------------ typing
+  function typeChar(ch) {
+    if (S.ending > 0 || S.phase === "intro" && S.phaseT < 0.4) return;
+    ch = ch.toLowerCase();
+    if (S.target && S.target.dead) S.target = null;
+    if (!S.target) {
+      var best = null;
+      for (var i = 0; i < S.words.length; i++) {
+        var w = S.words[i];
+        if (!w.dead && w.text[0] === ch && (!best || w.y > best.y)) best = w;
+      }
+      if (!best) {
+        miss(null);
+        return;
+      }
+      S.target = best;
+      if (!S.demo) g.tone({ freq: 660, dur: 0.03, vol: 0.1, type: "square" });
+    }
+    var t = S.target;
+    if (t.text[t.typed] === ch) {
+      t.typed++;
+      S.correct++;
+      S.waveCorrect++;
+      S.typeT += 0;
+      fireBolt(t);
+      if (!S.demo) g.tone({ freq: 900 + (t.typed / t.text.length) * 700, dur: 0.035, vol: 0.12, type: "square" });
+      if (t.typed >= t.text.length) destroyWord(t, true);
+    } else miss(t);
+  }
+  function miss(w) {
+    S.mistakes++;
+    S.waveMistakes++;
+    if (S.combo >= 8 && !S.demo) g.toast("COMBO LOST");
+    S.combo = 0;
+    S.errFlash = 0.18;
+    if (w) w.shake = 0.25;
+    if (!S.demo) {
+      g.tone({ freq: 120, to: 80, dur: 0.12, vol: 0.25, type: "sawtooth" });
+      g.shake(1, 0.08);
+    }
+  }
+  function backspace() {
+    if (S.target) {
+      S.target.typed = 0;
+      S.target = null;
+      if (!S.demo) g.tone({ freq: 300, to: 200, dur: 0.06, vol: 0.12, type: "square" });
+    }
+  }
+
+  function fireBolt(w) {
+    var a = Math.atan2(w.y - TURRET.y, w.x - TURRET.x);
+    S.bolts.push({ x: TURRET.x + Math.cos(a) * 7, y: TURRET.y - 4 + Math.sin(a) * 7, w: w, t: 0 });
+    if (S.bolts.length > 40) S.bolts.shift();
+    S.recoil = 1;
+  }
+
+  function destroyWord(w, byPlayer) {
+    w.dead = true;
+    if (S.target === w) S.target = null;
+    var kindMult = w.kind === "golden" ? 3 : w.kind === "fast" ? 2 : w.kind === "giant" ? 5 : 1;
+    if (byPlayer) {
+      S.combo++;
+      S.bestCombo = Math.max(S.bestCombo, S.combo);
+      S.kills++;
+      var pts = w.text.length * 10 * mult() * kindMult;
+      if (S.demo) S.score += pts;
+      else g.addScore(pts);
+      w.pts = pts;
+      S.beams.push({ x1: TURRET.x, y1: TURRET.y - 4, x2: w.x, y2: w.y, t: 0, col: w.kind === "repair" ? C.green : w.kind === "golden" ? C.gold : C.green });
+      S.recoil = 1.5;
+      S.rings.push({ x: w.x, y: w.y, t: 0, r: w.kind === "giant" ? 40 : 18, col: w.kind === "golden" ? C.gold : C.amber, text: "+" + pts });
+      if (!S.demo) {
+        g.tone({ freq: 1600, to: 200, dur: 0.14, vol: 0.2, type: "sawtooth" });
+        g.noise({ dur: 0.25, vol: 0.3, filter: 2500, to: 200 });
+        g.shake(w.kind === "giant" ? 5 : 1.5, w.kind === "giant" ? 0.4 : 0.12);
+        if (w.kind === "giant") g.flash(C.amber, 0.25, 0.35);
+        if (S.combo > 0 && S.combo % 10 === 0) {
+          g.sfx("power");
+          g.toast("COMBO " + S.combo + "!");
+        }
+      }
+      var n = w.kind === "giant" ? 70 : 22;
+      g.burst(w.x, w.y, { n: n, colors: [C.amber, C.green, C.cream, "#ff8a3a"], speed: w.kind === "giant" ? 140 : 90, life: 0.6, drag: 0.86 });
+      if (w.kind === "repair") repairCity();
+      if (w.kind === "nova") nova();
+    }
+  }
+  function repairCity() {
+    var dead = S.city.filter(function (b) { return !b.alive; });
+    if (!dead.length) {
+      if (!S.demo) g.addScore(250);
+      return;
+    }
+    var b = g.pick(dead);
+    b.alive = true;
+    b.hitT = 0;
+    b.fire = 0;
+    b.rebuilt = 1;
+    if (!S.demo) {
+      g.sfx("power");
+      g.toast("BUILDING RESTORED");
+    }
+    g.burst(b.x + b.w / 2, GROUND - b.h / 2, { n: 30, colors: [C.green, C.cream], speed: 70, life: 0.7 });
+  }
+  function nova() {
+    if (!S.demo) {
+      g.flash(C.cream, 0.3, 0.5);
+      g.sfx("explode");
+    }
+    for (var i = 0; i < S.words.length; i++) {
+      var w = S.words[i];
+      if (!w.dead) destroyWord(w, true);
+    }
+  }
+
+  function impact(w) {
+    w.dead = true;
+    if (S.target === w) S.target = null;
+    var b = w.building;
+    if (!b.alive) {
+      var best = null, bd = 1e9;
+      for (var i = 0; i < S.city.length; i++) {
+        var c = S.city[i];
+        var d = Math.abs(c.x + c.w / 2 - w.x);
+        if (c.alive && d < bd) { bd = d; best = c; }
+      }
+      b = best;
+    }
+    var hits = w.kind === "giant" ? 3 : 1;
+    var x = w.x, y = w.y;
+    for (var k = 0; k < hits && b; k++) {
+      b.alive = false;
+      b.hitT = 1;
+      b.fire = 1;
+      g.burst(b.x + b.w / 2, GROUND - b.h / 2, { n: 30, colors: [C.red, C.amber, "#ff8a3a", C.cream], speed: 110, life: 0.8, gravity: 60 });
+      var nb = null;
+      bd = 1e9;
+      for (i = 0; i < S.city.length; i++) {
+        c = S.city[i];
+        d = Math.abs(c.x - b.x);
+        if (c.alive && d < bd) { bd = d; nb = c; }
+      }
+      b = nb;
+    }
+    S.combo = 0;
+    S.rings.push({ x: x, y: y, t: 0, r: 30, col: C.red, text: "" });
+    if (!S.demo) {
+      g.shake(5, 0.35);
+      g.flash(C.red, 0.2, 0.3);
+      g.noise({ dur: 0.6, vol: 0.5, filter: 900, to: 60 });
+      g.tone({ freq: 90, to: 40, dur: 0.5, vol: 0.35, type: "square" });
+    }
+    if (aliveCount() === 0) {
+      if (S.demo) {
+        // Attract mode: the city rises again.
+        S.city.forEach(function (c) { c.alive = true; c.fire = 0; });
+      } else S.ending = 0.001;
+    }
+  }
+
+  // ------------------------------------------------------------------ update
+  function update(dt) {
+    S.phaseT += dt;
+    S.errFlash = Math.max(0, S.errFlash - dt);
+    S.recoil = Math.max(0, S.recoil - dt * 6);
+    S.skyFlash = Math.max(0, S.skyFlash - dt * 3);
+    S.cloudX += dt * 3;
+    var i;
+
+    if (S.ending > 0) {
+      S.ending += dt;
+      if (S.ending > 1.4) {
+        var mins = Math.max(1 / 60, S.playT / 60);
+        var wpm = Math.round(S.correct / 5 / mins);
+        var acc = S.correct + S.mistakes ? Math.round((S.correct / (S.correct + S.mistakes)) * 100) : 100;
+        g.gameOver({ message: "CITY LOST", sub: "WAVE " + S.wave + "  ·  " + wpm + " WPM  ·  " + acc + "% ACC  ·  BEST COMBO " + S.bestCombo });
+      }
+    } else S.playT = (S.playT || 0) + dt;
+
+    // Lightning ambience.
+    S.nextBolt -= dt;
+    if (S.nextBolt <= 0) {
+      S.nextBolt = g.rand(4, 9);
+      var bx = g.rand(20, W - 20), pts = [bx, 18];
+      var y = 18;
+      while (y < 110) {
+        y += g.rand(6, 14);
+        bx += g.rand(-9, 9);
+        pts.push(bx, y);
+      }
+      S.bolt = { pts: pts, t: 0 };
+      S.skyFlash = 1;
+      if (!S.demo) g.noise({ dur: 1.4, vol: 0.18, filter: 380, to: 50, delay: g.rand(0.2, 0.7) });
+    }
+    if (S.bolt) {
+      S.bolt.t += dt;
+      if (S.bolt.t > 0.3) S.bolt = null;
+    }
+
+    // Waves.
+    if (S.ending <= 0) {
+      if (S.phase === "intro") {
+        if (S.phaseT > 1.8) {
+          S.phase = "wave";
+          S.phaseT = 0;
+        }
+      } else if (S.phase === "wave") {
+        S.spawnT -= dt;
+        if (!S.giantDone && S.phaseT > 1.5) {
+          S.giantDone = true;
+          spawnWord("giant");
+        }
+        if (S.toSpawn > 0 && S.spawnT <= 0) {
+          var n = S.wave;
+          S.spawnT = Math.max(0.55, 2.05 - n * 0.15) * g.rand(0.8, 1.2);
+          S.toSpawn--;
+          var anyDead = S.city.some(function (b) { return !b.alive; });
+          var hasRepair = S.words.some(function (w) { return !w.dead && w.kind === "repair"; });
+          var kind = "normal";
+          var r = g.rand();
+          if (anyDead && !hasRepair && r < 0.14) kind = "repair";
+          else if (n >= 4 && r < 0.19 && S.words.length >= 3) kind = "nova";
+          else if (n >= 3 && r < 0.32) kind = "fast";
+          else if (n >= 2 && r < 0.42) kind = "golden";
+          spawnWord(kind);
+        }
+        var live = 0;
+        for (i = 0; i < S.words.length; i++) if (!S.words[i].dead) live++;
+        if (S.toSpawn <= 0 && S.giantDone && live === 0) {
+          S.phase = "clear";
+          S.phaseT = 0;
+          var acc = S.waveCorrect + S.waveMistakes ? S.waveCorrect / (S.waveCorrect + S.waveMistakes) : 1;
+          S.waveAcc = Math.round(acc * 100);
+          S.bonus = Math.round(S.wave * 100 * acc * acc / 10) * 10;
+          if (S.demo) S.score += S.bonus;
+          else {
+            g.addScore(S.bonus);
+            [523, 659, 784, 1047].forEach(function (f, k) { g.tone({ freq: f, dur: 0.12, vol: 0.2, type: "triangle", delay: k * 0.08 }); });
+          }
+        }
+      } else if (S.phase === "clear") {
+        if (S.phaseT > 2.6) startWave(S.wave + 1);
+      }
+    }
+
+    // Words.
+    for (i = 0; i < S.words.length; i++) {
+      var w = S.words[i];
+      if (w.dead) continue;
+      w.t += dt;
+      w.shake = Math.max(0, w.shake - dt);
+      w.x += w.vx * dt;
+      w.y += w.vy * dt;
+      if (w.y >= w.ty) impact(w);
+    }
+    for (i = S.words.length - 1; i >= 0; i--) if (S.words[i].dead) S.words.splice(i, 1);
+
+    // Bolts, beams, rings.
+    for (i = S.bolts.length - 1; i >= 0; i--) {
+      var b = S.bolts[i];
+      b.t += dt;
+      var tx = b.w.x, ty = b.w.y;
+      var dx = tx - b.x, dy = ty - b.y, d = Math.sqrt(dx * dx + dy * dy);
+      var step = 520 * dt;
+      if (d <= step || b.w.dead || b.t > 0.6) {
+        if (!b.w.dead) g.burst(tx, ty, { n: 3, colors: [C.green, C.cream], speed: 40, life: 0.2 });
+        S.bolts.splice(i, 1);
+        continue;
+      }
+      b.px = b.x;
+      b.py = b.y;
+      b.x += (dx / d) * step;
+      b.y += (dy / d) * step;
+    }
+    for (i = S.beams.length - 1; i >= 0; i--) {
+      S.beams[i].t += dt;
+      if (S.beams[i].t > 0.16) S.beams.splice(i, 1);
+    }
+    for (i = S.rings.length - 1; i >= 0; i--) {
+      S.rings[i].t += dt;
+      if (S.rings[i].t > 0.8) S.rings.splice(i, 1);
+    }
+    for (i = 0; i < S.city.length; i++) {
+      var c = S.city[i];
+      c.hitT = Math.max(0, c.hitT - dt * 2);
+      if (c.rebuilt) c.rebuilt = Math.max(0, c.rebuilt - dt);
+    }
+
+    // Turret aim.
+    var aimAt = S.target || lowestWord();
+    var want = aimAt ? Math.atan2(aimAt.y - TURRET.y, aimAt.x - TURRET.x) : -Math.PI / 2;
+    want = Math.max(-Math.PI + 0.25, Math.min(-0.25, want));
+    S.turretA += (want - S.turretA) * Math.min(1, dt * 14);
+
+    if (S.demo) demoTyping(dt);
+    else tensionPulse();
+  }
+
+  function lowestWord() {
+    var best = null;
+    for (var i = 0; i < S.words.length; i++) {
+      var w = S.words[i];
+      if (!w.dead && (!best || w.y > best.y)) best = w;
+    }
+    return best;
+  }
+
+  function demoTyping(dt) {
+    var ai = S.ai;
+    ai.t -= dt;
+    if (ai.t > 0) return;
+    ai.t = g.rand(0.11, 0.21);
+    var w = S.target || lowestWord();
+    if (!w || w.y < 62) return;
+    if (g.chance(0.04)) {
+      typeChar("q");
+      return;
+    }
+    typeChar(w.text[w.typed]);
+  }
+
+  // A soft heartbeat that quickens as meteors get close to the city.
+  function tensionPulse() {
+    var A = g.audio;
+    if (!A || S.ending > 0) return;
+    var low = lowestWord();
+    var danger = low ? Math.max(0, Math.min(1, (low.y - 40) / (GROUND - 60))) : 0;
+    var bpm = 70 + danger * 70 + S.wave * 2;
+    var now = A.ctx.currentTime;
+    if (!S.pulseNext || S.pulseNext < now) S.pulseNext = now + 0.05;
+    if (S.pulseNext < now + 0.15) {
+      var t = S.pulseNext;
+      try {
+        var o = A.ctx.createOscillator(), gn = A.ctx.createGain();
+        o.type = "triangle";
+        o.frequency.setValueAtTime(S.pulseBeat % 2 ? 49 : 55, t);
+        o.frequency.exponentialRampToValueAtTime(35, t + 0.18);
+        gn.gain.setValueAtTime(0.0001, t);
+        gn.gain.exponentialRampToValueAtTime(0.09 + danger * 0.08, t + 0.01);
+        gn.gain.exponentialRampToValueAtTime(0.0001, t + 0.22);
+        o.connect(gn);
+        gn.connect(A.out);
+        o.start(t);
+        o.stop(t + 0.25);
+      } catch (e) { /* ignore */ }
+      S.pulseBeat++;
+      S.pulseNext += (60 / bpm) * (S.pulseBeat % 2 ? 0.42 : 1.58);
+    }
+  }
+
+  // ------------------------------------------------------------------ drawing
+  function drawBuilding(ctx, b, t) {
+    var top = GROUND - b.h;
+    if (!b.alive) {
+      // Rubble + smoke + embers.
+      ctx.fillStyle = "#1a1006";
+      ctx.fillRect(b.x, GROUND - 7, b.w, 7);
+      for (var k = 0; k < 6; k++) {
+        var rx = b.x + hash(b.seed, k) * (b.w - 6);
+        var rh = 3 + hash(b.seed, k + 9) * 6;
+        ctx.fillStyle = k % 2 ? "#2b1a08" : "#3a240c";
+        ctx.fillRect(Math.round(rx), GROUND - rh, 6, rh);
+      }
+      ctx.fillStyle = hexA(C.amber, 0.5);
+      ctx.fillRect(b.x, GROUND - 7, b.w, 1);
+      for (k = 0; k < 4; k++) {
+        var ph = (t * 0.5 + hash(b.seed, k + 20)) % 1;
+        var sx = b.x + b.w * (0.2 + hash(b.seed, k + 30) * 0.6) + Math.sin(t * 2 + k) * 3 * ph;
+        ctx.fillStyle = hexA("#3a2a1a", 0.5 * (1 - ph));
+        ctx.beginPath();
+        ctx.arc(sx, GROUND - 8 - ph * 30, 2 + ph * 6, 0, Math.PI * 2);
+        ctx.fill();
+      }
+      if (Math.floor(t * 8 + b.seed) % 3) {
+        glow(ctx, "red", b.x + b.w / 2, GROUND - 5, 0.9, 0.35);
+        ctx.fillStyle = C.red;
+        ctx.fillRect(Math.round(b.x + b.w / 2 - 1 + Math.sin(t * 9) * 3), GROUND - 9, 2, 2);
+      }
+      return;
+    }
+    var flash = b.rebuilt > 0 ? b.rebuilt : 0;
+    ctx.fillStyle = "#170e05";
+    ctx.fillRect(b.x, top, b.w, b.h);
+    // Roof details.
+    ctx.fillStyle = "#170e05";
+    if (b.roof === 0) ctx.fillRect(b.x + b.w / 2 - 1, top - 6, 2, 6);
+    else if (b.roof === 1) ctx.fillRect(b.x + 3, top - 3, 8, 3);
+    else {
+      ctx.fillRect(b.x + 2, top - 2, b.w - 4, 2);
+      ctx.fillRect(b.x + 5, top - 4, b.w - 10, 2);
+    }
+    if (b.roof === 0 && Math.floor(t * 1.5 + b.seed) % 2) {
+      ctx.fillStyle = C.red;
+      ctx.fillRect(b.x + b.w / 2 - 1, top - 7, 2, 1);
+    }
+    // Outline glow.
+    ctx.strokeStyle = hexA(flash ? C.green : C.amber, 0.75);
+    ctx.lineWidth = 0.75;
+    ctx.strokeRect(b.x + 0.5, top + 0.5, b.w - 1, b.h - 1);
+    // Windows.
+    for (var wy = top + 4; wy < GROUND - 3; wy += 4) {
+      for (var wx = b.x + 3; wx < b.x + b.w - 3; wx += 4) {
+        var on = hash(wx * 7 + b.seed, wy + Math.floor(t * 0.3 + hash(wx, wy) * 5)) < 0.55;
+        if (!on) continue;
+        ctx.fillStyle = hash(wx, wy) < 0.12 ? C.cream : hexA(C.amber, 0.75);
+        ctx.fillRect(wx, wy, 2, 2);
+      }
+    }
+    if (b.hitT > 0 || flash) {
+      ctx.fillStyle = hexA(flash ? C.green : C.red, (b.hitT || flash) * 0.4);
+      ctx.fillRect(b.x, top, b.w, b.h);
+    }
+  }
+
+  function drawTurret(ctx) {
+    var x = TURRET.x, y = TURRET.y;
+    ctx.fillStyle = "#170e05";
+    ctx.fillRect(x - 12, y + 1, 24, 6);
+    ctx.fillStyle = C.dim;
+    ctx.fillRect(x - 12, y + 1, 24, 1);
+    // Barrel.
+    var a = S.turretA, r = 4 - S.recoil * 1.5;
+    ctx.strokeStyle = C.cream;
+    ctx.lineWidth = 2.2;
+    ctx.lineCap = "round";
+    ctx.beginPath();
+    ctx.moveTo(x + Math.cos(a) * 2, y - 3 + Math.sin(a) * 2);
+    ctx.lineTo(x + Math.cos(a) * (r + 7), y - 3 + Math.sin(a) * (r + 7));
+    ctx.stroke();
+    ctx.fillStyle = "#2b1a08";
+    ctx.beginPath();
+    ctx.arc(x, y - 1, 6, Math.PI, 0);
+    ctx.fill();
+    ctx.strokeStyle = C.amber;
+    ctx.lineWidth = 0.8;
+    ctx.stroke();
+    ctx.fillStyle = S.target ? C.green : C.amber;
+    ctx.fillRect(x - 1, y - 4, 2, 2);
+    glow(ctx, S.target ? "green" : "amber", x, y - 3, 0.7, 0.5 + S.recoil * 0.3);
+  }
+
+  function drawWord(ctx, w, t) {
+    var sx = w.shake > 0 ? Math.sin(t * 80) * 2 : 0;
+    var x = w.x + sx, y = w.y;
+    var giant = w.kind === "giant";
+    var col = w.kind === "fast" ? C.red : w.kind === "repair" ? C.green : w.kind === "golden" ? C.gold : w.kind === "nova" ? C.cream : C.amber;
+    var locked = S.target === w;
+    var tw = w.tw;
+    var pw = tw + 8, ph = giant ? 15 : 11;
+    var px = Math.round(x - pw / 2), py = Math.round(y - ph / 2);
+    // Flame trail streaming back from the plate.
+    var sp = Math.sqrt(w.vx * w.vx + w.vy * w.vy) || 1;
+    var ux = -w.vx / sp, uy = -w.vy / sp;
+    var flick = Math.sin(t * 23 + w.x) * 3;
+    var layers = [[giant ? 64 : 38, C.red, 0.22, 1.0], [giant ? 46 : 27, col, 0.38, 0.8], [giant ? 26 : 15, C.cream, 0.5, 0.45]];
+    for (var L = 0; L < layers.length; L++) {
+      var len = layers[L][0] + flick, half = (pw / 2) * layers[L][3];
+      var nx = -uy, ny = ux;
+      ctx.globalAlpha = layers[L][2];
+      ctx.fillStyle = layers[L][1];
+      ctx.beginPath();
+      ctx.moveTo(x + nx * half, y + ny * half);
+      ctx.lineTo(x - nx * half, y - ny * half);
+      ctx.lineTo(x + ux * len, y + uy * len);
+      ctx.closePath();
+      ctx.fill();
+    }
+    ctx.globalAlpha = 1;
+    // Embers shed by the meteor.
+    for (var k = 0; k < (giant ? 8 : 4); k++) {
+      var ph2 = (t * 1.6 + k * 0.29 + w.x * 0.01) % 1;
+      var ex = x + ux * (6 + ph2 * 30) + Math.sin(k * 7 + t * 3) * (pw * 0.3);
+      var ey = y + uy * (6 + ph2 * 30);
+      ctx.fillStyle = hexA(k % 2 ? C.amber : C.cream, 1 - ph2);
+      ctx.fillRect(Math.round(ex), Math.round(ey), 1, 1);
+    }
+    glow(ctx, w.kind === "fast" ? "red" : w.kind === "repair" ? "green" : "amber", x, y, giant ? 3.2 : 1.6 + tw / 60, 0.55);
+    // Plate (the meteor's nucleus).
+    roundRect(ctx, px, py, pw, ph, 3);
+    ctx.fillStyle = locked ? "rgba(8,26,10,0.92)" : "rgba(20,12,4,0.9)";
+    ctx.fill();
+    ctx.strokeStyle = locked ? C.green : hexA(col, 0.9);
+    ctx.lineWidth = locked ? 1.2 : 0.8;
+    ctx.stroke();
+    var typed = w.text.slice(0, w.typed).toUpperCase();
+    var rest = w.text.slice(w.typed).toUpperCase();
+    var ty = py + Math.round((ph - 7) / 2);
+    if (typed) g.text(typed, px + 4, ty, { color: C.green });
+    g.text(rest, px + 4 + Arcade.textWidth(typed) + (typed ? 1 : 0), ty, { color: w.kind === "normal" ? C.cream : col });
+    if (w.kind !== "normal") {
+      var tag = w.kind === "repair" ? "+CITY" : w.kind === "nova" ? "NOVA!" : w.kind === "fast" ? "×2" : w.kind === "golden" ? "×3" : "×5";
+      g.text(tag, px + pw + 3, ty, { color: col, alpha: 0.9, outline: C.ink });
+    }
+    if (locked) {
+      var o = 2 + Math.sin(t * 12);
+      ctx.fillStyle = C.green;
+      var cx0 = px - o, cy0 = py - o, cx1 = px + pw + o, cy1 = py + ph + o;
+      ctx.fillRect(cx0, cy0, 4, 1); ctx.fillRect(cx0, cy0, 1, 4);
+      ctx.fillRect(cx1 - 4, cy0, 4, 1); ctx.fillRect(cx1 - 1, cy0, 1, 4);
+      ctx.fillRect(cx0, cy1 - 1, 4, 1); ctx.fillRect(cx0, cy1 - 4, 1, 4);
+      ctx.fillRect(cx1 - 4, cy1 - 1, 4, 1); ctx.fillRect(cx1 - 1, cy1 - 4, 1, 4);
+    }
+  }
+
+  function draw(ctx) {
+    var t = g.clock;
+    ctx.drawImage(skyLayer, 0, 0, W, H);
+    // Storm clouds (scrolling) + lightning.
+    var cw = cloudLayer.logicalW;
+    var cx = -(S.cloudX % cw);
+    ctx.drawImage(cloudLayer, cx, 0, cw, 52);
+    ctx.drawImage(cloudLayer, cx + cw, 0, cw, 52);
+    if (S.skyFlash > 0) {
+      ctx.globalAlpha = S.skyFlash * 0.25;
+      ctx.fillStyle = C.cream;
+      ctx.fillRect(0, 0, W, GROUND);
+      ctx.globalAlpha = 1;
+    }
+    if (S.bolt && Math.floor(S.bolt.t * 30) % 3 !== 2) {
+      var p = S.bolt.pts;
+      ctx.lineJoin = "round";
+      ctx.lineWidth = 3;
+      ctx.strokeStyle = hexA(C.amber, 0.3);
+      ctx.beginPath();
+      ctx.moveTo(p[0], p[1]);
+      for (var i = 2; i < p.length; i += 2) ctx.lineTo(p[i], p[i + 1]);
+      ctx.stroke();
+      ctx.lineWidth = 1;
+      ctx.strokeStyle = C.cream;
+      ctx.stroke();
+    }
+
+    // City.
+    for (i = 0; i < S.city.length; i++) drawBuilding(ctx, S.city[i], t);
+    // Street.
+    ctx.fillStyle = "#140c04";
+    ctx.fillRect(0, GROUND, W, 14);
+    ctx.fillStyle = hexA(C.amber, 0.65);
+    ctx.fillRect(0, GROUND, W, 1);
+    for (var lx = ((-t * 20) % 16 + 16) % 16; lx < W; lx += 16) {
+      ctx.fillStyle = hexA(C.amber, 0.25);
+      ctx.fillRect(Math.round(lx), GROUND + 7, 6, 1);
+    }
+    drawTurret(ctx);
+
+    // Words.
+    for (i = 0; i < S.words.length; i++) if (S.words[i] !== S.target) drawWord(ctx, S.words[i], t);
+    if (S.target && !S.target.dead) drawWord(ctx, S.target, t);
+
+    // Bolts + beams + rings.
+    for (i = 0; i < S.bolts.length; i++) {
+      var b = S.bolts[i];
+      ctx.fillStyle = C.green;
+      ctx.fillRect(Math.round(b.x) - 1, Math.round(b.y) - 1, 2, 2);
+      if (b.px != null) {
+        ctx.strokeStyle = hexA(C.green, 0.5);
+        ctx.lineWidth = 1;
+        ctx.beginPath();
+        ctx.moveTo(b.px, b.py);
+        ctx.lineTo(b.x, b.y);
+        ctx.stroke();
+      }
+    }
+    for (i = 0; i < S.beams.length; i++) {
+      var bm = S.beams[i];
+      var a = 1 - bm.t / 0.16;
+      ctx.lineCap = "round";
+      ctx.strokeStyle = hexA(bm.col, 0.35 * a);
+      ctx.lineWidth = 5;
+      ctx.beginPath();
+      ctx.moveTo(bm.x1, bm.y1);
+      ctx.lineTo(bm.x2, bm.y2);
+      ctx.stroke();
+      ctx.strokeStyle = hexA("#ffffff", a);
+      ctx.lineWidth = 1.2;
+      ctx.stroke();
+      glow(ctx, "green", bm.x2, bm.y2, 2, a);
+    }
+    for (i = 0; i < S.rings.length; i++) {
+      var rg = S.rings[i];
+      var k = rg.t / 0.8;
+      ctx.strokeStyle = hexA(rg.col, (1 - k) * 0.8);
+      ctx.lineWidth = 1;
+      ctx.beginPath();
+      ctx.arc(rg.x, rg.y, 3 + k * rg.r, 0, Math.PI * 2);
+      ctx.stroke();
+      if (rg.text) g.text(rg.text, rg.x, rg.y - 12 - k * 12, { align: "center", color: rg.col === C.gold ? C.gold : C.green, alpha: 1 - k, outline: C.ink });
+    }
+
+    // Error flash (terminal goes red briefly).
+    if (S.errFlash > 0) {
+      ctx.globalAlpha = S.errFlash * 0.9;
+      ctx.fillStyle = hexA(C.red, 0.25);
+      ctx.fillRect(0, 0, W, H);
+      ctx.globalAlpha = 1;
+    }
+
+    drawHUD(ctx, t);
+    ctx.drawImage(crtLayer, 0, 0, W, H);
+  }
+
+  function pad(n, d) {
+    var s = String(Math.max(0, Math.floor(n)));
+    while (s.length < d) s = "0" + s;
+    return s;
+  }
+
+  function drawHUD(ctx, t) {
+    // Top bar.
+    ctx.fillStyle = "rgba(10,6,2,0.85)";
+    ctx.fillRect(0, 0, W, 11);
+    ctx.fillStyle = hexA(C.amber, 0.5);
+    ctx.fillRect(0, 11, W, 1);
+    var sc = S.demo ? S.score : g.score;
+    g.text("SCORE " + pad(sc, 6), 4, 2, { color: C.amber });
+    g.text("WAVE " + Math.max(1, S.wave), W / 2, 2, { align: "center", color: C.cream });
+    var m = mult();
+    g.text((S.combo ? "COMBO " + S.combo + "  " : "") + "×" + m, W - 4, 2, { align: "right", color: m > 1 ? C.green : C.dim });
+    // City integrity pips.
+    for (var i = 0; i < S.city.length; i++) {
+      ctx.fillStyle = S.city[i].alive ? C.amber : "#3a240c";
+      ctx.fillRect(4 + i * 5, 13, 4, 2);
+    }
+
+    // Terminal line.
+    var y = H - 14;
+    ctx.fillStyle = "rgba(8,5,2,0.92)";
+    ctx.fillRect(0, y, W, 14);
+    ctx.fillStyle = hexA(C.amber, 0.5);
+    ctx.fillRect(0, y, W, 1);
+    var tgt = S.target;
+    var line = "> ";
+    g.text(line, 4, y + 4, { color: C.amber });
+    var tx = 4 + Arcade.textWidth(line) + 1;
+    if (tgt) {
+      var typed = tgt.text.slice(0, tgt.typed).toUpperCase();
+      g.text(typed, tx, y + 4, { color: C.green });
+      tx += Arcade.textWidth(typed) + (typed ? 1 : 0);
+      g.text(tgt.text.slice(tgt.typed).toUpperCase(), tx, y + 4, { color: hexA(C.amber, 0.35) });
+    } else if (S.demo || S.phase === "intro") {
+      g.text(S.demo ? "AUTO-DEFENSE ONLINE" : "STAND BY...", tx, y + 4, { color: hexA(C.amber, 0.5) });
+    }
+    if (Math.floor(t * 3) % 2 === 0 && !S.demo) {
+      ctx.fillStyle = tgt ? C.green : C.amber;
+      ctx.fillRect(tx, y + 11, 5, 1);
+    }
+    var mins = Math.max(1 / 60, (S.playT || 0) / 60);
+    var wpm = Math.round(S.correct / 5 / mins);
+    var acc = S.correct + S.mistakes ? Math.round((S.correct / (S.correct + S.mistakes)) * 100) : 100;
+    g.text(wpm + " WPM  " + acc + "%", W - 4, y + 4, { align: "right", color: C.dim });
+
+    // Wave banners.
+    if (!S.demo && S.ending <= 0) {
+      if (S.phase === "intro") {
+        var a = Math.min(1, S.phaseT * 4, (1.8 - S.phaseT) * 4);
+        g.text("WAVE " + S.wave, W / 2, 62, { scale: 3, align: "center", color: C.amber, alpha: a, shadow: C.ink });
+        var sub = S.wave % 5 === 0 ? "GIANT METEOR INBOUND" : S.wave === 1 ? "TYPE THE FALLING WORDS" : "INCOMING STORM";
+        g.text(sub, W / 2, 90, { align: "center", color: S.wave % 5 === 0 ? C.red : C.cream, alpha: a });
+      } else if (S.phase === "clear") {
+        var a2 = Math.min(1, S.phaseT * 4, (2.6 - S.phaseT) * 3);
+        g.text("WAVE " + S.wave + " CLEAR", W / 2, 58, { scale: 2, align: "center", color: C.green, alpha: a2, shadow: C.ink });
+        g.text("ACCURACY " + S.waveAcc + "%   BONUS +" + S.bonus, W / 2, 80, { align: "center", color: C.cream, alpha: a2 });
+      }
+    }
+    if (S.ending > 0 && g.state === "play") {
+      var a3 = Math.min(1, S.ending * 2);
+      g.text("SIGNAL LOST", W / 2, 70, { scale: 2, align: "center", color: C.red, alpha: a3, shadow: C.ink });
+    }
+  }
+
+  // ------------------------------------------------------------------ run
+  Arcade.run({
+    id: "keystorm",
+    title: "Keystorm",
+    tagline: "Type fast. Save the city.",
+    accent: "#ffb347",
+    width: W,
+    height: H,
+    pixelRatio: PR,
+    bg: "#0f0a04",
+    typing: true,
+    touch: "pointer",
+    controls: [["TYPE", "WORDS TO ZAP THEM"], ["BACKSPACE", "SWITCH TARGET"], ["COMBOS", "MULTIPLY SCORE"]],
+
+    init: function (rt) {
+      g = rt;
+      skyLayer = makeSky();
+      cloudLayer = makeClouds();
+      crtLayer = makeCRT();
+      glows.amber = makeGlow(C.amber, 8);
+      glows.green = makeGlow(C.green, 8);
+      glows.red = makeGlow(C.red, 8);
+      glows.cream = makeGlow(C.cream, 8);
+      S = newState(true);
+      startWave(3);
+      S.phase = "wave";
+      window.__keystorm = { state: function () { return S; } };
+    },
+    start: function () {
+      S = newState(false);
+      startWave(1);
+    },
+    onKey: function (rt, e) {
+      if (!S || S.demo || e.repeat) return;
+      if (e.key === "Backspace") {
+        backspace();
+        return;
+      }
+      if (e.key && e.key.length === 1 && /[a-z]/i.test(e.key)) typeChar(e.key);
+    },
+    update: function (rt, dt) {
+      update(dt);
+    },
+    attract: function (rt, dt) {
+      update(dt);
+    },
+    draw: function (rt, ctx) {
+      draw(ctx);
+    },
+  });
+})();
+</script>
+</body>
+</html>

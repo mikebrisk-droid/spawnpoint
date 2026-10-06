@@ -1,0 +1,763 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover,user-scalable=no">
+<title>City Shield</title>
+</head>
+<body>
+<script src="../_shared/arcade.js"></script>
+<script>
+(function () {
+  "use strict";
+
+  // ------------------------------------------------------------ constants
+  var W = 320, H = 180;
+  var GROUND_Y = 166;
+  var BATT_X = [24, 160, 296], BATT_Y = 150;
+  var CITY_X = [58, 86, 114, 206, 234, 262];
+  var TAU = Math.PI * 2;
+  var C = {
+    bg0: "#04030a", bg1: "#160c2a", bg2: "#3a1a5a", red: "#ff4d4d", yellow: "#ffd23f", cyan: "#4fd1ff", white: "#ffffff",
+    hud: "#ffe9e9", dim: "#9a83c7", ground: "#120a22", rim: "#5b2f8a",
+  };
+  var BLAST_COLORS = ["#ffffff", "#ffd23f", "#ff9b3d", "#ff4d4d", "#4fd1ff", "#ffffff"];
+
+  // ------------------------------------------------------------ helpers
+  function clamp(v, a, b) { return v < a ? a : v > b ? b : v; }
+  function rgb(hex) { var n = parseInt(hex.slice(1), 16); return [n >> 16, (n >> 8) & 255, n & 255]; }
+  function hexA(hex, a) { var c = rgb(hex); return "rgba(" + c[0] + "," + c[1] + "," + c[2] + "," + a + ")"; }
+  function canvas(w, h) { var c = document.createElement("canvas"); c.width = w; c.height = h; return c; }
+  function makeGlow(color, r, a) {
+    var c = canvas(r * 2, r * 2), x = c.getContext("2d");
+    var gr = x.createRadialGradient(r, r, 0, r, r, r);
+    gr.addColorStop(0, hexA(color, a));
+    gr.addColorStop(0.4, hexA(color, a * 0.4));
+    gr.addColorStop(1, hexA(color, 0));
+    x.fillStyle = gr;
+    x.fillRect(0, 0, r * 2, r * 2);
+    return c;
+  }
+  function pad(n, d) { var s = String(Math.max(0, Math.floor(n))); while (s.length < d) s = "0" + s; return s; }
+
+  function groundHeight(x) {
+    // Rolling hills with raised mounds under the three batteries.
+    var h = GROUND_Y + Math.sin(x * 0.045) * 1.5 + Math.sin(x * 0.11 + 1) * 1;
+    for (var i = 0; i < 3; i++) {
+      var d = Math.abs(x - BATT_X[i]);
+      if (d < 26) h = Math.min(h, BATT_Y + 6 + Math.pow(d / 26, 2) * (GROUND_Y - BATT_Y - 6));
+    }
+    return h;
+  }
+
+  function makeSky(g) {
+    var c = canvas(W, H), x = c.getContext("2d");
+    var gr = x.createLinearGradient(0, 0, 0, H);
+    gr.addColorStop(0, "#04030a");
+    gr.addColorStop(0.45, "#110a24");
+    gr.addColorStop(0.78, "#2a1446");
+    gr.addColorStop(1, "#3a1a5a");
+    x.fillStyle = gr;
+    x.fillRect(0, 0, W, H);
+    // Horizon glow (the city's light pollution).
+    var hg = x.createRadialGradient(W / 2, H + 40, 40, W / 2, H + 40, 220);
+    hg.addColorStop(0, "rgba(255,77,77,0.22)");
+    hg.addColorStop(0.5, "rgba(140,50,140,0.12)");
+    hg.addColorStop(1, "rgba(58,26,90,0)");
+    x.fillStyle = hg;
+    x.fillRect(0, 0, W, H);
+    for (var i = 0; i < 110; i++) {
+      var sy = 13 + Math.pow(g.rand(), 1.6) * 110;
+      x.fillStyle = g.chance(0.15) ? "#ffffff" : "rgba(200,190,255," + g.rand(0.25, 0.7).toFixed(2) + ")";
+      x.fillRect(Math.floor(g.rand(0, W)), Math.floor(sy), 1, 1);
+    }
+    // Moon.
+    x.fillStyle = "rgba(255,233,233,0.9)";
+    x.beginPath();
+    x.arc(262, 30, 9, 0, TAU);
+    x.fill();
+    x.fillStyle = "#0b0718";
+    x.beginPath();
+    x.arc(266, 27, 8, 0, TAU);
+    x.fill();
+    // Distant skyline silhouette.
+    x.fillStyle = "#170c2c";
+    var sx = 0;
+    while (sx < W) {
+      var bw = g.randInt(5, 12), bh = g.randInt(3, 13);
+      x.fillRect(sx, GROUND_Y - 6 - bh, bw, bh + 8);
+      if (g.chance(0.5)) {
+        x.fillStyle = "rgba(255,210,63,0.18)";
+        for (var wy = GROUND_Y - 4 - bh; wy < GROUND_Y - 6; wy += 3) for (var wx = sx + 1; wx < sx + bw - 1; wx += 2) if (g.chance(0.2)) x.fillRect(wx, wy, 1, 1);
+        x.fillStyle = "#170c2c";
+      }
+      sx += bw + g.randInt(0, 3);
+    }
+    // Ground.
+    for (var gx = 0; gx < W; gx++) {
+      var gh = Math.round(groundHeight(gx));
+      x.fillStyle = C.ground;
+      x.fillRect(gx, gh, 1, H - gh);
+      x.fillStyle = C.rim;
+      x.fillRect(gx, gh, 1, 1);
+    }
+    var gg = x.createLinearGradient(0, GROUND_Y, 0, H);
+    gg.addColorStop(0, "rgba(91,47,138,0.25)");
+    gg.addColorStop(1, "rgba(4,3,10,0)");
+    x.fillStyle = gg;
+    x.fillRect(0, GROUND_Y + 1, W, H - GROUND_Y);
+    return c;
+  }
+
+  function makeCity(g, seed) {
+    var c = canvas(24, 18), x = c.getContext("2d");
+    var cols = ["#5b3a9e", "#6a46b4", "#4a2f86"];
+    var bx = 0, k = 0;
+    while (bx < 24) {
+      var w = g.randInt(4, 6), h = k === 1 || k === 2 ? g.randInt(12, 17) : g.randInt(7, 13);
+      if (bx + w > 24) w = 24 - bx;
+      x.fillStyle = cols[k % 3];
+      x.fillRect(bx, 18 - h, w, h);
+      x.fillStyle = "#b79cff";
+      x.fillRect(bx, 18 - h, w, 1);
+      x.fillStyle = "rgba(0,0,0,0.25)";
+      x.fillRect(bx + w - 1, 18 - h + 1, 1, h - 1);
+      for (var wy = 18 - h + 2; wy < 17; wy += 2) {
+        for (var wx = bx + 1; wx < bx + w - 1; wx += 2) {
+          if (g.chance(0.65)) { x.fillStyle = g.chance(0.7) ? C.yellow : C.cyan; x.fillRect(wx, wy, 1, 1); }
+        }
+      }
+      if (h > 13) { x.fillStyle = C.red; x.fillRect(bx + (w >> 1), 17 - h, 1, 1); }
+      bx += w;
+      k++;
+    }
+    return c;
+  }
+  function makeRubble(g) {
+    var c = canvas(24, 18), x = c.getContext("2d");
+    for (var i = 0; i < 24; i++) {
+      var h = g.randInt(1, 5);
+      x.fillStyle = i % 3 ? "#2e1a52" : "#45286e";
+      x.fillRect(i, 18 - h, 1, h);
+      if (g.chance(0.2)) { x.fillStyle = "#ff7a3d"; x.fillRect(i, 18 - h, 1, 1); }
+    }
+    return c;
+  }
+
+  // ------------------------------------------------------------ state
+  var sky, cityImgs, rubble, glowRed, glowWhite, glowYellow, glowCyan;
+  var cities, batts, enemies, intercepts, blasts, popups, bomber;
+  var wave, demo, phase, phaseT, toLaunch, launchT, mult, nextBonus, cross, tally, aiT, sirenDone, bomberDone;
+
+  function reset(g, isDemo) {
+    demo = isDemo;
+    wave = 0;
+    nextBonus = 10000;
+    cities = CITY_X.map(function (x, i) { return { x: x, alive: true, img: i, flash: 0 }; });
+    batts = BATT_X.map(function (x) { return { x: x, ammo: 10, alive: true, kick: 0 }; });
+    enemies = [];
+    intercepts = [];
+    blasts = [];
+    popups = [];
+    bomber = null;
+    cross = { x: W / 2, y: 80, vx: 0, vy: 0 };
+    aiT = 0;
+    startWave(g);
+  }
+
+  function startWave(g) {
+    wave++;
+    mult = Math.min(6, 1 + Math.floor((wave - 1) / 2));
+    toLaunch = Math.min(40, 9 + wave * 3);
+    launchT = 1.6;
+    batts.forEach(function (b) { b.ammo = 10; b.alive = true; });
+    enemies.length = 0;
+    intercepts.length = 0;
+    bomber = null;
+    phase = "play";
+    phaseT = 0;
+    sirenDone = false;
+    bomberDone = false;
+    popups.push({ x: W / 2, y: 64, text: "WAVE " + wave, t: 0, big: true, life: 2.2 });
+    if (mult > 1) popups.push({ x: W / 2, y: 84, text: mult + "× POINTS", t: 0, big: false, life: 2.2, color: C.yellow });
+  }
+
+  function enemySpeed() { return Math.min(70, 17 + wave * 4.2); }
+
+  function pickTarget(g) {
+    var opts = [];
+    cities.forEach(function (c) { if (c.alive) opts.push({ x: c.x, y: GROUND_Y - 2, kind: "city", ref: c }); });
+    batts.forEach(function (b) { if (b.alive) opts.push({ x: b.x, y: BATT_Y + 2, kind: "batt", ref: b }); });
+    if (!opts.length || g.chance(0.1)) {
+      var x = g.rand(10, W - 10);
+      return { x: x, y: groundHeight(x), kind: "ground", ref: null };
+    }
+    return g.pick(opts);
+  }
+
+  function launchEnemy(g, x0, y0, tgt) {
+    var dx = tgt.x - x0, dy = tgt.y - y0, len = Math.hypot(dx, dy) || 1;
+    var sp = enemySpeed() * g.rand(0.85, 1.15);
+    var mirv = wave >= 2 && y0 < 20 && g.chance(Math.min(0.4, 0.12 + wave * 0.03));
+    var m = { x0: x0, y0: y0, x: x0, y: y0, vx: (dx / len) * sp, vy: (dy / len) * sp, tgt: tgt, split: mirv ? g.rand(50, 95) : -1, alive: true, frozen: false, kids: 0, parent: null };
+    enemies.push(m);
+    return m;
+  }
+  function releaseParent(e) {
+    if (e.parent && --e.parent.kids <= 0) e.parent.alive = false;
+  }
+
+  function fireAt(g, tx, ty) {
+    ty = Math.min(ty, BATT_Y - 6);
+    var best = null, bd = 1e9;
+    for (var i = 0; i < batts.length; i++) {
+      var b = batts[i];
+      if (!b.alive || b.ammo <= 0) continue;
+      var d = Math.abs(b.x - tx) + (i === 1 ? -10 : 0);
+      if (d < bd) { bd = d; best = b; }
+    }
+    if (!best || intercepts.length >= 10) {
+      if (!demo) g.tone({ freq: 140, dur: 0.08, vol: 0.2, type: "square" });
+      return false;
+    }
+    best.ammo--;
+    best.kick = 1;
+    var sx = best.x, sy = BATT_Y - 4;
+    var dx = tx - sx, dy = ty - sy, len = Math.hypot(dx, dy) || 1;
+    var sp = best === batts[1] ? 330 : 250;
+    intercepts.push({ x0: sx, y0: sy, x: sx, y: sy, tx: tx, ty: ty, vx: (dx / len) * sp, vy: (dy / len) * sp, left: len / sp });
+    g.burst(sx, sy, { n: 6, colors: [C.cyan, C.white], speed: 50, life: 0.25, angle: Math.atan2(dy, dx), spread: 1 });
+    if (!demo) {
+      g.tone({ freq: 220, to: 900, dur: 0.12, vol: 0.22, type: "sawtooth" });
+      g.noise({ dur: 0.08, vol: 0.12, filter: 4000 });
+      if (best.ammo === 3 && popups.length < 8) popups.push({ x: best.x, y: BATT_Y - 18, text: "LOW", t: 0, life: 1, color: C.red });
+    }
+    return true;
+  }
+
+  function addBlast(x, y, rmax, kind) {
+    if (blasts.length < 40) blasts.push({ x: x, y: y, r: 0, rmax: rmax, t: 0, grow: kind === "player" ? 0.32 : 0.22, hold: kind === "player" ? 0.28 : 0.12, shrink: 0.35, kind: kind });
+  }
+
+  function blastR(b) {
+    if (b.t < b.grow) return b.rmax * Math.sin((b.t / b.grow) * Math.PI / 2);
+    if (b.t < b.grow + b.hold) return b.rmax;
+    return b.rmax * Math.max(0, 1 - (b.t - b.grow - b.hold) / b.shrink);
+  }
+
+  function destroyEnemy(g, e, byPlayer) {
+    e.alive = false;
+    releaseParent(e);
+    addBlast(e.x, e.y, 11, "chain");
+    if (byPlayer && !demo) {
+      g.addScore(25 * mult);
+    }
+    g.burst(e.x, e.y, { n: 8, colors: [C.yellow, C.red, C.white], speed: 60, life: 0.4 });
+    if (!demo) g.noise({ dur: 0.18, vol: 0.28, filter: 2500, to: 300 });
+  }
+
+  function impact(g, e) {
+    e.alive = false;
+    releaseParent(e);
+    var t = e.tgt;
+    addBlast(e.x, e.y, 16, "ground");
+    g.burst(e.x, e.y, { n: 20, colors: [C.red, C.yellow, "#ff9b3d", C.white], speed: 110, life: 0.8, gravity: 140, angle: -Math.PI / 2, spread: 2.4 });
+    if (t.kind === "city" && t.ref.alive) {
+      t.ref.alive = false;
+      t.ref.flash = 1;
+      g.shake(6, 0.45);
+      if (!demo) {
+        g.flash(C.red, 0.3, 0.35);
+        g.noise({ dur: 0.9, vol: 0.6, filter: 1200, to: 60 });
+        g.tone({ freq: 180, to: 40, dur: 0.8, vol: 0.3, type: "sawtooth" });
+      }
+      g.burst(t.ref.x, GROUND_Y - 6, { n: 30, colors: ["#2a1748", "#5b2f8a", C.yellow, "#ff7a3d"], speed: 90, life: 1.1, gravity: 200, angle: -Math.PI / 2, spread: 2, size: 2 });
+    } else if (t.kind === "batt" && t.ref.alive) {
+      t.ref.alive = false;
+      t.ref.ammo = 0;
+      g.shake(5, 0.35);
+      if (!demo) {
+        g.flash("#ff9b3d", 0.25, 0.3);
+        g.noise({ dur: 0.7, vol: 0.5, filter: 1500, to: 80 });
+      }
+    } else {
+      g.shake(2, 0.15);
+      if (!demo) g.noise({ dur: 0.3, vol: 0.3, filter: 1800, to: 120 });
+    }
+  }
+
+  function aiControl(g, dt) {
+    aiT -= dt;
+    if (aiT > 0) return;
+    // Lead the most dangerous un-covered missile.
+    var best = null, by = -1;
+    for (var i = 0; i < enemies.length; i++) {
+      var e = enemies[i];
+      if (!e.alive || e.frozen || e.covered || e.y < 20) continue;
+      if (e.y > by) { by = e.y; best = e; }
+    }
+    if (!best) return;
+    var t = 0.75;
+    var tx = best.x + best.vx * t, ty = best.y + best.vy * t;
+    if (ty > BATT_Y - 12) { tx = best.x + best.vx * 0.3; ty = best.y + best.vy * 0.3; }
+    cross.x = tx;
+    cross.y = ty;
+    if (fireAt(g, tx, ty)) {
+      best.covered = true;
+      aiT = g.rand(0.3, 0.6);
+    } else aiT = 0.5;
+  }
+
+  function step(g, dt) {
+    var i, j;
+    for (i = popups.length - 1; i >= 0; i--) { popups[i].t += dt; if (popups[i].t > popups[i].life) popups.splice(i, 1); }
+    cities.forEach(function (c) { c.flash = Math.max(0, c.flash - dt * 2); });
+    batts.forEach(function (b) { b.kick = Math.max(0, b.kick - dt * 6); });
+
+    // Crosshair.
+    if (!demo) {
+      var inp = g.input, ptr = g.pointer;
+      if (ptr.moved && ptr.inside && ptr.type === "mouse") { cross.x = ptr.x; cross.y = ptr.y; }
+      var ax = inp.x, ay = inp.y;
+      if (ax || ay) {
+        cross.vx = g.approach(cross.vx, ax * 210, 1400 * dt);
+        cross.vy = g.approach(cross.vy, ay * 210, 1400 * dt);
+      } else { cross.vx = 0; cross.vy = 0; }
+      cross.x += cross.vx * dt;
+      cross.y += cross.vy * dt;
+      if (phase === "play") {
+        if (ptr.pressed && g.time > 0.15) {
+          cross.x = ptr.x;
+          cross.y = ptr.y;
+          fireAt(g, clamp(cross.x, 2, W - 2), clamp(cross.y, 12, BATT_Y - 6));
+        } else if (inp.pressed("a")) fireAt(g, cross.x, cross.y);
+      }
+    } else if (phase === "play") aiControl(g, dt);
+    cross.x = clamp(cross.x, 2, W - 2);
+    cross.y = clamp(cross.y, 12, BATT_Y - 6);
+
+    if (phase === "tally") {
+      phaseT += dt;
+      tallyStep(g, dt);
+      return;
+    }
+    if (phase === "end") {
+      phaseT += dt;
+      moveEnemies(g, dt);
+      updateBlasts(g, dt);
+      if (phaseT > 2.2) {
+        if (demo) { reset(g, true); return; }
+        // Final flourish: everything still in the sky goes up at once.
+        for (i = 0; i < enemies.length; i++) {
+          var fe = enemies[i];
+          if (fe.alive && !fe.frozen) addBlast(fe.x, fe.y, 9, "chain");
+        }
+        enemies.length = 0;
+        intercepts.length = 0;
+        bomber = null;
+        g.gameOver({ message: "THE END", sub: "WAVE " + wave });
+        phase = "over";
+      }
+      return;
+    }
+    if (phase !== "play") return;
+    phaseT += dt;
+    if (!sirenDone && phaseT > 0.2) {
+      sirenDone = true;
+      if (!demo) { g.tone({ freq: 300, to: 700, dur: 0.6, vol: 0.18, type: "triangle" }); g.tone({ freq: 700, to: 300, dur: 0.6, vol: 0.18, type: "triangle", delay: 0.6 }); }
+    }
+
+    // Launch salvos.
+    if (toLaunch > 0) {
+      launchT -= dt;
+      if (launchT <= 0) {
+        var n = Math.min(toLaunch, g.randInt(2, 3 + Math.floor(wave / 2)));
+        for (i = 0; i < n; i++) launchEnemy(g, g.rand(8, W - 8), 0, pickTarget(g));
+        toLaunch -= n;
+        launchT = Math.max(1.0, 3.6 - wave * 0.26) * g.rand(0.75, 1.25);
+      }
+    }
+    // Bomber.
+    if (wave >= 3 && !bomberDone && phaseT > 6) {
+      bomberDone = true;
+      var fl = g.chance(0.5);
+      bomber = { x: fl ? -14 : W + 14, y: g.rand(34, 50), vx: fl ? 26 : -26, dropT: g.rand(1.5, 3), hp: 1 };
+    }
+    if (bomber) {
+      bomber.x += bomber.vx * dt;
+      bomber.dropT -= dt;
+      if (bomber.dropT <= 0 && bomber.x > 10 && bomber.x < W - 10) {
+        bomber.dropT = g.rand(2, 3.5);
+        launchEnemy(g, bomber.x, bomber.y + 3, pickTarget(g));
+      }
+      if (bomber.x < -20 || bomber.x > W + 20) bomber = null;
+    }
+
+    moveEnemies(g, dt);
+
+    // Interceptors.
+    for (i = intercepts.length - 1; i >= 0; i--) {
+      var it = intercepts[i];
+      it.left -= dt;
+      if (it.left <= 0) {
+        addBlast(it.tx, it.ty, 15, "player");
+        if (!demo) {
+          g.noise({ dur: 0.35, vol: 0.35, filter: 2200, to: 200 });
+          g.tone({ freq: 90, to: 50, dur: 0.25, vol: 0.25, type: "triangle" });
+        }
+        intercepts.splice(i, 1);
+        continue;
+      }
+      it.x += it.vx * dt;
+      it.y += it.vy * dt;
+    }
+
+    updateBlasts(g, dt);
+
+    // Lost?
+    var anyCity = false;
+    for (i = 0; i < cities.length; i++) if (cities[i].alive) anyCity = true;
+    if (!anyCity) {
+      phase = "end";
+      phaseT = 0;
+      popups.push({ x: W / 2, y: 70, text: "THE CITIES HAVE FALLEN", t: 0, life: 2.4, color: C.red });
+      return;
+    }
+
+    // Wave over?
+    if (toLaunch <= 0 && !enemies.some(function (q) { return q.alive; }) && !bomber && !intercepts.length && !blasts.length) beginTally(g);
+  }
+
+  function moveEnemies(g, dt) {
+    var i, j;
+    for (i = enemies.length - 1; i >= 0; i--) {
+      var e = enemies[i];
+      if (!e.alive) { enemies.splice(i, 1); continue; }
+      if (e.frozen) continue;
+      e.x += e.vx * dt;
+      e.y += e.vy * dt;
+      if (e.split > 0 && e.y >= e.split) {
+        // MIRV: the parent's trail stays up while its children live.
+        e.split = -1;
+        e.frozen = true;
+        var k = g.randInt(2, 3);
+        for (j = 0; j < k; j++) {
+          var kid = launchEnemy(g, e.x, e.y, pickTarget(g));
+          kid.parent = e;
+          e.kids++;
+        }
+        g.burst(e.x, e.y, { n: 6, colors: [C.red, C.white], speed: 40, life: 0.25 });
+        if (!demo) g.tone({ freq: 900, to: 500, dur: 0.12, vol: 0.12, type: "square" });
+        continue;
+      }
+      if (e.y >= e.tgt.y) {
+        impact(g, e);
+        enemies.splice(i, 1);
+      }
+    }
+
+  }
+
+  function updateBlasts(g, dt) {
+    for (var i = blasts.length - 1; i >= 0; i--) {
+      var b = blasts[i];
+      b.t += dt;
+      b.r = blastR(b);
+      if (b.t > b.grow + b.hold + b.shrink) { blasts.splice(i, 1); continue; }
+      if (b.kind === "ground" || b.r < 1) continue;
+      for (var j = 0; j < enemies.length; j++) {
+        var e = enemies[j];
+        if (e.alive && !e.frozen && (e.x - b.x) * (e.x - b.x) + (e.y - b.y) * (e.y - b.y) <= b.r * b.r) destroyEnemy(g, e, true);
+      }
+      if (bomber && Math.hypot(bomber.x - b.x, bomber.y - b.y) <= b.r + 5) {
+        if (!demo) {
+          g.addScore(100 * mult);
+          g.sfx("explode");
+        }
+        if (popups.length < 8) popups.push({ x: bomber.x, y: bomber.y - 10, text: String(100 * mult), t: 0, life: 1, color: C.yellow });
+        addBlast(bomber.x, bomber.y, 14, "chain");
+        g.burst(bomber.x, bomber.y, { n: 24, colors: [C.cyan, C.white, C.yellow], speed: 90, life: 0.7 });
+        bomber = null;
+      }
+    }
+  }
+
+  function beginTally(g) {
+    phase = "tally";
+    phaseT = 0;
+    var ammo = 0;
+    batts.forEach(function (b) { ammo += b.alive ? b.ammo : 0; });
+    tally = { ammoLeft: ammo, ammoCounted: 0, cityIdx: 0, citiesCounted: 0, bonus: 0, t: 0, done: false, wait: 0 };
+  }
+
+  function tallyStep(g, dt) {
+    var T = tally;
+    T.t += dt;
+    if (T.t < 0.6) return;
+    if (T.ammoLeft > 0) {
+      T.wait -= dt;
+      if (T.wait <= 0) {
+        T.wait = 0.045;
+        T.ammoLeft--;
+        T.ammoCounted++;
+        for (var i = 0; i < batts.length; i++) if (batts[i].alive && batts[i].ammo > 0) { batts[i].ammo--; break; }
+        var p = 5 * mult;
+        T.bonus += p;
+        if (!demo) { g.addScore(p); g.tone({ freq: 1200, dur: 0.03, vol: 0.15 }); }
+      }
+      return;
+    }
+    if (T.cityIdx < cities.length) {
+      T.wait -= dt;
+      if (T.wait <= 0) {
+        T.wait = 0.22;
+        var c = cities[T.cityIdx++];
+        if (c.alive) {
+          T.citiesCounted++;
+          c.flash = 1;
+          var cp = 100 * mult;
+          T.bonus += cp;
+          if (!demo) { g.addScore(cp); g.tone({ freq: 520 + T.citiesCounted * 80, dur: 0.1, vol: 0.25 }); }
+        }
+      }
+      return;
+    }
+    if (!T.done) {
+      T.done = true;
+      T.endAt = T.t;
+      if (!demo && g.score >= nextBonus) {
+        var dead = cities.filter(function (q) { return !q.alive; });
+        nextBonus += 10000;
+        if (dead.length) {
+          var rc = g.pick(dead);
+          rc.alive = true;
+          rc.flash = 1;
+          popups.push({ x: rc.x, y: GROUND_Y - 26, text: "BONUS CITY", t: 0, life: 2, color: C.cyan });
+          g.sfx("coin");
+        }
+      }
+    }
+    if (T.t - T.endAt > 1.4) startWave(g);
+  }
+
+  // ------------------------------------------------------------ drawing
+  function drawTrail(ctx, x0, y0, x1, y1, color) {
+    var gr = ctx.createLinearGradient(x0, y0, x1, y1);
+    gr.addColorStop(0, hexA(color, 0));
+    gr.addColorStop(0.7, hexA(color, 0.35));
+    gr.addColorStop(1, hexA(color, 0.95));
+    ctx.strokeStyle = gr;
+    ctx.lineWidth = 1;
+    ctx.beginPath();
+    ctx.moveTo(x0, y0);
+    ctx.lineTo(x1, y1);
+    ctx.stroke();
+  }
+
+  function drawBattery(ctx, g, b, i) {
+    var x = b.x, y = BATT_Y;
+    if (!b.alive) {
+      ctx.fillStyle = "#2a1748";
+      ctx.fillRect(x - 7, y + 3, 14, 3);
+      ctx.fillStyle = "#ff7a3d";
+      if (Math.floor(g.clock * 6 + i) % 3) ctx.fillRect(x - 3 + (Math.floor(g.clock * 3) % 5), y + 2, 1, 1);
+      return;
+    }
+    var k = Math.round(b.kick * 2);
+    ctx.fillStyle = "#4b2a78";
+    ctx.fillRect(x - 8, y + 1, 16, 5);
+    ctx.fillStyle = "#6f45a8";
+    ctx.fillRect(x - 8, y + 1, 16, 1);
+    ctx.fillStyle = C.cyan;
+    ctx.fillRect(x - 4, y - 2 + k, 8, 3);
+    ctx.fillStyle = "#c9f3ff";
+    ctx.fillRect(x - 1, y - 6 + k, 2, 5);
+    ctx.fillStyle = "#ffffff";
+    ctx.fillRect(x - 1, y - 6 + k, 2, 1);
+    // Ammo pips: a 4-3-2-1 stack under the turret.
+    var n = b.ammo, idx = 0;
+    for (var row = 0; row < 4; row++) {
+      var cnt = 4 - row;
+      for (var c = 0; c < cnt; c++) {
+        if (idx < n) {
+          ctx.fillStyle = n <= 3 ? C.red : C.cyan;
+          ctx.fillRect(x - cnt * 2 + c * 4 + 1, y + 16 - row * 3 - 4, 2, 2);
+        }
+        idx++;
+      }
+    }
+  }
+
+  Arcade.run({
+    id: "city-shield",
+    title: "City Shield",
+    tagline: "Six cities. Three batteries. Zero margin.",
+    accent: "#ff4d4d",
+    width: W,
+    height: H,
+    bg: "#04030a",
+    touch: "pointer",
+    controls: [["MOUSE / TAP", "AIM + FIRE"], ["ARROWS", "AIM"], ["SPACE", "FIRE"]],
+
+    init: function (g) {
+      sky = makeSky(g);
+      cityImgs = [];
+      for (var i = 0; i < 6; i++) cityImgs.push(makeCity(g, i));
+      rubble = makeRubble(g);
+      glowRed = makeGlow(C.red, 6, 0.8);
+      glowWhite = makeGlow("#ffffff", 32, 0.5);
+      glowYellow = makeGlow(C.yellow, 32, 0.55);
+      glowCyan = makeGlow(C.cyan, 6, 0.8);
+      reset(g, true);
+    },
+    start: function (g) {
+      reset(g, false);
+    },
+    attract: function (g, dt) {
+      step(g, dt);
+    },
+    update: function (g, dt) {
+      step(g, dt);
+    },
+    overUpdate: function (g, dt) {
+      for (var i = popups.length - 1; i >= 0; i--) { popups[i].t += dt; if (popups[i].t > popups[i].life) popups.splice(i, 1); }
+      for (i = blasts.length - 1; i >= 0; i--) { var b = blasts[i]; b.t += dt; b.r = blastR(b); if (b.t > b.grow + b.hold + b.shrink) blasts.splice(i, 1); }
+    },
+    draw: function (g, ctx) {
+      var i;
+      ctx.fillStyle = C.bg0;
+      ctx.fillRect(-16, -16, W + 32, H + 32);
+      ctx.drawImage(sky, 0, 0);
+
+      // Cities.
+      for (i = 0; i < cities.length; i++) {
+        var c = cities[i];
+        var cx = c.x - 12, cy = GROUND_Y - 17;
+        if (c.alive) {
+          ctx.globalCompositeOperation = "lighter";
+          ctx.globalAlpha = 0.35;
+          ctx.drawImage(glowYellow, c.x - 22, cy + 10 - 22, 44, 44);
+          ctx.globalAlpha = 1;
+          ctx.globalCompositeOperation = "source-over";
+          ctx.drawImage(cityImgs[c.img], cx, cy);
+          if (c.flash > 0) {
+            ctx.globalCompositeOperation = "lighter";
+            ctx.globalAlpha = c.flash;
+            ctx.drawImage(glowYellow, c.x - 32, cy + 8 - 32);
+            ctx.globalAlpha = 1;
+            ctx.globalCompositeOperation = "source-over";
+          }
+        } else {
+          ctx.drawImage(rubble, cx, cy);
+          if (Math.floor(g.clock * 4 + i) % 2) { ctx.fillStyle = "rgba(255,122,61,0.6)"; ctx.fillRect(cx + 5 + (i * 7) % 12, cy + 15, 2, 1); }
+        }
+      }
+      for (i = 0; i < batts.length; i++) drawBattery(ctx, g, batts[i], i);
+
+      // Enemy trails & heads.
+      for (i = 0; i < enemies.length; i++) {
+        var e = enemies[i];
+        if (!e.alive) continue;
+        drawTrail(ctx, e.x0, e.y0, e.x, e.y, C.red);
+        if (e.frozen) continue;
+        ctx.globalCompositeOperation = "lighter";
+        ctx.drawImage(glowRed, e.x - 6, e.y - 6);
+        ctx.globalCompositeOperation = "source-over";
+        ctx.fillStyle = Math.floor(g.clock * 20 + i) % 2 ? "#ffffff" : C.yellow;
+        ctx.fillRect(Math.round(e.x), Math.round(e.y), 1, 1);
+      }
+      // Interceptors + target markers.
+      for (i = 0; i < intercepts.length; i++) {
+        var it = intercepts[i];
+        drawTrail(ctx, it.x0, it.y0, it.x, it.y, C.cyan);
+        ctx.globalCompositeOperation = "lighter";
+        ctx.drawImage(glowCyan, it.x - 6, it.y - 6);
+        ctx.globalCompositeOperation = "source-over";
+        ctx.fillStyle = "#ffffff";
+        ctx.fillRect(Math.round(it.x), Math.round(it.y), 1, 1);
+        ctx.fillStyle = C.cyan;
+        var mx = Math.round(it.tx), my = Math.round(it.ty);
+        ctx.fillRect(mx - 2, my - 2, 1, 1); ctx.fillRect(mx + 2, my - 2, 1, 1);
+        ctx.fillRect(mx - 1, my - 1, 1, 1); ctx.fillRect(mx + 1, my - 1, 1, 1);
+        ctx.fillRect(mx, my, 1, 1);
+        ctx.fillRect(mx - 1, my + 1, 1, 1); ctx.fillRect(mx + 1, my + 1, 1, 1);
+        ctx.fillRect(mx - 2, my + 2, 1, 1); ctx.fillRect(mx + 2, my + 2, 1, 1);
+      }
+      // Bomber.
+      if (bomber) {
+        var bx = Math.round(bomber.x), byy = Math.round(bomber.y), fl = bomber.vx < 0;
+        ctx.fillStyle = "#b9c3d9";
+        ctx.fillRect(bx - 7, byy - 1, 14, 3);
+        ctx.fillRect(bx + (fl ? 3 : -6), byy - 3, 3, 2);
+        ctx.fillStyle = "#7d86a3";
+        ctx.fillRect(bx - 3, byy - 4, 2, 9);
+        ctx.fillStyle = Math.floor(g.clock * 6) % 2 ? C.red : "#ffffff";
+        ctx.fillRect(bx + (fl ? -7 : 6), byy, 1, 1);
+        ctx.fillStyle = C.cyan;
+        ctx.fillRect(bx + (fl ? -5 : 3), byy - 1, 2, 1);
+      }
+      // Blasts: flickering palette discs with a glow.
+      for (i = 0; i < blasts.length; i++) {
+        var b = blasts[i];
+        if (b.r < 0.5) continue;
+        var col = BLAST_COLORS[(Math.floor(g.clock * 30) + i) % BLAST_COLORS.length];
+        if (b.kind === "ground") col = Math.floor(g.clock * 24 + i) % 2 ? "#ff9b3d" : C.red;
+        ctx.globalCompositeOperation = "lighter";
+        var gl = b.kind === "ground" ? glowYellow : glowWhite;
+        var s = (b.r * 2.6) / 32;
+        ctx.globalAlpha = 0.8;
+        ctx.drawImage(gl, b.x - 32 * s, b.y - 32 * s, 64 * s, 64 * s);
+        ctx.globalAlpha = 1;
+        ctx.globalCompositeOperation = "source-over";
+        ctx.fillStyle = col;
+        ctx.beginPath();
+        ctx.arc(b.x, b.y, b.r, 0, TAU);
+        ctx.fill();
+        if (b.r > 4) {
+          ctx.fillStyle = "rgba(255,255,255,0.6)";
+          ctx.beginPath();
+          ctx.arc(b.x - b.r * 0.25, b.y - b.r * 0.25, b.r * 0.35, 0, TAU);
+          ctx.fill();
+        }
+      }
+
+      // Crosshair.
+      if (g.state === "play" && (phase === "play" || phase === "tally")) {
+        var chx = Math.round(cross.x), chy = Math.round(cross.y);
+        ctx.fillStyle = Math.floor(g.clock * 4) % 2 ? "#ffffff" : C.cyan;
+        ctx.fillRect(chx - 5, chy, 3, 1); ctx.fillRect(chx + 3, chy, 3, 1);
+        ctx.fillRect(chx, chy - 5, 1, 3); ctx.fillRect(chx, chy + 3, 1, 3);
+        ctx.fillStyle = C.red;
+        ctx.fillRect(chx, chy, 1, 1);
+      }
+
+      // Popups.
+      for (i = 0; i < popups.length; i++) {
+        var p = popups[i];
+        if (g.state === "title" && p.big) continue;
+        var a = Math.min(1, (p.life - p.t) * 3, p.t * 6);
+        if (p.big) g.text(p.text, p.x, p.y, { align: "center", scale: 2, color: "#ffffff", shadow: C.red, alpha: a });
+        else g.text(p.text, p.x, p.y - (p.color === C.yellow && p.text.indexOf("POINTS") < 0 ? p.t * 10 : 0), { align: "center", color: p.color || C.white, alpha: a, shadow: C.bg0 });
+      }
+      // Tally card.
+      if (phase === "tally" && g.state === "play") {
+        var T = tally;
+        ctx.fillStyle = "rgba(4,3,10,0.6)";
+        ctx.fillRect(W / 2 - 80, 44, 160, 62);
+        g.text("BONUS POINTS", W / 2, 50, { align: "center", color: C.yellow });
+        g.text("AMMO   " + T.ammoCounted + " × " + 5 * mult, W / 2, 66, { align: "center", color: C.cyan });
+        g.text("CITIES " + T.citiesCounted + " × " + 100 * mult, W / 2, 78, { align: "center", color: C.hud });
+        g.text("+" + T.bonus, W / 2, 92, { align: "center", color: "#ffffff", scale: 1 });
+      }
+
+      // HUD.
+      g.text("SCORE " + pad(g.score, 6), 4, 3, { color: C.hud });
+      g.text(mult > 1 ? mult + "×" : "", 92, 3, { color: C.yellow });
+      g.text("HI " + pad(Math.max(g.best, g.score), 6), W / 2 + 20, 3, { align: "center", color: C.dim });
+      g.text(demo ? "DEMO" : "WAVE " + wave, W - 4, 3, { align: "right", color: C.red });
+    },
+  });
+})();
+</script>
+</body>
+</html>

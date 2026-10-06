@@ -1,0 +1,1191 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover,user-scalable=no">
+<title>Beat Lane</title>
+</head>
+<body>
+<script src="../_shared/arcade.js"></script>
+<script src="songs.js"></script>
+<script>
+(function () {
+  "use strict";
+
+  var BS = window.BeatSongs;
+  var W = 320, H = 180, PR = 2;
+  var VPX = 160, VPY = 40, JY = 148, LANE_W = 30, HW_L = 100, K = 4.5;
+  var C = { bg: "#08041a", deep: "#1e0f45", purple: "#9b5cff", pink: "#ff4fd8", cyan: "#4ff0ff", yellow: "#ffe066", white: "#f4f0ff", dim: "#6a5a9a" };
+  var LANE_COL = ["#ff4fd8", "#4ff0ff", "#ffe066", "#b07cff"];
+  var LANE_KEYS = ["left", "down", "up", "right"];
+  var LABELS = ["D", "F", "J", "K"];
+  var ARROWS = ["←", "↓", "↑", "→"];
+  var WIN = { perfect: 0.045, great: 0.09, good: 0.135 };
+  var APPROACH = [1.7, 1.4, 1.15];
+  var JUDGE = {
+    perfect: { text: "PERFECT", col: C.yellow, pts: 300, acc: 1, groove: 0.02 },
+    great: { text: "GREAT", col: C.cyan, pts: 200, acc: 0.7, groove: 0.014 },
+    good: { text: "GOOD", col: C.pink, pts: 100, acc: 0.4, groove: 0.004 },
+    miss: { text: "MISS", col: "#8a7aa8", pts: 0, acc: 0, groove: -0.05 },
+  };
+
+  var g, S;
+  var SONGS = [];
+  var skyLayer, glows = {};
+
+  // ------------------------------------------------------------------ utils
+  function cnv(w, h) {
+    var c = document.createElement("canvas");
+    c.width = Math.max(1, w);
+    c.height = Math.max(1, h);
+    return c;
+  }
+  function hexA(hex, a) {
+    var n = parseInt(hex.slice(1), 16);
+    return "rgba(" + (n >> 16) + "," + ((n >> 8) & 255) + "," + (n & 255) + "," + a + ")";
+  }
+  function hash(a, b) {
+    var h = (a * 374761393 + b * 668265263) | 0;
+    h = Math.imul(h ^ (h >>> 13), 1274126177);
+    return ((h ^ (h >>> 16)) >>> 0) / 4294967296;
+  }
+  function makeGlow(color, r) {
+    var s = Math.ceil(r * PR);
+    var c = cnv(s * 2, s * 2), x = c.getContext("2d");
+    var gr = x.createRadialGradient(s, s, 0, s, s, s);
+    gr.addColorStop(0, hexA(color, 0.85));
+    gr.addColorStop(0.35, hexA(color, 0.3));
+    gr.addColorStop(1, hexA(color, 0));
+    x.fillStyle = gr;
+    x.fillRect(0, 0, s * 2, s * 2);
+    c.rad = r;
+    return c;
+  }
+  function glow(ctx, color, x, y, scale, a) {
+    var sp = glows[color];
+    if (!sp || a <= 0.01) return;
+    var r = sp.rad * scale;
+    ctx.globalCompositeOperation = "lighter";
+    ctx.globalAlpha = Math.min(1, a);
+    ctx.drawImage(sp, x - r, y - r, r * 2, r * 2);
+    ctx.globalAlpha = 1;
+    ctx.globalCompositeOperation = "source-over";
+  }
+  function roundRect(x, rx, ry, rw, rh, r) {
+    r = Math.min(r, rw / 2, rh / 2);
+    x.beginPath();
+    x.moveTo(rx + r, ry);
+    x.lineTo(rx + rw - r, ry);
+    x.quadraticCurveTo(rx + rw, ry, rx + rw, ry + r);
+    x.lineTo(rx + rw, ry + rh - r);
+    x.quadraticCurveTo(rx + rw, ry + rh, rx + rw - r, ry + rh);
+    x.lineTo(rx + r, ry + rh);
+    x.quadraticCurveTo(rx, ry + rh, rx, ry + rh - r);
+    x.lineTo(rx, ry + r);
+    x.quadraticCurveTo(rx, ry, rx + r, ry);
+    x.closePath();
+  }
+  function pad(n, d) {
+    var s = String(Math.max(0, Math.floor(n)));
+    while (s.length < d) s = "0" + s;
+    return s;
+  }
+  function mtof(m) { return 440 * Math.pow(2, (m - 69) / 12); }
+
+  // ------------------------------------------------------------------ audio engine
+  var AE = {
+    ctx: null, comp: null, noise: null, bus: null, leadIn: null,
+    ready: function () {
+      var A = g.audio;
+      if (!A) return false;
+      if (this.ctx === A.ctx && this.comp) return true;
+      var ac = (this.ctx = A.ctx);
+      try {
+        this.comp = ac.createDynamicsCompressor();
+        this.comp.threshold.value = -16;
+        this.comp.ratio.value = 4;
+        this.comp.attack.value = 0.004;
+        this.comp.release.value = 0.16;
+        this.comp.connect(A.out);
+        var len = Math.floor(ac.sampleRate);
+        var buf = ac.createBuffer(1, len, ac.sampleRate);
+        var d = buf.getChannelData(0);
+        for (var i = 0; i < len; i++) d[i] = Math.random() * 2 - 1;
+        this.noise = buf;
+      } catch (e) {
+        this.ctx = null;
+        return false;
+      }
+      return true;
+    },
+    // Each playback session gets its own bus so it can be faded out cleanly.
+    newBus: function (vol) {
+      var ac = this.ctx;
+      this.stop();
+      var bus = ac.createGain();
+      bus.gain.value = vol == null ? 1 : vol;
+      bus.connect(this.comp);
+      // Echo for the lead.
+      var send = ac.createGain();
+      send.gain.value = 1;
+      var dly = ac.createDelay(1.0);
+      dly.delayTime.value = 0.28;
+      var fb = ac.createGain();
+      fb.gain.value = 0.32;
+      var wet = ac.createGain();
+      wet.gain.value = 0.28;
+      send.connect(bus);
+      send.connect(dly);
+      dly.connect(fb);
+      fb.connect(dly);
+      dly.connect(wet);
+      wet.connect(bus);
+      this.bus = bus;
+      this.leadIn = send;
+      this.delay = dly;
+      return bus;
+    },
+    setEcho: function (spb) {
+      if (this.delay) try { this.delay.delayTime.value = spb * 0.75; } catch (e) { /* ignore */ }
+    },
+    stop: function () {
+      if (!this.bus) return;
+      try {
+        var t = this.ctx.currentTime;
+        this.bus.gain.cancelScheduledValues(t);
+        this.bus.gain.setValueAtTime(this.bus.gain.value, t);
+        this.bus.gain.linearRampToValueAtTime(0, t + 0.06);
+        var old = this.bus;
+        setTimeout(function () { try { old.disconnect(); } catch (e) { /* ignore */ } }, 1500);
+      } catch (e) { /* ignore */ }
+      this.bus = null;
+      this.leadIn = null;
+    },
+    env: function (gn, t, peak, a, d) {
+      gn.gain.setValueAtTime(0.0001, t);
+      gn.gain.exponentialRampToValueAtTime(Math.max(0.0002, peak), t + a);
+      gn.gain.exponentialRampToValueAtTime(0.0001, t + a + d);
+    },
+    noiseSrc: function (t, dur) {
+      var s = this.ctx.createBufferSource();
+      s.buffer = this.noise;
+      s.start(t, Math.random() * 0.5);
+      s.stop(t + dur + 0.05);
+      return s;
+    },
+    play: function (e, t) {
+      var ac = this.ctx, bus = this.bus;
+      if (!ac || !bus) return;
+      var o, gn, f, n;
+      switch (e.kind) {
+        case "kick":
+          o = ac.createOscillator();
+          gn = ac.createGain();
+          o.type = "sine";
+          o.frequency.setValueAtTime(155, t);
+          o.frequency.exponentialRampToValueAtTime(44, t + 0.11);
+          this.env(gn, t, 0.95 * (e.vel || 1), 0.003, 0.3);
+          o.connect(gn);
+          gn.connect(bus);
+          o.start(t);
+          o.stop(t + 0.36);
+          break;
+        case "snare":
+        case "clap":
+          n = this.noiseSrc(t, 0.25);
+          f = ac.createBiquadFilter();
+          f.type = "bandpass";
+          f.frequency.value = e.kind === "clap" ? 1250 : 1900;
+          f.Q.value = 0.9;
+          gn = ac.createGain();
+          if (e.kind === "clap") {
+            gn.gain.setValueAtTime(0.0001, t);
+            for (var k = 0; k < 3; k++) {
+              gn.gain.setValueAtTime(0.5 * (e.vel || 1), t + k * 0.011);
+              gn.gain.exponentialRampToValueAtTime(0.05, t + k * 0.011 + 0.009);
+            }
+            gn.gain.setValueAtTime(0.42 * (e.vel || 1), t + 0.034);
+            gn.gain.exponentialRampToValueAtTime(0.0001, t + 0.2);
+          } else this.env(gn, t, 0.5 * (e.vel || 1), 0.002, 0.17);
+          n.connect(f);
+          f.connect(gn);
+          gn.connect(bus);
+          if (e.kind === "snare") {
+            o = ac.createOscillator();
+            var g2 = ac.createGain();
+            o.type = "triangle";
+            o.frequency.setValueAtTime(190, t);
+            o.frequency.exponentialRampToValueAtTime(140, t + 0.08);
+            this.env(g2, t, 0.28 * (e.vel || 1), 0.002, 0.09);
+            o.connect(g2);
+            g2.connect(bus);
+            o.start(t);
+            o.stop(t + 0.12);
+          }
+          break;
+        case "hat":
+        case "ohat":
+          n = this.noiseSrc(t, 0.25);
+          f = ac.createBiquadFilter();
+          f.type = "highpass";
+          f.frequency.value = 7200;
+          gn = ac.createGain();
+          this.env(gn, t, (e.kind === "ohat" ? 0.13 : 0.11) * (e.vel || 1), 0.001, e.kind === "ohat" ? 0.17 : 0.035);
+          n.connect(f);
+          f.connect(gn);
+          gn.connect(bus);
+          break;
+        case "crash":
+          n = this.noiseSrc(t, 1.6);
+          f = ac.createBiquadFilter();
+          f.type = "highpass";
+          f.frequency.value = 3800;
+          gn = ac.createGain();
+          this.env(gn, t, 0.2, 0.002, 1.4);
+          n.connect(f);
+          f.connect(gn);
+          gn.connect(bus);
+          break;
+        case "stick":
+          o = ac.createOscillator();
+          gn = ac.createGain();
+          o.type = "square";
+          o.frequency.setValueAtTime(e.hi ? 1760 : 1320, t);
+          this.env(gn, t, 0.16, 0.001, 0.05);
+          o.connect(gn);
+          gn.connect(bus);
+          o.start(t);
+          o.stop(t + 0.08);
+          break;
+        case "bass":
+          o = ac.createOscillator();
+          var sub = ac.createOscillator();
+          f = ac.createBiquadFilter();
+          gn = ac.createGain();
+          o.type = "sawtooth";
+          sub.type = "square";
+          o.frequency.setValueAtTime(mtof(e.midi), t);
+          sub.frequency.setValueAtTime(mtof(e.midi - 12), t);
+          f.type = "lowpass";
+          f.Q.value = 6;
+          f.frequency.setValueAtTime(260, t);
+          f.frequency.exponentialRampToValueAtTime(1100, t + 0.02);
+          f.frequency.exponentialRampToValueAtTime(300, t + Math.max(0.05, e.dur));
+          gn.gain.setValueAtTime(0.0001, t);
+          gn.gain.exponentialRampToValueAtTime(0.26, t + 0.005);
+          gn.gain.exponentialRampToValueAtTime(0.16, t + e.dur * 0.6);
+          gn.gain.exponentialRampToValueAtTime(0.0001, t + e.dur + 0.04);
+          var sg = ac.createGain();
+          sg.gain.value = 0.5;
+          o.connect(f);
+          sub.connect(sg);
+          sg.connect(f);
+          f.connect(gn);
+          gn.connect(bus);
+          o.start(t);
+          sub.start(t);
+          o.stop(t + e.dur + 0.06);
+          sub.stop(t + e.dur + 0.06);
+          break;
+        case "lead":
+          f = ac.createBiquadFilter();
+          f.type = "lowpass";
+          f.frequency.setValueAtTime(e.tone === "square" ? 2600 : 3200, t);
+          f.frequency.exponentialRampToValueAtTime(1400, t + e.dur + 0.05);
+          gn = ac.createGain();
+          gn.gain.setValueAtTime(0.0001, t);
+          gn.gain.exponentialRampToValueAtTime(0.085, t + 0.008);
+          gn.gain.exponentialRampToValueAtTime(0.05, t + 0.08);
+          gn.gain.setValueAtTime(0.05, t + Math.max(0.09, e.dur));
+          gn.gain.exponentialRampToValueAtTime(0.0001, t + e.dur + 0.08);
+          for (var d = -1; d <= 1; d += 2) {
+            o = ac.createOscillator();
+            o.type = e.tone === "square" ? "square" : "sawtooth";
+            o.frequency.setValueAtTime(mtof(e.midi), t);
+            o.detune.setValueAtTime(d * 8, t);
+            o.connect(f);
+            o.start(t);
+            o.stop(t + e.dur + 0.1);
+          }
+          f.connect(gn);
+          gn.connect(this.leadIn || bus);
+          break;
+        case "pad":
+          f = ac.createBiquadFilter();
+          f.type = "lowpass";
+          f.frequency.value = 1300;
+          gn = ac.createGain();
+          gn.gain.setValueAtTime(0.0001, t);
+          gn.gain.exponentialRampToValueAtTime(0.03, t + 0.25);
+          gn.gain.setValueAtTime(0.03, t + e.dur - 0.25);
+          gn.gain.exponentialRampToValueAtTime(0.0001, t + e.dur + 0.1);
+          for (var c = 0; c < e.chord.length; c++) {
+            o = ac.createOscillator();
+            o.type = "triangle";
+            o.frequency.setValueAtTime(mtof(S.song.def.root + 24 + e.chord[c]), t);
+            o.connect(f);
+            o.start(t);
+            o.stop(t + e.dur + 0.15);
+          }
+          f.connect(gn);
+          gn.connect(bus);
+          break;
+      }
+    },
+    // The moment the listener actually hears (accounts for output latency).
+    heardNow: function () {
+      var ac = this.ctx;
+      var ct = ac.currentTime;
+      if (ac.getOutputTimestamp && global.performance) {
+        try {
+          var ts = ac.getOutputTimestamp();
+          if (ts && ts.contextTime > 0 && ts.performanceTime > 0) {
+            var h = ts.contextTime + (performance.now() - ts.performanceTime) / 1000;
+            if (h <= ct + 0.02 && h > ct - 0.6) return h;
+          }
+        } catch (e) { /* ignore */ }
+      }
+      return ct - (ac.outputLatency || 0);
+    },
+  };
+  var global = window;
+
+  // ------------------------------------------------------------------ state
+  function newState(demo) {
+    var st = {
+      demo: demo,
+      phase: demo ? "play" : "select",
+      phaseT: 0,
+      sel: g.load("sel", 0) | 0,
+      diff: g.load("diff", 1) | 0,
+      offsetMs: g.load("offset", 0) | 0,
+      song: null, notes: null, approach: 1.4,
+      t: -5, raw: 0, songStart: 0, evIndex: 0, visIndex: 0, noteIndex: 0,
+      score: 0, combo: 0, maxCombo: 0, counts: { perfect: 0, great: 0, good: 0, miss: 0 }, groove: 0.7,
+      judge: null,
+      laneFlash: [0, 0, 0, 0], laneBeam: [0, 0, 0, 0], rings: [],
+      energy: new Float32Array(6), peak: new Float32Array(6),
+      beatPulse: 0,
+      preview: null,
+      results: null,
+      endT: 0,
+      pausedAt: null,
+    };
+    st.sel = Math.max(0, Math.min(SONGS.length - 1, st.sel));
+    st.diff = Math.max(0, Math.min(2, st.diff));
+    return st;
+  }
+
+  function clockRaw() {
+    if (!AE.ctx) return S.t;
+    return AE.heardNow() - S.songStart - S.offsetMs / 1000;
+  }
+  function tickClock(dt) {
+    if (S.demo || !AE.ctx) {
+      S.t += dt;
+      return;
+    }
+    var raw = clockRaw();
+    if (Math.abs(raw - S.t) > 0.05) S.t = raw;
+    else {
+      S.t += dt;
+      S.t += (raw - S.t) * 0.15;
+    }
+  }
+
+  // Schedule audio up to a little ahead of the scheduling clock.
+  function scheduleAudio(song, fromIdx, loopEnd) {
+    if (!AE.ctx || !AE.bus) return fromIdx;
+    var ev = song.events;
+    var now = AE.ctx.currentTime;
+    var horizon = now - S.songStart + 0.25;
+    var i = fromIdx;
+    while (i < ev.length && ev[i].t < horizon) {
+      var e = ev[i++];
+      if (loopEnd != null && e.t >= loopEnd) break;
+      var when = S.songStart + e.t;
+      if (when < now - 0.03) continue;
+      AE.play(e, Math.max(when, now));
+    }
+    return i;
+  }
+
+  // Visual reactions to the music, synced to the heard clock.
+  function visualEvents(song) {
+    var ev = song.events;
+    while (S.visIndex < ev.length && ev[S.visIndex].t <= S.t) {
+      var e = ev[S.visIndex++];
+      if (S.t - e.t > 0.3) continue;
+      var E = S.energy;
+      if (e.kind === "kick") {
+        E[0] = Math.min(1.2, E[0] + 1);
+        E[1] = Math.min(1.2, E[1] + 0.6);
+        S.beatPulse = 1;
+      } else if (e.kind === "bass") E[1] = Math.min(1.2, E[1] + 0.5);
+      else if (e.kind === "snare" || e.kind === "clap") {
+        E[2] = Math.min(1.2, E[2] + 0.9);
+        E[3] = Math.min(1.2, E[3] + 0.4);
+      } else if (e.kind === "lead") E[3 + (e.midi % 2)] = Math.min(1.2, E[3 + (e.midi % 2)] + 0.7);
+      else if (e.kind === "hat" || e.kind === "ohat") E[5] = Math.min(1.2, E[5] + 0.55);
+      else if (e.kind === "crash") for (var k = 0; k < 6; k++) E[k] = 1.2;
+    }
+  }
+
+  // ------------------------------------------------------------------ menu
+  function songSectionTime(song, kind) {
+    for (var i = 0; i < song.sections.length; i++) if (song.sections[i].kind === kind) return [song.sections[i].t, song.sections[i].t + song.sections[i].bars * 16 * (song.spb / 4)];
+    return [0, 8 * song.spb];
+  }
+  function startPreview() {
+    var song = SONGS[S.sel];
+    S.song = song;
+    S.preview = { song: song, range: songSectionTime(song, "drop") };
+    S.t = S.preview.range[0];
+    S.visIndex = firstEvent(song, S.t);
+    if (!AE.ready()) return;
+    AE.newBus(0.55);
+    AE.setEcho(song.spb);
+    S.songStart = AE.ctx.currentTime + 0.15 - S.preview.range[0];
+    S.evIndex = firstEvent(song, S.preview.range[0]);
+  }
+  function firstEvent(song, t) {
+    var ev = song.events, lo = 0, hi = ev.length;
+    while (lo < hi) {
+      var mid = (lo + hi) >> 1;
+      if (ev[mid].t < t) lo = mid + 1;
+      else hi = mid;
+    }
+    return lo;
+  }
+  function tickPreview(dt) {
+    var P = S.preview;
+    if (!P) return;
+    if (AE.ctx && AE.bus) {
+      S.evIndex = scheduleAudio(P.song, S.evIndex, P.range[1]);
+      var songNow = AE.ctx.currentTime - S.songStart;
+      if (songNow + 0.25 >= P.range[1]) {
+        // Loop the drop seamlessly.
+        S.songStart += P.range[1] - P.range[0];
+        S.evIndex = firstEvent(P.song, P.range[0]);
+      }
+      tickClock(dt);
+      if (S.t >= P.range[1] || S.t < P.range[0] - 1) {
+        S.t = Math.max(P.range[0], S.t - (P.range[1] - P.range[0]));
+        S.visIndex = firstEvent(P.song, S.t);
+      }
+    } else {
+      S.t += dt;
+      if (S.t >= P.range[1]) {
+        S.t = P.range[0];
+        S.visIndex = firstEvent(P.song, S.t);
+      }
+    }
+    visualEvents(P.song);
+  }
+
+  var CARD = { x: 62, w: 196, y0: 44, h: 28, gap: 5 };
+  function menuInput() {
+    var inp = g.input, p = g.pointer;
+    var moved = false;
+    if (inp.pressed("up")) { S.sel = (S.sel + SONGS.length - 1) % SONGS.length; moved = true; }
+    if (inp.pressed("down")) { S.sel = (S.sel + 1) % SONGS.length; moved = true; }
+    if (inp.pressed("left")) { S.diff = Math.max(0, S.diff - 1); g.sfx("blip"); }
+    if (inp.pressed("right")) { S.diff = Math.min(2, S.diff + 1); g.sfx("blip"); }
+    if (inp.pressed("b")) adjustOffset(-10);
+    if (inp.pressed("c")) adjustOffset(10);
+    var go = inp.pressed("a") || inp.pressed("start");
+    if (p.pressed) {
+      for (var i = 0; i < SONGS.length; i++) {
+        var cy = CARD.y0 + i * (CARD.h + CARD.gap);
+        if (p.x >= CARD.x && p.x <= CARD.x + CARD.w && p.y >= cy && p.y <= cy + CARD.h) {
+          if (S.sel !== i) { S.sel = i; moved = true; }
+          else if (p.y > cy + 16) {
+            var d = Math.floor((p.x - (CARD.x + 6)) / 62);
+            if (d >= 0 && d <= 2) { S.diff = d; g.sfx("blip"); }
+          }
+        }
+      }
+      if (p.y >= 152 && p.y <= 168) {
+        if (p.x >= 70 && p.x < 84) adjustOffset(-10);
+        else if (p.x >= 150 && p.x < 164) adjustOffset(10);
+        else if (p.x >= 190 && p.x <= 250) go = true;
+      }
+    }
+    if (moved) {
+      g.sfx("select");
+      startPreview();
+    }
+    if (go) startSong();
+  }
+  function adjustOffset(d) {
+    S.offsetMs = Math.max(-300, Math.min(300, S.offsetMs + d));
+    g.save("offset", S.offsetMs);
+    g.sfx("tick");
+  }
+
+  // ------------------------------------------------------------------ song flow
+  function startSong() {
+    var song = SONGS[S.sel];
+    g.save("sel", S.sel);
+    g.save("diff", S.diff);
+    S.song = song;
+    S.preview = null;
+    S.notes = song.charts[S.diff].map(function (n) { return { t: n.t, lane: n.lane, judged: false, res: null, dbl: n.dbl }; });
+    S.approach = APPROACH[S.diff];
+    S.phase = "play";
+    S.phaseT = 0;
+    S.score = 0;
+    S.combo = 0;
+    S.maxCombo = 0;
+    S.counts = { perfect: 0, great: 0, good: 0, miss: 0 };
+    S.groove = 0.7;
+    S.noteIndex = 0;
+    S.judge = null;
+    S.rings = [];
+    var lead = 4 * song.spb + 0.35;
+    S.t = -lead;
+    S.evIndex = 0;
+    S.visIndex = 0;
+    g.sfx("start");
+    if (AE.ready()) {
+      AE.newBus(1);
+      AE.setEcho(song.spb);
+      S.songStart = AE.ctx.currentTime + lead;
+      for (var i = 0; i < 4; i++) AE.play({ kind: "stick", hi: i === 0 }, S.songStart - (4 - i) * song.spb);
+      S.t = clockRaw();
+    }
+  }
+
+  function resumeSong() {
+    // After a pause: rewind two seconds so the player can find the beat again.
+    var song = S.song;
+    var back = Math.max(-4 * song.spb, (S.pausedAt != null ? S.pausedAt : S.t) - 2);
+    S.t = back;
+    S.evIndex = firstEvent(song, back);
+    S.visIndex = S.evIndex;
+    if (AE.ready()) {
+      AE.newBus(1);
+      AE.setEcho(song.spb);
+      S.songStart = AE.ctx.currentTime + 0.1 - back;
+      S.t = clockRaw();
+    }
+    S.pausedAt = null;
+  }
+
+  function press(lane) {
+    S.laneFlash[lane] = 1;
+    var t = S.t;
+    var best = null, bestD = 1e9;
+    for (var i = S.noteIndex; i < S.notes.length; i++) {
+      var n = S.notes[i];
+      if (n.t - t > WIN.good) break;
+      if (n.judged || n.lane !== lane) continue;
+      var d = Math.abs(n.t - t);
+      if (d <= WIN.good && d < bestD) {
+        best = n;
+        bestD = d;
+      }
+    }
+    if (best) judge(best, t - best.t);
+  }
+
+  function judge(n, err) {
+    n.judged = true;
+    var a = Math.abs(err);
+    var kind = a <= WIN.perfect ? "perfect" : a <= WIN.great ? "great" : a <= WIN.good ? "good" : "miss";
+    n.res = kind;
+    var J = JUDGE[kind];
+    S.counts[kind]++;
+    if (kind === "miss") {
+      if (!S.demo) g.tone({ freq: S.combo >= 10 ? 70 : 95, dur: 0.09, vol: S.combo >= 10 ? 0.25 : 0.12, type: "triangle" });
+      S.combo = 0;
+      S.groove = Math.max(0, S.groove + J.groove * [0.6, 1, 1.3][S.diff]);
+    } else {
+      S.combo++;
+      S.maxCombo = Math.max(S.maxCombo, S.combo);
+      S.groove = Math.min(1, S.groove + J.groove);
+      var mult = 1 + Math.min(4, Math.floor(S.combo / 20)) * 0.25;
+      var pts = Math.round(J.pts * mult);
+      S.score += pts;
+      if (!S.demo) g.addScore(pts);
+      S.laneBeam[n.lane] = 1;
+      var x = laneX(n.lane, 0);
+      g.burst(x, JY, { n: kind === "perfect" ? 14 : 8, colors: [LANE_COL[n.lane], "#ffffff", J.col], speed: kind === "perfect" ? 110 : 80, life: 0.45, angle: -Math.PI / 2, spread: 2.4, drag: 0.85 });
+      S.rings.push({ lane: n.lane, t: 0, col: J.col });
+      if (S.rings.length > 16) S.rings.shift();
+      if (S.combo > 0 && S.combo % 50 === 0 && !S.demo) {
+        g.flash(C.purple, 0.15, 0.2);
+        g.toast(S.combo + " COMBO!");
+      }
+    }
+    S.judge = { kind: kind, t: 0, early: kind !== "perfect" && kind !== "miss" ? (err < 0 ? "EARLY" : "LATE") : "" };
+  }
+
+  function tickPlay(dt) {
+    var song = S.song;
+    if (!S.demo) {
+      if (AE.ctx && AE.bus) S.evIndex = scheduleAudio(song, S.evIndex);
+      tickClock(dt);
+      // Input.
+      for (var l = 0; l < 4; l++) if (g.input.pressed(LANE_KEYS[l])) press(l);
+      var p = g.pointer;
+      if (p.pressed && p.y > 60) {
+        var lane = Math.floor((p.x - (HW_L - 30)) / ((LANE_W * 4 + 60) / 4));
+        press(Math.max(0, Math.min(3, lane)));
+      }
+    } else tickClock(dt);
+    visualEvents(song);
+
+    // Misses & demo auto-play.
+    for (var i = S.noteIndex; i < S.notes.length; i++) {
+      var n = S.notes[i];
+      if (n.t > S.t + 0.01) break;
+      if (n.judged) continue;
+      if (S.demo) {
+        if (S.t >= n.t) {
+          S.laneFlash[n.lane] = 1;
+          judge(n, 0);
+        }
+      } else if (S.t - n.t > WIN.good) judge(n, 9);
+    }
+    while (S.noteIndex < S.notes.length && S.notes[S.noteIndex].judged) S.noteIndex++;
+
+    if (!S.demo) {
+      if (S.groove <= 0 && S.phase === "play") {
+        S.phase = "failed";
+        S.phaseT = 0;
+        AE.stop();
+        g.tone({ freq: 440, to: 40, dur: 1.2, vol: 0.35, type: "sawtooth" });
+        g.shake(3, 0.4);
+      } else if (S.phase === "play" && S.t > song.length + 1.2) {
+        S.phase = "done";
+        S.phaseT = 0;
+      }
+    } else if (S.t > S.demoEnd) {
+      S.t = S.demoStart;
+      S.visIndex = firstEvent(song, S.t);
+      S.notes.forEach(function (x) { x.judged = false; x.res = null; });
+      S.noteIndex = 0;
+      while (S.noteIndex < S.notes.length && S.notes[S.noteIndex].t < S.t) S.notes[S.noteIndex++].judged = true;
+    }
+  }
+
+  function finish(failed) {
+    var total = S.notes.length || 1;
+    var c = S.counts;
+    var acc = (c.perfect + c.great * 0.7 + c.good * 0.4) / total;
+    var rank = failed ? "F" : acc >= 0.95 ? "S" : acc >= 0.88 ? "A" : acc >= 0.78 ? "B" : acc >= 0.65 ? "C" : "D";
+    var fc = !failed && c.miss === 0;
+    var key = "best:" + S.song.def.id + ":" + S.diff;
+    var prev = g.load(key, null);
+    var isBest = !prev || S.score > prev.score;
+    if (isBest && !failed) g.save(key, { score: S.score, rank: rank, acc: acc, fc: fc });
+    S.results = { acc: acc, rank: rank, fc: fc, failed: failed, isBest: isBest && !failed, prev: prev };
+    AE.stop();
+    if (!failed) {
+      if (rank === "S" || rank === "A") g.sfx("win");
+      else g.sfx("power");
+    }
+    g.gameOver({ win: !failed, message: failed ? "FAILED" : "CLEAR!", sub: rank, silent: true });
+  }
+
+  // ------------------------------------------------------------------ geometry
+  function scaleAt(d) { return 1 / (1 + K * Math.max(-0.12, d)); }
+  function yAt(d) { return VPY + (JY - VPY) * scaleAt(d); }
+  function laneEdge(i, d) { return VPX + (HW_L + i * LANE_W - VPX) * scaleAt(d); }
+  function laneX(lane, d) { return VPX + (HW_L + (lane + 0.5) * LANE_W - VPX) * scaleAt(d); }
+
+  // ------------------------------------------------------------------ drawing
+  function makeSky() {
+    var c = cnv(W * PR, H * PR), x = c.getContext("2d");
+    x.scale(PR, PR);
+    var gr = x.createLinearGradient(0, 0, 0, H);
+    gr.addColorStop(0, "#08041a");
+    gr.addColorStop(0.2, "#140a32");
+    gr.addColorStop(0.24, "#2a1458");
+    gr.addColorStop(0.26, "#1e0f45");
+    gr.addColorStop(1, "#0c0624");
+    x.fillStyle = gr;
+    x.fillRect(0, 0, W, H);
+    for (var i = 0; i < 90; i++) {
+      var sx = hash(i, 1) * W, sy = hash(i, 2) * 40;
+      x.fillStyle = hexA(C.white, 0.2 + hash(i, 3) * 0.6);
+      var big = hash(i, 4) < 0.12;
+      x.fillRect(Math.round(sx), Math.round(sy), big ? 1 : 0.5, big ? 1 : 0.5);
+    }
+    // Mountains on the horizon.
+    for (var layer = 0; layer < 2; layer++) {
+      x.fillStyle = layer ? "#2a1458" : "#1a0c3c";
+      x.beginPath();
+      x.moveTo(0, VPY + 2);
+      for (var mx = 0; mx <= W; mx += 4) {
+        var hgt = (Math.sin(mx * 0.045 + layer * 2) * 0.5 + 0.5) * (layer ? 8 : 13) + hash(mx, layer) * 3;
+        x.lineTo(mx, VPY + 1 - hgt);
+      }
+      x.lineTo(W, VPY + 2);
+      x.closePath();
+      x.fill();
+    }
+    x.fillStyle = hexA(C.pink, 0.6);
+    x.fillRect(0, VPY + 1, W, 0.5);
+    return c;
+  }
+
+  function drawSun(ctx, pulse) {
+    var r = 26 + pulse * 1.5;
+    var cy = VPY - 4;
+    ctx.save();
+    ctx.beginPath();
+    ctx.rect(0, 0, W, VPY + 1);
+    ctx.clip();
+    glow(ctx, C.pink, VPX, cy, 4.5, 0.45 + pulse * 0.25);
+    var gr = ctx.createLinearGradient(0, cy - r, 0, cy + r);
+    gr.addColorStop(0, C.yellow);
+    gr.addColorStop(0.55, "#ff8a6a");
+    gr.addColorStop(1, C.pink);
+    ctx.fillStyle = gr;
+    ctx.beginPath();
+    ctx.arc(VPX, cy, r, 0, Math.PI * 2);
+    ctx.fill();
+    // Synthwave stripes.
+    ctx.fillStyle = "#1e0f45";
+    for (var k = 0; k < 6; k++) {
+      var sy = cy + 2 + k * 4.2;
+      ctx.fillRect(VPX - r, sy, r * 2, 0.6 + k * 0.45);
+    }
+    ctx.restore();
+  }
+
+  function drawFloor(ctx, t, pulse) {
+    // Perspective grid on the ground, scrolling with the beat.
+    ctx.save();
+    ctx.beginPath();
+    ctx.rect(0, VPY + 1, W, H - VPY);
+    ctx.clip();
+    ctx.lineWidth = 0.5;
+    for (var k = -12; k <= 12; k++) {
+      var bx = VPX + k * 46;
+      ctx.strokeStyle = hexA(C.purple, 0.28);
+      ctx.beginPath();
+      ctx.moveTo(VPX + (bx - VPX) * 0.02, VPY + 1);
+      ctx.lineTo(VPX + (bx - VPX) * 1.9, H);
+      ctx.stroke();
+    }
+    var spb = S.song ? S.song.spb : 0.5;
+    var phase = ((t / spb) % 1 + 1) % 1;
+    for (var j = 0; j < 14; j++) {
+      var d = (j - phase) * 0.5 * (spb / S.approach);
+      if (d < -0.1) continue;
+      var y = yAt(d);
+      ctx.strokeStyle = hexA(C.purple, 0.15 + 0.3 * scaleAt(d) + pulse * 0.1);
+      ctx.beginPath();
+      ctx.moveTo(0, y);
+      ctx.lineTo(W, y);
+      ctx.stroke();
+    }
+    ctx.restore();
+  }
+
+  function drawHighway(ctx, t, pulse, bare) {
+    var dFar = 1.25;
+    // Body.
+    ctx.beginPath();
+    ctx.moveTo(laneEdge(0, dFar), yAt(dFar));
+    ctx.lineTo(laneEdge(4, dFar), yAt(dFar));
+    ctx.lineTo(laneEdge(4, -0.12), yAt(-0.12));
+    ctx.lineTo(laneEdge(0, -0.12), yAt(-0.12));
+    ctx.closePath();
+    var gr = ctx.createLinearGradient(0, yAt(dFar), 0, H);
+    gr.addColorStop(0, "rgba(14,6,36,0.2)");
+    gr.addColorStop(1, "rgba(14,6,36,0.92)");
+    ctx.fillStyle = gr;
+    ctx.fill();
+    // Lane flashes (beams) when held / hit.
+    for (var l = 0; l < 4; l++) {
+      var held = !S.demo && g.input[LANE_KEYS[l]];
+      var a = Math.max(S.laneBeam[l] * 0.55, held ? 0.16 : 0, S.laneFlash[l] * 0.12);
+      if (a <= 0.01) continue;
+      var bg = ctx.createLinearGradient(0, yAt(0.8), 0, JY);
+      bg.addColorStop(0, hexA(LANE_COL[l], 0));
+      bg.addColorStop(1, hexA(LANE_COL[l], a));
+      ctx.fillStyle = bg;
+      ctx.beginPath();
+      ctx.moveTo(laneEdge(l, 0.8), yAt(0.8));
+      ctx.lineTo(laneEdge(l + 1, 0.8), yAt(0.8));
+      ctx.lineTo(laneEdge(l + 1, 0), JY);
+      ctx.lineTo(laneEdge(l, 0), JY);
+      ctx.closePath();
+      ctx.fill();
+    }
+    // Beat lines.
+    if (S.song) {
+      var beats = S.song.beats;
+      var spb = S.song.spb;
+      var first = Math.max(0, Math.floor((t - 0.2) / spb));
+      for (var b = first; b < beats.length; b++) {
+        var bt = beats[b].t;
+        var d = (bt - t) / S.approach;
+        if (d > dFar) break;
+        if (d < -0.1) continue;
+        var y = yAt(d);
+        var bar = beats[b].bar;
+        ctx.fillStyle = hexA(bar ? C.cyan : C.purple, (bar ? 0.55 : 0.3) * Math.min(1, (dFar - d) * 3));
+        ctx.fillRect(laneEdge(0, d), y, laneEdge(4, d) - laneEdge(0, d), bar ? 0.9 : 0.5);
+      }
+    }
+    // Lane separators + rails.
+    for (var e = 0; e <= 4; e++) {
+      var rail = e === 0 || e === 4;
+      ctx.strokeStyle = rail ? hexA(e === 0 ? C.pink : C.cyan, 0.85) : hexA(C.purple, 0.45);
+      ctx.lineWidth = rail ? 1.2 : 0.6;
+      ctx.beginPath();
+      ctx.moveTo(laneEdge(e, dFar), yAt(dFar));
+      ctx.lineTo(laneEdge(e, -0.12), yAt(-0.12));
+      ctx.stroke();
+      if (rail) {
+        ctx.strokeStyle = hexA(e === 0 ? C.pink : C.cyan, 0.25 + pulse * 0.25);
+        ctx.lineWidth = 3.5;
+        ctx.stroke();
+      }
+    }
+    if (bare) return;
+    // Judgment line + receptors.
+    ctx.fillStyle = hexA(C.white, 0.75 + pulse * 0.25);
+    ctx.fillRect(laneEdge(0, 0), JY - 0.5, laneEdge(4, 0) - laneEdge(0, 0), 1);
+    for (l = 0; l < 4; l++) {
+      var x0 = laneEdge(l, 0) + 2, w = LANE_W - 4;
+      var on = S.laneFlash[l];
+      roundRect(ctx, x0, JY - 4, w, 8, 2.5);
+      ctx.fillStyle = hexA(LANE_COL[l], 0.12 + on * 0.5);
+      ctx.fill();
+      ctx.strokeStyle = hexA(LANE_COL[l], 0.65 + on * 0.35);
+      ctx.lineWidth = 1;
+      ctx.stroke();
+      if (on > 0.05) glow(ctx, LANE_COL[l], x0 + w / 2, JY, 1.6, on * 0.7);
+      g.text(g.isTouch || g.gamepad ? ARROWS[l] : LABELS[l], x0 + w / 2 + 0.5, JY + 9, { align: "center", color: hexA(LANE_COL[l], 0.8) });
+    }
+    // Rings.
+    for (var r = 0; r < S.rings.length; r++) {
+      var rg = S.rings[r];
+      var k = rg.t / 0.35;
+      ctx.strokeStyle = hexA(rg.col, 1 - k);
+      ctx.lineWidth = 1.2;
+      roundRect(ctx, laneEdge(rg.lane, 0) + 2 - k * 6, JY - 4 - k * 5, LANE_W - 4 + k * 12, 8 + k * 10, 3);
+      ctx.stroke();
+    }
+  }
+
+  function drawNotes(ctx, t) {
+    if (!S.notes) return;
+    var dFar = 1.25;
+    var start = S.noteIndex;
+    while (start > 0 && S.notes[start - 1].t > t - 0.25) start--;
+    for (var i = start; i < S.notes.length; i++) {
+      var n = S.notes[i];
+      var d = (n.t - t) / S.approach;
+      if (d > dFar) break;
+      if (n.judged && n.res !== "miss") continue;
+      if (d < -0.12) continue;
+      var sc = scaleAt(d);
+      var y = yAt(d);
+      var x0 = laneEdge(n.lane, d), x1 = laneEdge(n.lane + 1, d);
+      var w = (x1 - x0) * 0.88;
+      var h = Math.max(2, 8 * sc);
+      var cx = (x0 + x1) / 2;
+      var fade = Math.min(1, (dFar - d) * 4);
+      var col = n.res === "miss" ? "#5a4a78" : LANE_COL[n.lane];
+      ctx.globalAlpha = fade;
+      if (n.res !== "miss") glow(ctx, LANE_COL[n.lane], cx, y, 0.5 + sc * 1.4, 0.55);
+      roundRect(ctx, cx - w / 2, y - h / 2, w, h, Math.min(3, h / 2));
+      ctx.fillStyle = col;
+      ctx.fill();
+      ctx.fillStyle = n.res === "miss" ? "rgba(255,255,255,0.15)" : "rgba(255,255,255,0.75)";
+      ctx.fillRect(cx - w / 2 + 2 * sc, y - h / 2 + 0.6 * sc, w - 4 * sc, Math.max(0.5, 1.4 * sc));
+      ctx.globalAlpha = 1;
+      if (n.dbl && i > 0 && Math.abs(S.notes[i - 1].t - n.t) < 0.001 && !S.notes[i - 1].judged) {
+        var px = laneX(S.notes[i - 1].lane, d);
+        ctx.fillStyle = hexA(C.white, 0.5 * fade);
+        ctx.fillRect(Math.min(px, cx), y - 0.4, Math.abs(cx - px), 0.8);
+      }
+    }
+  }
+
+  function drawEQ(ctx) {
+    var E = S.energy;
+    for (var side = 0; side < 2; side++) {
+      for (var b = 0; b < 6; b++) {
+        var v = Math.min(1, E[b]);
+        var pk = S.peak[b];
+        var x = side ? W - 10 - b * 9 : 4 + b * 9;
+        var hgt = Math.round(6 + v * 60);
+        var segs = Math.floor(hgt / 4);
+        for (var s = 0; s < segs; s++) {
+          var f = s / 16;
+          ctx.fillStyle = f < 0.45 ? C.cyan : f < 0.8 ? C.pink : C.yellow;
+          ctx.globalAlpha = 0.85;
+          ctx.fillRect(x, H - 26 - s * 4, 6, 3);
+        }
+        ctx.globalAlpha = 1;
+        ctx.fillStyle = C.white;
+        ctx.fillRect(x, H - 26 - Math.round(pk * 60 / 4) * 4 - 4, 6, 1);
+      }
+    }
+  }
+
+  function drawHUD(ctx) {
+    var song = S.song;
+    g.text(pad(S.score, 7), 6, 5, { color: C.white, shadow: C.purple });
+    var total = S.counts.perfect + S.counts.great + S.counts.good + S.counts.miss;
+    var acc = total ? (S.counts.perfect + S.counts.great * 0.7 + S.counts.good * 0.4) / total : 1;
+    g.text((acc * 100).toFixed(1) + "%", W - 6, 5, { align: "right", color: C.cyan });
+    if (song) {
+      g.text(song.def.title + " · " + BS.DIFFS[S.diff], VPX, 4, { align: "center", color: hexA(C.white, 0.75) });
+      var p = Math.max(0, Math.min(1, S.t / song.length));
+      ctx.fillStyle = "rgba(255,255,255,0.12)";
+      ctx.fillRect(110, 13, 100, 1);
+      ctx.fillStyle = C.pink;
+      ctx.fillRect(110, 13, 100 * p, 1);
+    }
+    // Groove meter under the highway.
+    var gx = 110, gw = 100, gy = H - 8;
+    ctx.fillStyle = "rgba(255,255,255,0.1)";
+    ctx.fillRect(gx, gy, gw, 3);
+    var gc = S.groove > 0.5 ? C.cyan : S.groove > 0.25 ? C.yellow : "#ff5a7a";
+    ctx.fillStyle = gc;
+    ctx.fillRect(gx, gy, gw * S.groove, 3);
+    if (S.groove < 0.25 && Math.floor(g.clock * 6) % 2 === 0) glow(ctx, "#ff5a7a", gx + gw * S.groove, gy + 1, 1, 0.8);
+    g.text("GROOVE", gx - 4, gy - 2, { align: "right", color: hexA(gc, 0.8) });
+    // Combo + judgement.
+    if (S.combo >= 4) {
+      var bump = S.judge && S.judge.t < 0.08 ? 1 : 0;
+      g.text(String(S.combo), VPX, 70 - bump, { scale: 3, align: "center", color: C.white, shadow: C.purple, alpha: 0.55 });
+      g.text("COMBO", VPX, 94, { align: "center", color: C.cyan, alpha: 0.6 });
+    }
+    if (S.judge && S.judge.t < 0.6) {
+      var J = JUDGE[S.judge.kind];
+      var a = S.judge.t < 0.4 ? 1 : 1 - (S.judge.t - 0.4) / 0.2;
+      var rise = Math.round(Math.min(1, S.judge.t * 10) * 3);
+      g.text(J.text, VPX, 112 - rise, { scale: 2, align: "center", color: J.col, alpha: a, shadow: "#08041a" });
+      if (S.judge.early && !S.demo) g.text(S.judge.early, VPX, 128 - rise, { align: "center", color: hexA(C.white, 0.6), alpha: a });
+    }
+  }
+
+  function drawMenu(ctx) {
+    g.text("SELECT A SONG", VPX, 30, { align: "center", color: C.white, shadow: C.purple });
+    for (var i = 0; i < SONGS.length; i++) {
+      var s = SONGS[i];
+      var y = CARD.y0 + i * (CARD.h + CARD.gap);
+      var sel = i === S.sel;
+      roundRect(ctx, CARD.x, y, CARD.w, CARD.h, 4);
+      ctx.fillStyle = sel ? "rgba(40,16,90,0.92)" : "rgba(14,6,36,0.8)";
+      ctx.fill();
+      ctx.strokeStyle = sel ? hexA(LANE_COL[i % 4], 1) : hexA(C.purple, 0.5);
+      ctx.lineWidth = sel ? 1.2 : 0.7;
+      ctx.stroke();
+      if (sel) glow(ctx, LANE_COL[i % 4], CARD.x + 8, y + 9, 1.2, 0.6);
+      g.text(s.def.title, CARD.x + 8, y + 5, { color: sel ? C.white : hexA(C.white, 0.6) });
+      g.text(s.def.bpm + " BPM", CARD.x + CARD.w - 6, y + 5, { align: "right", color: hexA(C.cyan, sel ? 0.9 : 0.45) });
+      for (var d = 0; d < 3; d++) {
+        var px = CARD.x + 6 + d * 62, py = y + 16;
+        var best = g.load("best:" + s.def.id + ":" + d, null);
+        var on = sel && d === S.diff;
+        roundRect(ctx, px, py, 60, 9, 2);
+        ctx.fillStyle = on ? [C.cyan, C.yellow, C.pink][d] : "rgba(255,255,255,0.06)";
+        ctx.fill();
+        g.text(BS.DIFFS[d] + (best ? " " + best.rank : ""), px + 30, py + 1, { align: "center", color: on ? "#08041a" : hexA(C.white, sel ? 0.65 : 0.35) });
+      }
+    }
+    var cur = g.load("best:" + SONGS[S.sel].def.id + ":" + S.diff, null);
+    var info = SONGS[S.sel].def.style + "  ·  " + (cur ? "BEST " + pad(cur.score, 7) + " " + cur.rank + (cur.fc ? " FC" : "") : "NOT PLAYED YET");
+    g.text(info, VPX, 141, { align: "center", color: hexA(C.yellow, 0.85) });
+    // Offset + play.
+    var oy = 156;
+    g.text("←", 74, oy, { color: C.cyan });
+    g.text("OFFSET " + (S.offsetMs >= 0 ? "+" : "") + S.offsetMs + "MS", 117, oy, { align: "center", color: hexA(C.white, 0.7) });
+    g.text("→", 154, oy, { color: C.cyan });
+    var blink = Math.floor(g.clock * 2.5) % 2 === 0;
+    roundRect(ctx, 190, oy - 3, 60, 13, 3);
+    ctx.fillStyle = blink ? C.pink : "#8a2a7a";
+    ctx.fill();
+    g.text("PLAY →", 220, oy, { align: "center", color: "#ffffff" });
+    var hint = g.isTouch ? "TAP A SONG · TAP PLAY" : g.gamepad ? "D-PAD PICK · A PLAY · X/Y OFFSET" : "↑↓ SONG  ←→ LEVEL  X/C OFFSET  ENTER PLAY";
+    g.text(hint, VPX, 170, { align: "center", color: hexA(C.white, 0.5) });
+  }
+
+  function drawResults(ctx) {
+    var R = S.results;
+    if (!R) return;
+    var a = Math.min(1, g.stateTime / 0.4);
+    ctx.globalAlpha = a * 0.82;
+    ctx.fillStyle = "#08041a";
+    ctx.fillRect(0, 0, W, H);
+    ctx.globalAlpha = 1;
+    var rankCol = { S: C.yellow, A: C.cyan, B: C.pink, C: C.purple, D: "#8a7aa8", F: "#ff5a7a" }[R.rank];
+    g.text(R.failed ? "SONG FAILED" : "SONG CLEAR!", VPX, 16, { scale: 2, align: "center", color: R.failed ? "#ff5a7a" : C.white, shadow: C.purple, alpha: a });
+    g.text(S.song.def.title + " · " + BS.DIFFS[S.diff], VPX, 36, { align: "center", color: hexA(C.cyan, 0.9), alpha: a });
+    // Big rank letter.
+    var pop = Math.max(0, 1 - g.stateTime * 3);
+    glow(ctx, rankCol, 90, 86, 4 + pop * 2, 0.6 * a);
+    g.text(R.rank, 90, 66, { scale: 7, align: "center", color: rankCol, shadow: "#08041a", alpha: a });
+    if (R.fc) g.text("FULL COMBO", 90, 122, { align: "center", color: C.yellow, alpha: Math.floor(g.clock * 3) % 2 ? a : a * 0.5 });
+    var x = 160, y = 52;
+    var rows = [
+      ["SCORE", pad(S.score, 7), C.white],
+      ["ACCURACY", (R.acc * 100).toFixed(1) + "%", C.cyan],
+      ["MAX COMBO", String(S.maxCombo), C.white],
+      ["PERFECT", String(S.counts.perfect), C.yellow],
+      ["GREAT", String(S.counts.great), C.cyan],
+      ["GOOD", String(S.counts.good), C.pink],
+      ["MISS", String(S.counts.miss), "#8a7aa8"],
+    ];
+    for (var i = 0; i < rows.length; i++) {
+      g.text(rows[i][0], x, y + i * 11, { color: hexA(C.white, 0.6), alpha: a });
+      g.text(rows[i][1], x + 120, y + i * 11, { align: "right", color: rows[i][2], alpha: a });
+    }
+    if (R.isBest && Math.floor(g.clock * 3) % 2 === 0) g.text("NEW BEST!", x + 60, y + 80, { align: "center", color: C.yellow });
+    if (g.stateTime > 0.8 && Math.floor(g.clock * 2.2) % 2 === 0) {
+      var prompt = g.gamepad ? "PRESS A TO PLAY AGAIN" : g.isTouch ? "TAP TO PLAY AGAIN" : "PRESS ENTER TO PLAY AGAIN";
+      g.text(prompt, VPX, H - 14, { align: "center", color: C.pink });
+    }
+  }
+
+  function draw(ctx) {
+    var t = S.t;
+    var pulse = S.beatPulse;
+    ctx.drawImage(skyLayer, 0, 0, W, H);
+    drawSun(ctx, pulse);
+    drawFloor(ctx, t, pulse);
+    drawEQ(ctx);
+    var playing = S.phase !== "select" && S.song && S.notes;
+    if (playing || S.demo) {
+      drawHighway(ctx, t, pulse);
+      drawNotes(ctx, t);
+      if (!S.demo) drawHUD(ctx);
+      if (!S.demo && t < 0 && S.phase === "play") {
+        var beat = Math.ceil(-t / S.song.spb);
+        if (beat >= 1 && beat <= 3) g.text(String(beat), VPX, 80, { scale: 4, align: "center", color: C.white, shadow: C.pink });
+        else if (beat === 4) g.text("READY", VPX, 84, { scale: 2, align: "center", color: C.cyan, shadow: C.purple });
+      } else if (!S.demo && t >= 0 && t < 0.5 && S.phase === "play") {
+        g.text("GO!", VPX, 80, { scale: 4, align: "center", color: C.yellow, shadow: C.pink });
+      }
+      if (S.phase === "failed" && g.state === "play") {
+        ctx.fillStyle = "rgba(30,0,20," + Math.min(0.6, S.phaseT) + ")";
+        ctx.fillRect(0, 0, W, H);
+        g.text("GROOVE LOST", VPX, 76, { scale: 2, align: "center", color: "#ff5a7a", shadow: "#08041a" });
+      }
+    } else {
+      // Song select over a gentle highway.
+      drawHighway(ctx, t, pulse, true);
+      ctx.fillStyle = "rgba(8,4,26,0.62)";
+      ctx.fillRect(0, 0, W, H);
+      drawMenu(ctx);
+    }
+    if (g.state === "over") drawResults(ctx);
+  }
+
+  // ------------------------------------------------------------------ update
+  function decay(dt) {
+    for (var l = 0; l < 4; l++) {
+      S.laneFlash[l] = Math.max(0, S.laneFlash[l] - dt * 6);
+      S.laneBeam[l] = Math.max(0, S.laneBeam[l] - dt * 4);
+    }
+    for (var b = 0; b < 6; b++) {
+      S.energy[b] *= Math.exp(-dt * 6);
+      S.peak[b] = Math.max(Math.min(1, S.energy[b]), S.peak[b] - dt * 0.6);
+    }
+    S.beatPulse *= Math.exp(-dt * 7);
+    for (var i = S.rings.length - 1; i >= 0; i--) {
+      S.rings[i].t += dt;
+      if (S.rings[i].t > 0.35) S.rings.splice(i, 1);
+    }
+    if (S.judge) S.judge.t += dt;
+  }
+
+  function startDemo() {
+    S = newState(true);
+    var song = SONGS[0];
+    S.song = song;
+    S.diff = 1;
+    S.notes = song.charts[1].map(function (n) { return { t: n.t, lane: n.lane, judged: false, res: null, dbl: n.dbl }; });
+    S.approach = APPROACH[1];
+    var r = songSectionTime(song, "drop");
+    S.demoStart = r[0] - 1;
+    S.demoEnd = r[1];
+    S.t = S.demoStart;
+    S.visIndex = firstEvent(song, S.t);
+    while (S.noteIndex < S.notes.length && S.notes[S.noteIndex].t < S.t) S.notes[S.noteIndex++].judged = true;
+  }
+
+  Arcade.run({
+    id: "beat-lane",
+    title: "Beat Lane",
+    tagline: "Feel it. Hit it.",
+    accent: "#9b5cff",
+    width: W,
+    height: H,
+    pixelRatio: PR,
+    bg: "#08041a",
+    touch: "buttons",
+    touchButtons: [
+      { id: "left", label: "◀", side: "left" },
+      { id: "down", label: "▼", side: "left" },
+      { id: "right", label: "▶" },
+      { id: "up", label: "▲" },
+    ],
+    keys: { KeyD: "left", KeyF: "down", KeyJ: "up", KeyK: "right" },
+    controls: [["D F J K", "OR ARROWS"], ["ENTER", "PLAY"], ["X / C", "OFFSET"]],
+    customOver: true,
+
+    init: function (rt) {
+      g = rt;
+      SONGS = BS.SONGS.map(BS.build);
+      skyLayer = makeSky();
+      [C.pink, C.cyan, C.yellow, C.purple, C.white, "#b07cff", "#ff5a7a"].forEach(function (c) { glows[c] = makeGlow(c, 10); });
+      startDemo();
+      window.__beatLane = { state: function () { return S; }, songs: SONGS };
+    },
+    start: function () {
+      S = newState(false);
+      startPreview();
+    },
+    update: function (rt, dt) {
+      S.phaseT += dt;
+      decay(dt);
+      if (S.phase === "select") {
+        tickPreview(dt);
+        menuInput();
+      } else if (S.phase === "play") tickPlay(dt);
+      else if (S.phase === "failed") {
+        S.t += dt * Math.max(0, 1 - S.phaseT);
+        if (S.phaseT > 1.6) finish(true);
+      } else if (S.phase === "done") {
+        tickClock(dt);
+        visualEvents(S.song);
+        if (S.phaseT > 0.4) finish(false);
+      }
+    },
+    attract: function (rt, dt) {
+      decay(dt);
+      tickPlay(dt);
+    },
+    overUpdate: function (rt, dt) {
+      decay(dt);
+    },
+    onPause: function () {
+      if (!S || S.demo) return;
+      S.pausedAt = S.t;
+      AE.stop();
+    },
+    onResume: function () {
+      if (!S || S.demo) return;
+      if (S.phase === "play") resumeSong();
+      else if (S.phase === "select") startPreview();
+    },
+    draw: function (rt, ctx) {
+      draw(ctx);
+    },
+  });
+})();
+</script>
+</body>
+</html>

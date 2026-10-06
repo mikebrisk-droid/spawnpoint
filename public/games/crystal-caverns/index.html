@@ -1,0 +1,1527 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover,user-scalable=no">
+<title>Crystal Caverns</title>
+</head>
+<body>
+<script src="../_shared/arcade.js"></script>
+<script src="chunks.js"></script>
+<script>
+(function () {
+  "use strict";
+
+  // ------------------------------------------------------------------ constants
+  var W = 320, H = 180, T = 10, ROWS = 18, CW = 16;
+  var AIR = 0, ROCK = 1, LEDGE = 2, SPK_U = 3, SPK_D = 4, CRUM = 5;
+
+  // Movement tuning (px, seconds).
+  var RUN = 92, ACC_G = 1050, DEC_G = 1500, TURN_G = 2100, ACC_A = 760, DEC_A = 320;
+  var JUMP_V = 224, JUMP_CUT = 82, G_HOLD = 640, G_FALL = 1150, MAX_FALL = 270;
+  var APEX_V = 38, COYOTE = 0.09, BUFFER = 0.13, STOMP_V = 200;
+
+  var C = {
+    ink: "#06131a", deep: "#0f2c36", rock: "#1b5560", teal: "#2fe0c4",
+    violet: "#b56cff", gold: "#ffd23f", red: "#ff6b6b", text: "#d8fff6", dim: "#5fa9a2",
+  };
+  var CHUNKS = window.CC_CHUNKS;
+
+  // ------------------------------------------------------------------ helpers
+  function clamp(v, a, b) { return v < a ? a : v > b ? b : v; }
+  function approach(v, t, d) { return v < t ? Math.min(t, v + d) : Math.max(t, v - d); }
+  function hexA(hex, a) {
+    var n = parseInt(hex.slice(1), 16);
+    return "rgba(" + (n >> 16) + "," + ((n >> 8) & 255) + "," + (n & 255) + "," + a + ")";
+  }
+  function mulberry(seed) {
+    var a = seed >>> 0;
+    return function () {
+      a = (a + 0x6d2b79f5) >>> 0;
+      var t = a;
+      t = Math.imul(t ^ (t >>> 15), t | 1);
+      t ^= t + Math.imul(t ^ (t >>> 7), t | 61);
+      return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+    };
+  }
+  function hash2(x, y) {
+    var h = Math.imul(x | 0, 374761393) + Math.imul(y | 0, 668265263);
+    h = Math.imul(h ^ (h >>> 13), 1274126177);
+    return ((h ^ (h >>> 16)) >>> 0) / 4294967296;
+  }
+  function canvas(w, h) {
+    var c = document.createElement("canvas");
+    c.width = Math.max(1, w);
+    c.height = Math.max(1, h);
+    return c;
+  }
+  var glowCache = {};
+  function glowSprite(color, r) {
+    var k = color + "|" + r;
+    if (glowCache[k]) return glowCache[k];
+    var c = canvas(r * 2, r * 2);
+    var x = c.getContext("2d");
+    var gr = x.createRadialGradient(r, r, 0, r, r, r);
+    gr.addColorStop(0, hexA(color, 0.9));
+    gr.addColorStop(0.3, hexA(color, 0.32));
+    gr.addColorStop(1, hexA(color, 0));
+    x.fillStyle = gr;
+    x.fillRect(0, 0, r * 2, r * 2);
+    glowCache[k] = c;
+    return c;
+  }
+  function glow(ctx, x, y, color, r, a) {
+    if (a <= 0.01) return;
+    var s = glowSprite(color, r);
+    ctx.globalAlpha = Math.min(1, a);
+    ctx.drawImage(s, Math.round(x - r), Math.round(y - r));
+    ctx.globalAlpha = 1;
+  }
+  function blit(ctx, img, x, y, w, h, flip) {
+    if (!flip) { ctx.drawImage(img, x, y, w, h); return; }
+    ctx.save();
+    ctx.translate(x + w, y);
+    ctx.scale(-1, 1);
+    ctx.drawImage(img, 0, 0, w, h);
+    ctx.restore();
+  }
+
+  // ------------------------------------------------------------------ sprites
+  var SPR = {};
+  var HERO_PAL = {
+    k: "#071419", h: "#4b3a82", H: "#7a64c4", s: "#ffd1a8", S: "#e3a27a", e: "#071419",
+    r: "#ff6b6b", R: "#c23f52", w: "#ecfbf6", W: "#9cc7c2", p: "#33508a", b: "#1a1c33",
+  };
+  var HERO_TOP = [
+    "...kkkk..",
+    "..kHHhhk.",
+    ".kHhhhhhk",
+    ".khhsssk.",
+    ".khsssek.",
+    "..kssssk.",
+    ".krrrrrk.",
+    ".kwwwwWk.",
+    ".kWwwwWk.",
+  ];
+  var LEGS = {
+    stand: ["..kpppk..", "..kpkpk..", "..kbkbk.."],
+    runA: ["..kpppk..", ".kpk.kpk.", ".kbk..kbk"],
+    runB: ["..kpppk..", "...kppk..", "...kbbk.."],
+    runC: ["..kpppk..", ".kpk.kpk.", "kbk...kb."],
+    jump: ["..kpppk..", ".kpkkpk..", ".kbk.kb.."],
+    fall: ["..kpppk..", "..kpk.kpk", "..kb...kb"],
+  };
+  function heroFrame(legs, blink, bob) {
+    var top = HERO_TOP.slice();
+    if (blink) top[4] = ".khsssSk.";
+    var rows = top.concat(legs);
+    if (bob) rows = ["........."].concat(rows.slice(0, rows.length - 1));
+    return rows;
+  }
+  function buildSprites(g) {
+    SPR.idle = g.sprite(heroFrame(LEGS.stand, false, false), HERO_PAL);
+    SPR.blink = g.sprite(heroFrame(LEGS.stand, true, false), HERO_PAL);
+    SPR.run = [
+      g.sprite(heroFrame(LEGS.runA, false, false), HERO_PAL),
+      g.sprite(heroFrame(LEGS.runB, false, true), HERO_PAL),
+      g.sprite(heroFrame(LEGS.runC, false, false), HERO_PAL),
+      g.sprite(heroFrame(LEGS.runB, false, true), HERO_PAL),
+    ];
+    SPR.jump = g.sprite(heroFrame(LEGS.jump, false, false), HERO_PAL);
+    SPR.fall = g.sprite(heroFrame(LEGS.fall, false, false), HERO_PAL);
+    var batPal = { v: "#8a4ee0", V: "#d2a6ff", k: "#1d0d33", e: "#ff6b6b" };
+    SPR.batA = g.sprite([
+      "v.........v",
+      "vv.......vv",
+      "vVv.k.k.vVv",
+      ".vVvkkkvVv.",
+      "..vvkekvv..",
+      "....kkk....",
+    ], batPal);
+    SPR.batB = g.sprite([
+      "....k.k....",
+      "....kkk....",
+      "..vvkekvv..",
+      ".vVvkkkvVv.",
+      "vVv.....vVv",
+      "v.........v",
+    ], batPal);
+    SPR.batHang = g.sprite([
+      "...k.k...",
+      "..vkkkv..",
+      ".vVkkkVv.",
+      ".vVkkkVv.",
+      "..vkekv..",
+      "...vkv...",
+    ], batPal);
+    SPR.gem = g.sprite([
+      "..kkk..",
+      ".kYWyk.",
+      "kYWyyyk",
+      "kyyyyok",
+      ".kyyok.",
+      "..kok..",
+      "...k...",
+    ], { k: "#5a3d06", Y: "#fff3b0", W: "#ffffff", y: "#ffd23f", o: "#c98f12" });
+    SPR.big = g.sprite([
+      "...kkk...",
+      "..kLWvk..",
+      ".kLWvvvk.",
+      "kLWvvvvdk",
+      "kLvvvvvdk",
+      "kvvvvvddk",
+      ".kvvvddk.",
+      "..kvddk..",
+      "...kdk...",
+      "....k....",
+    ], { k: "#2a1050", L: "#ead6ff", W: "#ffffff", v: "#b56cff", d: "#7036c0" });
+  }
+
+  // ------------------------------------------------------------------ state
+  var room, P, camX, lives, gems, roomNo, hitstop, trans, demo, deadT, roomTime, comboT, comboN;
+  var popups = [], parts = [], pIdx = 0, scarf = [], dripT = 0, ai, bgFar, bgMid, vignette, g0;
+  for (var pi = 0; pi < 360; pi++) parts.push({ on: false, x: 0, y: 0, vx: 0, vy: 0, life: 0, max: 1, c: "#fff", s: 1, g: 0, drag: 1, glow: false });
+
+  function part(x, y, vx, vy, life, c, s, grav, drag, glw) {
+    var p = parts[pIdx];
+    pIdx = (pIdx + 1) % parts.length;
+    p.on = true; p.x = x; p.y = y; p.vx = vx; p.vy = vy; p.life = p.max = life;
+    p.c = c; p.s = s || 1; p.g = grav || 0; p.drag = drag == null ? 0.9 : drag; p.glow = !!glw;
+  }
+  function burst(x, y, n, colors, speed, life, grav, size, glw) {
+    for (var i = 0; i < n; i++) {
+      var a = Math.random() * Math.PI * 2;
+      var sp = speed * (0.3 + Math.random() * 0.7);
+      part(x, y, Math.cos(a) * sp, Math.sin(a) * sp, life * (0.6 + Math.random() * 0.4), colors[(Math.random() * colors.length) | 0], size, grav, 0.88, glw);
+    }
+  }
+  function popup(x, y, text, c) {
+    if (popups.length > 8) popups.shift();
+    popups.push({ x: x, y: y, text: text, c: c, t: 0 });
+  }
+
+  // ------------------------------------------------------------------ room building
+  function parseRoom(seq, seed) {
+    var cols = seq.length * CW;
+    var rm = {
+      cols: cols, w: cols * T, tiles: new Uint8Array(cols * ROWS), crum: {},
+      gems: [], bats: [], stalas: [], crumbles: [], checks: [], door: null, start: null,
+      glows: [], spikes: [], drips: [], seed: seed,
+    };
+    for (var c = 0; c < seq.length; c++) {
+      var rows = seq[c];
+      for (var y = 0; y < ROWS; y++) {
+        var row = rows[y] || "";
+        for (var i = 0; i < CW; i++) {
+          var ch = row[i] || ".";
+          var x = c * CW + i;
+          var t = AIR;
+          if (ch === "#") t = ROCK;
+          else if (ch === "-") t = LEDGE;
+          else if (ch === "^") t = SPK_U;
+          else if (ch === "v") t = SPK_D;
+          else if (ch === "C") {
+            t = CRUM;
+            var cr = { tx: x, ty: y, state: 0, t: 0 };
+            rm.crumbles.push(cr);
+            rm.crum[y * cols + x] = cr;
+          } else if (ch === "*" || ch === "o") rm.gems.push({ x: x * T + 5, y: y * T + 5, big: ch === "o", taken: false, ph: Math.random() * 6 });
+          else if (ch === "b" || ch === "B") rm.bats.push({ kind: ch === "b" ? 0 : 1, sx: x * T + 5, sy: y * T + 5 });
+          else if (ch === "s") rm.stalas.push({ tx: x, ty: y });
+          else if (ch === "K") rm.checks.push({ x: x * T + 5, y: (y + 1) * T, on: false });
+          else if (ch === "D") rm.door = { x: x * T, y: (y + 1) * T - 30, w: 20, h: 30 };
+          else if (ch === "P") rm.start = { x: x * T + 1, y: (y + 1) * T - 11 };
+          rm.tiles[y * cols + x] = t;
+          if (t === SPK_U || t === SPK_D) rm.spikes.push({ x: x * T + 5, y: y * T + (t === SPK_U ? 7 : 3) });
+        }
+      }
+    }
+    // Resolve hanging things against the ceiling above them.
+    rm.stalas = rm.stalas.map(function (s) {
+      var ty = s.ty;
+      while (ty > 0 && rm.tiles[(ty - 1) * cols + s.tx] !== ROCK) ty--;
+      return { x: s.tx * T + 5, top: ty * T, y: ty * T, len: 17, state: 0, t: 0, vy: 0, home: ty * T };
+    });
+    rm.bats = rm.bats.map(function (b) {
+      var ty = Math.floor(b.sy / T);
+      while (ty > 0 && rm.tiles[(ty - 1) * cols + Math.floor(b.sx / T)] !== ROCK) ty--;
+      return makeBat(b.kind, b.sx, b.kind === 1 ? ty * T + 3 : b.sy);
+    });
+    if (!rm.start) rm.start = { x: 30, y: 139 };
+    return rm;
+  }
+  function makeBat(kind, x, y) {
+    return {
+      kind: kind, x: x, y: y, x0: x, y0: y, hangY: y, dir: Math.random() < 0.5 ? -1 : 1,
+      state: kind === 1 ? 0 : 3, t: Math.random() * 6, vx: 0, vy: 0, alive: true, deadT: 0, ph: Math.random() * 6,
+    };
+  }
+
+  function buildRoom(n, isDemo) {
+    var seq = [CHUNKS.start];
+    var count = isDemo ? 6 : Math.min(10, 3 + n);
+    var maxTier = isDemo ? 1 : Math.min(3, 1 + Math.floor(n / 2));
+    var minTier = !isDemo && n >= 6 ? 2 : 1;
+    var cand = [];
+    for (var i = 0; i < CHUNKS.pool.length; i++) {
+      var ck = CHUNKS.pool[i];
+      if (ck.tier > maxTier || ck.tier < minTier) continue;
+      var wgt = ck.tier === maxTier ? 3 : 1;
+      for (var k = 0; k < wgt; k++) cand.push(i);
+    }
+    var last = -1, used = {};
+    for (i = 0; i < count; i++) {
+      if (!isDemo && count >= 6 && i === Math.floor(count / 2)) seq.push(CHUNKS.check);
+      var pick = cand[(Math.random() * cand.length) | 0];
+      for (var tries = 0; tries < 30 && (pick === last || (used[pick] || 0) >= 2); tries++) pick = cand[(Math.random() * cand.length) | 0];
+      used[pick] = (used[pick] || 0) + 1;
+      last = pick;
+      seq.push(CHUNKS.pool[pick].rows);
+    }
+    seq.push(CHUNKS.exit);
+    var rm = parseRoom(seq, (Math.random() * 1e9) | 0);
+    renderLayer(rm);
+    return rm;
+  }
+
+  function tileAt(tx, ty) {
+    if (ty < 0) return ROCK;
+    if (ty >= ROWS) return AIR;
+    if (tx < 0 || tx >= room.cols) return ROCK;
+    return room.tiles[ty * room.cols + tx];
+  }
+  function solid(tx, ty) {
+    var t = tileAt(tx, ty);
+    if (t === ROCK) return true;
+    if (t === CRUM) {
+      var cr = room.crum[ty * room.cols + tx];
+      return !cr || cr.state < 2;
+    }
+    return false;
+  }
+
+  // ------------------------------------------------------------------ static art
+  function shard(ctx, bx, by, dx, dy, len, wid, lean, pal) {
+    // pal: [light, mid, dark, tip]
+    for (var i = 0; i < len; i++) {
+      var f = i / len;
+      var w = Math.max(1, Math.round(wid * (1 - f * 0.85)));
+      var off = Math.round(i * lean);
+      var c0 = i === len - 1 ? pal[3] : null;
+      if (dy !== 0) {
+        var yy = by + dy * i;
+        var x0 = bx + off - Math.floor(w / 2);
+        for (var k = 0; k < w; k++) {
+          ctx.fillStyle = c0 || (k < w / 2 - 0.5 ? pal[0] : k > w / 2 ? pal[2] : pal[1]);
+          ctx.fillRect(x0 + k, yy, 1, 1);
+        }
+      } else {
+        var xx = bx + dx * i;
+        var y0 = by + off - Math.floor(w / 2);
+        for (k = 0; k < w; k++) {
+          ctx.fillStyle = c0 || (k < w / 2 - 0.5 ? pal[0] : k > w / 2 ? pal[2] : pal[1]);
+          ctx.fillRect(xx, y0 + k, 1, 1);
+        }
+      }
+    }
+  }
+  var TEAL = ["#b9fff2", "#2fe0c4", "#16968c", "#ffffff"];
+  var VIOL = ["#ecd9ff", "#b56cff", "#6c35b6", "#ffffff"];
+
+  function renderLayer(rm) {
+    var rnd = mulberry(rm.seed);
+    var LW = rm.w, LH = ROWS * T, cols = rm.cols;
+    var M = new Uint8Array(LW * LH);
+    var tx, ty, x, y, i;
+    function isRock(a, b) { return a < 0 || a >= cols || b < 0 ? true : b >= ROWS ? false : rm.tiles[b * cols + a] === ROCK; }
+    function isAir(a, b) {
+      if (a < 0 || a >= cols || b < 0) return false;
+      if (b >= ROWS) return true;
+      var t = rm.tiles[b * cols + a];
+      return t === AIR;
+    }
+    for (ty = 0; ty < ROWS; ty++) for (tx = 0; tx < cols; tx++) {
+      if (rm.tiles[ty * cols + tx] !== ROCK) continue;
+      for (y = 0; y < T; y++) for (x = 0; x < T; x++) M[(ty * T + y) * LW + tx * T + x] = 1;
+    }
+    // Ragged ceilings and walls (purely visual, never on walkable tops).
+    for (ty = 0; ty < ROWS; ty++) for (tx = 0; tx < cols; tx++) {
+      if (!isRock(tx, ty) || tx < 0) continue;
+      if (isAir(tx, ty + 1)) {
+        for (x = 0; x < T; x++) {
+          var gx = tx * T + x;
+          var e = Math.floor((Math.sin(gx * 0.9 + rm.seed) * 0.5 + 0.5) * 1.6 + hash2(gx, 7) * 1.8);
+          for (var k = 0; k < e; k++) M[((ty + 1) * T + k) * LW + gx] = 1;
+        }
+        if (rnd() < 0.22) {
+          // a small decorative stalactite with a drip source
+          var sx = tx * T + 2 + ((rnd() * 6) | 0), sl = 4 + ((rnd() * 6) | 0);
+          for (k = 0; k < sl; k++) {
+            var hw = Math.max(0, Math.round((1 - k / sl) * 1.6));
+            for (var q = -hw; q <= hw; q++) if ((ty + 1) * T + k < LH) M[((ty + 1) * T + k) * LW + sx + q] = 1;
+          }
+          if (rm.drips.length < 60) rm.drips.push({ x: sx, y: (ty + 1) * T + sl });
+        }
+      }
+      if (isAir(tx - 1, ty) && ty > 0) for (y = 0; y < T; y++) if (Math.sin((ty * T + y) * 0.55 + tx * 1.7) > 0.25) M[(ty * T + y) * LW + tx * T - 1] = 1;
+      if (isAir(tx + 1, ty) && ty > 0) for (y = 0; y < T; y++) if (Math.sin((ty * T + y) * 0.55 + tx * 2.3 + 1) > 0.25) M[(ty * T + y) * LW + tx * T + T] = 1;
+    }
+    // Chamfer distance to air for soft depth shading.
+    var D = new Float32Array(LW * LH);
+    for (i = 0; i < D.length; i++) D[i] = M[i] ? 999 : 0;
+    for (y = 0; y < LH; y++) for (x = 0; x < LW; x++) {
+      i = y * LW + x;
+      if (!D[i]) continue;
+      var v = D[i];
+      if (x > 0 && D[i - 1] + 1 < v) v = D[i - 1] + 1;
+      if (y > 0) {
+        if (D[i - LW] + 1 < v) v = D[i - LW] + 1;
+        if (x > 0 && D[i - LW - 1] + 1.41 < v) v = D[i - LW - 1] + 1.41;
+        if (x < LW - 1 && D[i - LW + 1] + 1.41 < v) v = D[i - LW + 1] + 1.41;
+      }
+      D[i] = v;
+    }
+    for (y = LH - 1; y >= 0; y--) for (x = LW - 1; x >= 0; x--) {
+      i = y * LW + x;
+      if (!D[i]) continue;
+      v = D[i];
+      if (x < LW - 1 && D[i + 1] + 1 < v) v = D[i + 1] + 1;
+      if (y < LH - 1) {
+        if (D[i + LW] + 1 < v) v = D[i + LW] + 1;
+        if (x < LW - 1 && D[i + LW + 1] + 1.41 < v) v = D[i + LW + 1] + 1.41;
+        if (x > 0 && D[i + LW - 1] + 1.41 < v) v = D[i + LW - 1] + 1.41;
+      }
+      D[i] = v;
+    }
+    var BANDS = [
+      [1.5, 33, 96, 104], [3.5, 25, 76, 86], [6.5, 19, 59, 68], [11, 14, 44, 53], [999, 9, 31, 39],
+    ];
+    var layer = canvas(LW, LH);
+    var lx = layer.getContext("2d");
+    var img = lx.createImageData(LW, LH);
+    var d = img.data;
+    for (y = 0; y < LH; y++) for (x = 0; x < LW; x++) {
+      i = y * LW + x;
+      if (!M[i]) continue;
+      var dist = D[i] + (hash2(x >> 1, y >> 1) - 0.5) * 1.2;
+      var b = 0;
+      while (dist > BANDS[b][0]) b++;
+      if (b > 0 && dist - BANDS[b - 1][0] < 0.7 && ((x + y) & 1)) b--;
+      var r = BANDS[b][1], gg = BANDS[b][2], bb = BANDS[b][3];
+      var airUp = y > 0 && !M[i - LW];
+      var airUp2 = y > 1 && M[i - LW] && !M[i - 2 * LW];
+      if (airUp) { r = 63; gg = 196; bb = 178; }
+      else if (airUp2) { r = 36; gg = 128; bb = 124; }
+      else {
+        var h = hash2(x, y);
+        if (D[i] > 2.5 && h < 0.05) { r *= 0.7; gg *= 0.7; bb *= 0.7; }
+        else if (D[i] > 2.5 && h > 0.985) { r += 18; gg += 30; bb += 30; }
+        // faint strata
+        if (D[i] > 3 && ((y + Math.floor(Math.sin(x * 0.05 + rm.seed) * 3)) % 14) === 0) { r += 6; gg += 10; bb += 12; }
+      }
+      var o = i * 4;
+      d[o] = r; d[o + 1] = gg; d[o + 2] = bb; d[o + 3] = 255;
+    }
+    lx.putImageData(img, 0, 0);
+
+    // Ledges (one-way crystal slabs).
+    for (ty = 0; ty < ROWS; ty++) for (tx = 0; tx < cols; tx++) {
+      if (rm.tiles[ty * cols + tx] !== LEDGE) continue;
+      var X = tx * T, Y = ty * T;
+      lx.fillStyle = "#7fe8d6"; lx.fillRect(X, Y, T, 1);
+      lx.fillStyle = "#2c8c88"; lx.fillRect(X, Y + 1, T, 2);
+      lx.fillStyle = "#16525a"; lx.fillRect(X, Y + 3, T, 1);
+      lx.fillStyle = "#0d3138"; lx.fillRect(X + 1, Y + 4, T - 2, 1);
+      if (rm.tiles[ty * cols + tx - 1] !== LEDGE) { lx.fillStyle = "#0d3138"; lx.fillRect(X, Y + 1, 1, 3); }
+      if (rm.tiles[ty * cols + tx + 1] !== LEDGE) { lx.fillStyle = "#0d3138"; lx.fillRect(X + T - 1, Y + 1, 1, 3); }
+      if (hash2(tx, ty) < 0.5) { lx.fillStyle = "#16525a"; lx.fillRect(X + 3 + ((hash2(ty, tx) * 4) | 0), Y + 5, 1, 1 + ((hash2(tx, 3) * 2) | 0)); }
+    }
+
+    // Spikes (glowing red crystal teeth).
+    for (ty = 0; ty < ROWS; ty++) for (tx = 0; tx < cols; tx++) {
+      var st = rm.tiles[ty * cols + tx];
+      if (st !== SPK_U && st !== SPK_D) continue;
+      X = tx * T; Y = ty * T;
+      for (var s = 0; s < 3; s++) {
+        var bx = X + 1 + s * 3, hgt = s === 1 ? 7 : 6;
+        for (k = 0; k < hgt; k++) {
+          var wdt = k < 2 ? 1 : k < 4 ? 2 : 3;
+          var yy = st === SPK_U ? Y + T - 1 - (hgt - 1 - k) : Y + (hgt - 1 - k);
+          var xx = bx + (wdt === 1 ? 1 : wdt === 2 ? (st === SPK_U ? 0 : 1) : 0);
+          lx.fillStyle = k === 0 ? "#fff0f0" : k < 3 ? "#ffb0b0" : "#ff6b6b";
+          lx.fillRect(xx, yy, wdt, 1);
+          if (wdt === 3) { lx.fillStyle = "#b83a4c"; lx.fillRect(xx + 2, yy, 1, 1); }
+        }
+      }
+      lx.fillStyle = "#5a1a2a";
+      lx.fillRect(X, st === SPK_U ? Y + T - 1 : Y, T, 1);
+    }
+
+    // Crystal clusters on ceilings, walls and wall bases.
+    for (ty = 1; ty < ROWS; ty++) for (tx = 0; tx < cols; tx++) {
+      if (!isRock(tx, ty)) continue;
+      var pal = rnd() < 0.55 ? TEAL : VIOL;
+      var glowC = pal === TEAL ? C.teal : C.violet;
+      if (isAir(tx, ty + 1) && isAir(tx, ty + 2) && rnd() < 0.16) {
+        var cx = tx * T + 2 + ((rnd() * 6) | 0), n = 2 + ((rnd() * 3) | 0), L = 0;
+        for (k = 0; k < n; k++) {
+          var ln = 5 + ((rnd() * 9) | 0);
+          L = Math.max(L, ln);
+          shard(lx, cx + (k - 1) * 3, (ty + 1) * T + 1, 0, 1, ln, 3 + ((rnd() * 3) | 0), (k - 1) * 0.25, pal);
+        }
+        rm.glows.push({ x: cx, y: (ty + 1) * T + L / 2, c: glowC, r: 14 + L, ph: rnd() * 6 });
+      } else if (isAir(tx, ty - 1) && (isRock(tx - 1, ty - 1) || isRock(tx + 1, ty - 1)) && ty < ROWS && rnd() < 0.5) {
+        var left = isRock(tx - 1, ty - 1);
+        var bx2 = tx * T + (left ? 2 : 7), n2 = 2 + ((rnd() * 3) | 0), L2 = 0;
+        for (k = 0; k < n2; k++) {
+          var ln2 = 6 + ((rnd() * 11) | 0);
+          L2 = Math.max(L2, ln2);
+          shard(lx, bx2 + (k - 1) * 3, ty * T - 1, 0, -1, ln2, 3 + ((rnd() * 3) | 0), (left ? 0.3 : -0.3) * (k * 0.6 + 0.4), pal);
+        }
+        rm.glows.push({ x: bx2, y: ty * T - L2 / 2, c: glowC, r: 16 + L2, ph: rnd() * 6 });
+      } else if (ty > 1 && ty < 14 && (isAir(tx + 1, ty) || isAir(tx - 1, ty)) && rnd() < 0.12) {
+        var dir = isAir(tx + 1, ty) ? 1 : -1;
+        var wx = dir > 0 ? tx * T + T : tx * T - 1, wy = ty * T + 3 + ((rnd() * 4) | 0);
+        var n3 = 1 + ((rnd() * 2) | 0);
+        for (k = 0; k < n3; k++) shard(lx, wx, wy + k * 3, dir, 0, 4 + ((rnd() * 6) | 0), 3 + ((rnd() * 2) | 0), -0.35 + k * 0.3, pal);
+        rm.glows.push({ x: wx + dir * 3, y: wy, c: glowC, r: 14, ph: rnd() * 6 });
+      } else if (isAir(tx, ty - 1) && rnd() < 0.09) {
+        var fx = tx * T + 2 + ((rnd() * 6) | 0), fl = 3 + ((rnd() * 5) | 0);
+        shard(lx, fx, ty * T - 1, 0, -1, fl, 3, (rnd() - 0.5) * 0.5, pal);
+        if (rnd() < 0.6) shard(lx, fx + (rnd() < 0.5 ? -2 : 2), ty * T - 1, 0, -1, 2 + ((rnd() * 3) | 0), 2, 0, pal);
+        rm.glows.push({ x: fx, y: ty * T - fl / 2, c: glowC, r: 10 + fl, ph: rnd() * 6 });
+      }
+    }
+    rm.layer = layer;
+  }
+
+  function makeBackgrounds() {
+    // Far layer: deep teal haze, distant formations, crystal glints.
+    var fw = 480, r = mulberry(91);
+    bgFar = canvas(fw, H);
+    var x = bgFar.getContext("2d");
+    var gr = x.createLinearGradient(0, 0, 0, H);
+    gr.addColorStop(0, "#081d25");
+    gr.addColorStop(0.45, "#123a44");
+    gr.addColorStop(0.75, "#0f3039");
+    gr.addColorStop(1, "#081b22");
+    x.fillStyle = gr;
+    x.fillRect(0, 0, fw, H);
+    var blobs = [[60, 90, C.violet, 100, 0.22], [230, 70, C.teal, 120, 0.2], [380, 100, C.violet, 90, 0.2]];
+    blobs.forEach(function (b) {
+      for (var w = -1; w <= 1; w++) {
+        var bx = b[0] + w * fw;
+        var gg = x.createRadialGradient(bx, b[1], 0, bx, b[1], b[3]);
+        gg.addColorStop(0, hexA(b[2], b[4]));
+        gg.addColorStop(1, hexA(b[2], 0));
+        x.fillStyle = gg;
+        x.fillRect(bx - b[3], b[1] - b[3], b[3] * 2, b[3] * 2);
+      }
+    });
+    // distant stalactites / stalagmites (seamless)
+    function formations(col, base, amp, seed, fromTop) {
+      x.fillStyle = col;
+      for (var px = 0; px < fw; px++) {
+        var a = px / fw * Math.PI * 2;
+        var hgt = base + Math.sin(a * 3 + seed) * amp * 0.4 + Math.sin(a * 7 + seed * 2) * amp * 0.3 + Math.sin(a * 13 + seed) * amp * 0.2;
+        var spike = Math.pow(Math.max(0, Math.sin(a * 19 + seed * 3)), 8) * amp * 1.6;
+        hgt += spike;
+        if (fromTop) x.fillRect(px, 0, 1, Math.max(0, hgt));
+        else x.fillRect(px, H - hgt, 1, hgt);
+      }
+    }
+    formations("#0b242c", 26, 20, 1.3, true);
+    formations("#0a2128", 30, 22, 2.1, false);
+    for (var i = 0; i < 40; i++) {
+      var sx = (r() * fw) | 0, sy = 30 + ((r() * 120) | 0);
+      x.fillStyle = r() < 0.5 ? "#2a6f74" : "#4b3a7a";
+      x.fillRect(sx, sy, 1, 1);
+    }
+    // Mid layer: darker pillars with rim light and a few big glowing crystals.
+    var mw = 640;
+    bgMid = canvas(mw, H);
+    x = bgMid.getContext("2d");
+    for (i = 0; i < 9; i++) {
+      var cx = ((i + 0.5) / 9) * mw + (r() - 0.5) * 40;
+      var top = r() < 0.5;
+      var len = 30 + r() * 50, wid = 10 + r() * 16;
+      for (var k = 0; k < len; k++) {
+        var f = k / len;
+        var w2 = Math.max(1, wid * (1 - f * f));
+        var yy = top ? k : H - 1 - k;
+        x.fillStyle = "#081c23";
+        x.fillRect(Math.round(cx - w2 / 2), yy, Math.round(w2), 1);
+        x.fillStyle = "#123843";
+        x.fillRect(Math.round(cx - w2 / 2), yy, 1, 1);
+      }
+    }
+    for (i = 0; i < 6; i++) {
+      var bx = ((i + 0.3) / 6) * mw, by = r() < 0.5 ? H - 10 - r() * 20 : 20 + r() * 20;
+      var up = by > H / 2;
+      var pal = r() < 0.5 ? ["#1d6f6a", "#164f52", "#0f3a3f", "#3ea89c"] : ["#5a3a8a", "#45307a", "#30215a", "#8a64c8"];
+      for (k = 0; k < 3; k++) shard(x, Math.round(bx + (k - 1) * 4), Math.round(by), 0, up ? -1 : 1, 10 + ((r() * 14) | 0), 5, (k - 1) * 0.3, pal);
+    }
+    vignette = canvas(W, H);
+    x = vignette.getContext("2d");
+    var vg = x.createRadialGradient(W / 2, H / 2, 70, W / 2, H / 2, 210);
+    vg.addColorStop(0, "rgba(2,8,10,0)");
+    vg.addColorStop(1, "rgba(2,8,10,0.6)");
+    x.fillStyle = vg;
+    x.fillRect(0, 0, W, H);
+  }
+
+  // ------------------------------------------------------------------ player
+  function newPlayer(x, y) {
+    return {
+      x: x, y: y, w: 7, h: 11, vx: 0, vy: 0, onGround: false, onLedge: false, coyote: 0, buffer: 0,
+      face: 1, jumping: false, dead: false, inv: 0, dropT: 0, sx: 1, sy: 1, animT: 0, dustT: 0, blinkT: 2,
+    };
+  }
+  function resetScarf() {
+    scarf = [];
+    for (var i = 0; i < 5; i++) scarf.push({ x: P.x + 3 - i * 2 * P.face, y: P.y + 6, px: P.x + 3 - i * 2 * P.face, py: P.y + 6 });
+  }
+  function spawnAt(pt) {
+    P = newPlayer(pt.x, pt.y);
+    P.inv = demo ? 0 : 1.0;
+    resetScarf();
+  }
+
+  function moveX(o, dx) {
+    o.x += dx;
+    var top = Math.floor(o.y / T), bot = Math.floor((o.y + o.h - 0.01) / T), tx, ty;
+    if (dx > 0) {
+      tx = Math.floor((o.x + o.w - 0.01) / T);
+      for (ty = top; ty <= bot; ty++) if (solid(tx, ty)) { o.x = tx * T - o.w; o.vx = 0; return true; }
+    } else if (dx < 0) {
+      tx = Math.floor(o.x / T);
+      for (ty = top; ty <= bot; ty++) if (solid(tx, ty)) { o.x = (tx + 1) * T; o.vx = 0; return true; }
+    }
+    return false;
+  }
+  function headClear(x, y, w) {
+    var ty = Math.floor(y / T);
+    for (var tx = Math.floor(x / T); tx <= Math.floor((x + w - 0.01) / T); tx++) if (solid(tx, ty)) return false;
+    return true;
+  }
+  function moveY(o, dy, g) {
+    var prevBottom = o.y + o.h;
+    o.y += dy;
+    o.onGround = false;
+    o.onLedge = false;
+    var left = Math.floor(o.x / T), right = Math.floor((o.x + o.w - 0.01) / T), tx, ty;
+    if (dy > 0) {
+      ty = Math.floor((o.y + o.h - 0.01) / T);
+      for (tx = left; tx <= right; tx++) {
+        var t = tileAt(tx, ty);
+        if (solid(tx, ty) || (t === LEDGE && prevBottom <= ty * T + 0.5 && o.dropT <= 0)) {
+          o.y = ty * T - o.h;
+          o.onGround = true;
+          o.onLedge = t === LEDGE;
+          if (t === CRUM) touchCrumble(tx, ty);
+          // also trigger the neighbour crumble we're half standing on
+          var other = tx === left ? right : left;
+          if (other !== tx && tileAt(other, ty) === CRUM) touchCrumble(other, ty);
+          return dy;
+        }
+      }
+    } else if (dy < 0) {
+      ty = Math.floor(o.y / T);
+      for (tx = left; tx <= right; tx++) {
+        if (!solid(tx, ty)) continue;
+        // Corner correction: slide around ledge corners we barely clip.
+        for (var n = 1; n <= 4; n++) {
+          if (headClear(o.x + n, o.y, o.w) && !moveBlocked(o, n)) { o.x += n; return 0; }
+          if (headClear(o.x - n, o.y, o.w) && !moveBlocked(o, -n)) { o.x -= n; return 0; }
+        }
+        o.y = (ty + 1) * T;
+        o.vy = 0;
+        o.jumping = false;
+        return -1;
+      }
+    }
+    return 0;
+  }
+  function moveBlocked(o, dx) {
+    var nx = o.x + dx;
+    var top = Math.floor(o.y / T), bot = Math.floor((o.y + o.h - 0.01) / T);
+    var tx = dx > 0 ? Math.floor((nx + o.w - 0.01) / T) : Math.floor(nx / T);
+    for (var ty = top; ty <= bot; ty++) if (solid(tx, ty)) return true;
+    return false;
+  }
+
+  function updatePlayer(g, dt, ctl) {
+    var p = P;
+    if (p.inv > 0) p.inv -= dt;
+    if (p.dropT > 0) p.dropT -= dt;
+    p.animT += dt;
+    var target = ctl.x * RUN, acc;
+    if (p.onGround) acc = ctl.x === 0 ? DEC_G : (p.vx !== 0 && (ctl.x > 0) !== (p.vx > 0) ? TURN_G : ACC_G);
+    else acc = ctl.x === 0 ? DEC_A : ACC_A;
+    var wasVx = p.vx;
+    p.vx = approach(p.vx, target, acc * dt);
+    if (ctl.x) p.face = ctl.x > 0 ? 1 : -1;
+    if (p.onGround && ctl.x && wasVx * ctl.x < -40) {
+      // skid dust when turning around
+      part(p.x + 3, p.y + p.h, -ctl.x * 20, -10, 0.3, "#5f9a96", 1, 0, 0.85);
+    }
+
+    if (ctl.jumpPressed) p.buffer = BUFFER;
+    else if (p.buffer > 0) p.buffer -= dt;
+    if (p.onGround) p.coyote = COYOTE;
+    else if (p.coyote > 0) p.coyote -= dt;
+
+    if (p.buffer > 0 && ctl.down && p.onLedge) {
+      p.dropT = 0.2;
+      p.buffer = 0;
+      p.onGround = false;
+      p.y += 1;
+    } else if (p.buffer > 0 && p.coyote > 0) {
+      p.vy = -JUMP_V;
+      p.buffer = 0;
+      p.coyote = 0;
+      p.onGround = false;
+      p.jumping = true;
+      p.sx = 0.75;
+      p.sy = 1.3;
+      for (var i = 0; i < 5; i++) part(p.x + 3.5, p.y + p.h, (Math.random() - 0.5) * 50, -Math.random() * 20, 0.35, "#6fb1aa", 1, 30, 0.85);
+      if (!demo) g.tone({ freq: 260, to: 540, dur: 0.1, vol: 0.18, type: "square" });
+    }
+    if (p.jumping && !ctl.jumpHeld && p.vy < -JUMP_CUT) {
+      p.vy = -JUMP_CUT;
+      p.jumping = false;
+    }
+    if (p.vy >= 0) p.jumping = false;
+
+    var grav = p.vy < 0 && ctl.jumpHeld ? G_HOLD : G_FALL;
+    if (!p.onGround && Math.abs(p.vy) < APEX_V && ctl.jumpHeld) grav *= 0.5;
+    var fallSpeed = p.vy;
+    p.vy = Math.min(MAX_FALL, p.vy + grav * dt);
+
+    moveX(p, p.vx * dt);
+    var wasGround = p.onGround;
+    var hit = moveY(p, p.vy * dt, g);
+    if (p.onGround) {
+      if (!wasGround && fallSpeed > 60) {
+        var s = clamp(fallSpeed / MAX_FALL, 0, 1);
+        p.sx = 1 + 0.35 * s;
+        p.sy = 1 - 0.3 * s;
+        for (i = 0; i < 3 + s * 6; i++) part(p.x + 3.5 + (Math.random() - 0.5) * 6, p.y + p.h - 1, (Math.random() - 0.5) * 70, -Math.random() * 25, 0.4, "#6fb1aa", 1, 40, 0.85);
+        if (!demo) g.noise({ dur: 0.06, vol: 0.12 + s * 0.15, filter: 900 });
+      }
+      p.vy = 0;
+    } else if (hit === -1 && !demo) {
+      g.tone({ freq: 140, to: 90, dur: 0.06, vol: 0.15, type: "triangle" });
+    }
+    p.sx = approach(p.sx, 1, dt * 3.2);
+    p.sy = approach(p.sy, 1, dt * 3.2);
+
+    // footstep dust & ticks
+    if (p.onGround && Math.abs(p.vx) > 50) {
+      p.dustT -= dt;
+      if (p.dustT <= 0) {
+        p.dustT = 0.16;
+        part(p.x + 3.5 - p.face * 3, p.y + p.h - 1, -p.face * 12, -8, 0.3, "#4f8d88", 1, 0, 0.8);
+        if (!demo) g.tone({ freq: 90 + Math.random() * 30, dur: 0.025, vol: 0.06, type: "triangle" });
+      }
+    }
+    p.blinkT -= dt;
+    if (p.blinkT < -0.12) p.blinkT = 1.5 + Math.random() * 2.5;
+
+    if (p.y > H + 16) die(g, "pit");
+  }
+
+  function updateScarf(dt) {
+    var p = P;
+    var ax = p.x + 3.5 - p.face * 2.5, ay = p.y + 7 + (1 - p.sy) * 8;
+    scarf[0].x = ax; scarf[0].y = ay;
+    var speed = Math.min(1, Math.abs(p.vx) / RUN);
+    var fl = Math.sin(roomTime * 16) * (0.15 + speed * 0.3);
+    for (var i = 1; i < scarf.length; i++) {
+      var s = scarf[i];
+      var vx = (s.x - s.px) * 0.75, vy = (s.y - s.py) * 0.75;
+      s.px = s.x; s.py = s.y;
+      s.x += vx - p.face * (0.12 + speed * 0.1);
+      s.y += vy + 0.035 + fl * (i % 2 ? 1 : -1) * 0.5;
+      var a = scarf[i - 1];
+      var dx = s.x - a.x, dy = s.y - a.y, d = Math.sqrt(dx * dx + dy * dy) || 1;
+      var len = 1.7;
+      s.x = a.x + dx / d * len;
+      s.y = a.y + dy / d * len;
+    }
+  }
+
+  // ------------------------------------------------------------------ hazards & pickups
+  function touchCrumble(tx, ty) {
+    var cr = room.crum[ty * room.cols + tx];
+    if (cr && cr.state === 0) {
+      cr.state = 1;
+      cr.t = 0.4;
+      if (!demo) g0.noise({ dur: 0.25, vol: 0.12, filter: 500 });
+    }
+  }
+  function updateCrumbles(g, dt) {
+    for (var i = 0; i < room.crumbles.length; i++) {
+      var cr = room.crumbles[i];
+      if (cr.state === 1) {
+        cr.t -= dt;
+        if (Math.random() < 0.3) part(cr.tx * T + Math.random() * T, cr.ty * T + T, 0, 20, 0.4, "#3d6f6c", 1, 200, 1);
+        if (cr.t <= 0) {
+          cr.state = 2;
+          cr.t = 2.6;
+          for (var k = 0; k < 10; k++) part(cr.tx * T + Math.random() * T, cr.ty * T + Math.random() * T, (Math.random() - 0.5) * 40, Math.random() * 30, 0.8, k % 2 ? "#2b5b5f" : "#4a8a86", 2, 400, 0.98);
+          if (!demo) g.noise({ dur: 0.18, vol: 0.18, filter: 700, to: 200 });
+        }
+      } else if (cr.state === 2) {
+        cr.t -= dt;
+        if (cr.t <= 0) {
+          var bx = { x: cr.tx * T, y: cr.ty * T, w: T, h: T };
+          if (!(P.x < bx.x + bx.w && P.x + P.w > bx.x && P.y < bx.y + bx.h && P.y + P.h > bx.y)) {
+            cr.state = 0;
+            cr.pop = 0.25;
+          } else cr.t = 0.2;
+        }
+      }
+      if (cr.pop > 0) cr.pop -= dt;
+    }
+  }
+  function resetHazards() {
+    for (var i = 0; i < room.stalas.length; i++) {
+      var s = room.stalas[i];
+      if (s.state !== 0) { s.state = 0; s.y = s.home; s.vy = 0; s.t = 0; }
+    }
+    for (i = 0; i < room.crumbles.length; i++) { room.crumbles[i].state = 0; room.crumbles[i].t = 0; }
+  }
+
+  function updateBats(g, dt) {
+    var spd = demo ? 34 : 32 + Math.min(30, roomNo * 3.5);
+    for (var i = 0; i < room.bats.length; i++) {
+      var b = room.bats[i];
+      b.t += dt;
+      if (!b.alive) { b.deadT += dt; b.vy += 500 * dt; b.y += b.vy * dt; continue; }
+      if (b.state === 0) {
+        // hanging, asleep
+        var dx = P.x + 3 - b.x;
+        if (!P.dead && Math.abs(dx) < 62 && P.y > b.y && P.y - b.y < 140) {
+          b.state = 1;
+          b.t = 0;
+          // Parabolic dive that bottoms out at the hero's (predicted) position.
+          var dy = Math.max(20, P.y + 5 - b.y);
+          var acc = 320 + Math.min(120, roomNo * 12);
+          var vy0 = Math.sqrt(2 * acc * dy), tt = vy0 / acc;
+          var tx = P.x + 3.5 + P.vx * tt * 0.7;
+          b.acc = acc;
+          b.vx = clamp((tx - b.x) / tt, -160, 160);
+          b.vy = vy0;
+          b.dir = b.vx > 0 ? 1 : -1;
+          if (!demo) {
+            g.tone({ freq: 1800, to: 2600, dur: 0.06, vol: 0.12, type: "square" });
+            g.tone({ freq: 2200, to: 1500, dur: 0.07, vol: 0.1, type: "square", delay: 0.07 });
+          }
+        }
+      } else if (b.state === 1) {
+        // swoop: dive down to the hero, then arc back up
+        b.vy -= b.acc * dt;
+        b.x += b.vx * dt;
+        b.y += b.vy * dt;
+        if ((b.vy < 0 && b.y <= b.hangY + 28) || b.t > 2.2 || solidPx(b.x + b.dir * 5, b.y) || solidPx(b.x, b.y + 4)) {
+          b.state = 2;
+          b.vy = -40;
+        }
+      } else if (b.state === 2) {
+        b.x += b.dir * spd * dt;
+        b.y += b.vy * dt;
+        if (solidPx(b.x + b.dir * 6, b.y)) b.dir = -b.dir;
+        if (b.y <= b.hangY + 26 || solidPx(b.x, b.y - 6)) {
+          b.state = 3;
+          b.x0 = b.x;
+          b.y0 = b.y;
+          b.t = 0;
+        }
+      } else {
+        b.x += b.dir * spd * dt;
+        if (Math.abs(b.x - b.x0) > 42 || solidPx(b.x + b.dir * 7, b.y)) {
+          b.dir = -b.dir;
+          b.x = clamp(b.x, b.x0 - 42, b.x0 + 42);
+        }
+        b.y = b.y0 + Math.sin(b.t * 3.1 + b.ph) * 6;
+      }
+    }
+  }
+  function solidPx(x, y) { return solid(Math.floor(x / T), Math.floor(y / T)); }
+
+  function updateStalas(g, dt) {
+    for (var i = 0; i < room.stalas.length; i++) {
+      var s = room.stalas[i];
+      if (s.state === 0) {
+        if (!P.dead && Math.abs(P.x + 3.5 - s.x) < 30 && P.y > s.y) {
+          s.state = 1;
+          s.t = 0.32;
+          if (!demo) g.noise({ dur: 0.2, vol: 0.1, filter: 2400 });
+        }
+      } else if (s.state === 1) {
+        s.t -= dt;
+        if (Math.random() < 0.4) part(s.x + (Math.random() - 0.5) * 6, s.y + 1, 0, 10, 0.5, "#5c8a8a", 1, 200, 1);
+        if (s.t <= 0) { s.state = 2; s.vy = 30; }
+      } else if (s.state === 2) {
+        s.vy = Math.min(320, s.vy + 900 * dt);
+        s.y += s.vy * dt;
+        if (solidPx(s.x, s.y + s.len) || s.y > H + 20) {
+          s.state = 3;
+          if (s.y < H) {
+            for (var k = 0; k < 14; k++) part(s.x + (Math.random() - 0.5) * 6, s.y + s.len - 2, (Math.random() - 0.5) * 120, -Math.random() * 90, 0.6, k % 3 ? "#5c9a98" : C.teal, 1 + (k % 2), 380, 0.95);
+            if (!demo) { g.noise({ dur: 0.22, vol: 0.28, filter: 3000, to: 400 }); g.shake(2, 0.15); }
+          }
+        }
+      }
+    }
+  }
+
+  function overlap(ax, ay, aw, ah, bx, by, bw, bh) {
+    return ax < bx + bw && ax + aw > bx && ay < by + bh && ay + ah > by;
+  }
+
+  function contacts(g, dt) {
+    var p = P;
+    var hx = p.x + 1, hy = p.y + 1, hw = p.w - 2, hh = p.h - 1;
+    // spikes
+    var t0x = Math.floor(hx / T), t1x = Math.floor((hx + hw) / T), t0y = Math.floor(hy / T), t1y = Math.floor((hy + hh) / T);
+    for (var ty = t0y; ty <= t1y; ty++) for (var tx = t0x; tx <= t1x; tx++) {
+      var t = tileAt(tx, ty);
+      if (t === SPK_U && overlap(hx, hy, hw, hh, tx * T + 1, ty * T + 4, 8, 6)) return die(g, "spike");
+      if (t === SPK_D && overlap(hx, hy, hw, hh, tx * T + 1, ty * T, 8, 6)) return die(g, "spike");
+    }
+    // stalactites
+    for (var i = 0; i < room.stalas.length; i++) {
+      var s = room.stalas[i];
+      if (s.state < 3 && overlap(hx, hy, hw, hh, s.x - 2, s.y, 5, s.len - 2)) return die(g, "rock");
+    }
+    // bats
+    for (i = 0; i < room.bats.length; i++) {
+      var b = room.bats[i];
+      if (!b.alive) continue;
+      if (!overlap(p.x, p.y, p.w, p.h, b.x - 4, b.y - 3, 8, 6)) continue;
+      if (p.vy > 0 && p.y + p.h - p.vy * dt <= b.y + 1) {
+        b.alive = false;
+        b.vy = -60;
+        p.vy = -STOMP_V * (p.jumping || g.input.a ? 1.2 : 1);
+        p.jumping = true;
+        p.sy = 0.7; p.sx = 1.3;
+        hitstop = 0.06;
+        burst(b.x, b.y, 12, ["#b56cff", "#ead6ff", "#ff6b6b"], 90, 0.5, 120, 1, true);
+        if (!demo) {
+          g.addScore(25);
+          popup(b.x, b.y - 6, "+25", "#ead6ff");
+          g.sfx("bounce");
+          g.noise({ dur: 0.08, vol: 0.25, filter: 2500 });
+          g.shake(2, 0.12);
+        }
+      } else if (p.inv <= 0) return die(g, "bat");
+    }
+    // gems
+    for (i = 0; i < room.gems.length; i++) {
+      var gm = room.gems[i];
+      if (gm.taken) continue;
+      if (!overlap(p.x - 1, p.y - 1, p.w + 2, p.h + 2, gm.x - 4, gm.y - 4, 8, 8)) continue;
+      gm.taken = true;
+      collectGem(g, gm);
+    }
+    // checkpoints
+    for (i = 0; i < room.checks.length; i++) {
+      var ck = room.checks[i];
+      if (!ck.on && Math.abs(p.x + 3.5 - ck.x) < 8) {
+        ck.on = true;
+        room.start = { x: ck.x - 3, y: ck.y - 11 };
+        burst(ck.x, ck.y - 12, 24, [C.teal, "#b9fff2", "#ffffff"], 110, 0.7, -20, 1, true);
+        if (!demo) {
+          g.sfx("power");
+          popup(ck.x, ck.y - 26, "CHECKPOINT", "#ffffff");
+        }
+      }
+    }
+    // the exit
+    var dr = room.door;
+    if (dr && p.onGround && overlap(p.x, p.y, p.w, p.h, dr.x + 6, dr.y + 8, 8, 22)) enterDoor(g);
+  }
+
+  function collectGem(g, gm) {
+    if (comboT > 0) comboN = Math.min(comboN + 1, 10); else comboN = 0;
+    comboT = 0.7;
+    var big = gm.big;
+    burst(gm.x, gm.y, big ? 20 : 9, big ? ["#b56cff", "#ead6ff", "#ffffff"] : ["#ffd23f", "#fff3b0", "#ffffff"], big ? 100 : 70, 0.45, 0, 1, true);
+    if (demo) return;
+    var pts = big ? 50 : 10;
+    g.addScore(pts);
+    gems += big ? 5 : 1;
+    totalGems += big ? 5 : 1;
+    popup(gm.x, gm.y - 8, "+" + pts, big ? "#ead6ff" : "#fff3b0");
+    var f = 880 * Math.pow(1.06, comboN);
+    g.tone({ freq: f, dur: 0.05, vol: 0.2, type: "square" });
+    g.tone({ freq: f * 1.5, dur: 0.1, vol: 0.18, type: "square", delay: 0.05 });
+    if (big) g.sfx("power");
+    if (gems >= 100) {
+      gems -= 100;
+      lives = Math.min(9, lives + 1);
+      g.toast("1UP!");
+      g.sfx("win");
+    }
+  }
+
+  function die(g, why) {
+    if (P.dead) return;
+    if (P.inv > 0 && why !== "pit") return;
+    P.dead = true;
+    deadT = 0;
+    var cx = P.x + 3.5, cy = P.y + 6;
+    if (why !== "pit") {
+      burst(cx, cy, 22, ["#ff6b6b", "#ecfbf6", "#4b3a82", "#ffd1a8"], 120, 0.8, 200, 1, false);
+      burst(cx, cy, 10, ["#ff6b6b"], 60, 1.0, 60, 2, true);
+    }
+    hitstop = 0.1;
+    if (!demo) {
+      g.shake(5, 0.35);
+      g.flash("#ff6b6b", 0.25, 0.35);
+      g.noise({ dur: 0.35, vol: 0.4, filter: 1800, to: 150 });
+      g.tone({ freq: 520, to: 70, dur: 0.5, vol: 0.25, type: "triangle", delay: 0.05 });
+    }
+  }
+
+  function afterDeath(g) {
+    if (demo) {
+      resetHazards();
+      spawnAt(room.start);
+      return;
+    }
+    lives--;
+    if (lives <= 0) {
+      g.gameOver({ sub: "ROOM " + roomNo + "   " + totalGems + " GEMS" });
+      return;
+    }
+    resetHazards();
+    spawnAt(room.start);
+    camX = clamp(P.x + 3.5 + 26 - W / 2, 0, room.w - W);
+    sparkleIn(P.x + 3.5, P.y + 6);
+    g.tone({ freq: 300, to: 900, dur: 0.25, vol: 0.18, type: "triangle" });
+  }
+  function sparkleIn(x, y) {
+    for (var i = 0; i < 16; i++) {
+      var a = (i / 16) * Math.PI * 2;
+      part(x + Math.cos(a) * 14, y + Math.sin(a) * 14, -Math.cos(a) * 40, -Math.sin(a) * 40, 0.35, i % 2 ? C.teal : "#ffffff", 1, 0, 1, true);
+    }
+  }
+
+  var totalGems = 0;
+  function enterDoor(g) {
+    if (trans) return;
+    if (demo) {
+      trans = { phase: 0, t: 0, demo: true };
+      return;
+    }
+    var bonus = 100 + roomNo * 50 + Math.max(0, Math.round((room.cols * 0.9 - roomTime) * 4));
+    g.addScore(bonus);
+    trans = { phase: 0, t: 0, bonus: bonus };
+    g.sfx("win");
+    burst(room.door.x + 10, room.door.y + 15, 30, [C.teal, "#b9fff2", "#ffffff", C.violet], 140, 0.8, 0, 1, true);
+  }
+
+  function updateTrans(g, dt) {
+    var tr = trans;
+    tr.t += dt;
+    if (tr.phase === 0 && tr.t >= 0.6) {
+      tr.phase = 1;
+      tr.t = 0;
+      if (tr.demo) {
+        room = buildRoom(1, true);
+        spawnAt(room.start);
+      } else {
+        roomNo++;
+        room = buildRoom(roomNo, false);
+        spawnAt(room.start);
+        roomTime = 0;
+      }
+      camX = 0;
+      for (var i = 0; i < parts.length; i++) parts[i].on = false;
+      popups.length = 0;
+    } else if (tr.phase === 1 && tr.t >= (tr.demo ? 0.2 : 1.1)) {
+      tr.phase = 2;
+      tr.t = 0;
+      if (!tr.demo) g.sfx("start");
+    } else if (tr.phase === 2 && tr.t >= 0.55) {
+      trans = null;
+    }
+  }
+
+  // ------------------------------------------------------------------ attract AI
+  function aiControl() {
+    var p = P, c = { x: 1, jumpPressed: false, jumpHeld: false, down: false };
+    if (p.dead) return c;
+    var front = p.x + p.w;
+    var feet = Math.floor((p.y + p.h + 2) / T), body = Math.floor((p.y + p.h - 2) / T), head = Math.floor(p.y / T);
+    var want = false;
+    for (var d = 1; d <= 13; d += 3) {
+      var tx = Math.floor((front + d) / T);
+      if (d <= 7 && (solid(tx, body) || solid(tx, head))) want = true;
+      var ft = tileAt(tx, feet);
+      if (d >= 5 && d <= 10 && !solid(tx, feet) && ft !== LEDGE) want = true;
+      if (tileAt(tx, feet - 1) === SPK_U || ft === SPK_U) want = d >= 4 || want;
+    }
+    for (var i = 0; i < room.bats.length; i++) {
+      var b = room.bats[i];
+      if (b.alive && b.x - p.x > 6 && b.x - p.x < 30 && Math.abs(b.y - p.y) < 26) want = true;
+    }
+    // hop for gems that are just ahead and within reach
+    for (i = 0; i < room.gems.length; i++) {
+      var gm = room.gems[i];
+      if (!gm.taken && gm.x - p.x > 8 && gm.x - p.x < 22 && p.y - gm.y > 4 && p.y - gm.y < 34) want = true;
+    }
+    if (Math.abs(p.x - ai.lastX) > 4) { ai.lastX = p.x; ai.stuck = 0; }
+    else if (p.onGround) {
+      ai.stuck += 1 / 60;
+      if (ai.stuck > 0.8) { want = true; ai.stuck = 0; }
+    }
+    if (p.onGround && want) { c.jumpPressed = true; ai.hold = 0.34; }
+    ai.hold -= 1 / 60;
+    c.jumpHeld = ai.hold > 0;
+    return c;
+  }
+
+  // ------------------------------------------------------------------ simulation step
+  function sim(g, dt, ctl) {
+    roomTime += dt;
+    if (comboT > 0) comboT -= dt;
+    if (trans) {
+      updateTrans(g, dt);
+      if (trans && trans.phase < 2) { updateParts(dt); return; }
+    }
+    if (hitstop > 0) { hitstop -= dt; return; }
+    if (P.dead) {
+      deadT += dt;
+      if (deadT > 1.0) afterDeath(g);
+    } else {
+      updatePlayer(g, dt, ctl);
+      if (!P.dead) updateScarf(dt);
+    }
+    updateBats(g, dt);
+    updateStalas(g, dt);
+    updateCrumbles(g, dt);
+    if (!P.dead) contacts(g, dt);
+    // camera: look ahead in the facing direction
+    var target = P.x + 3.5 + P.face * 26 + P.vx * 0.2 - W / 2;
+    target = clamp(target, 0, room.w - W);
+    camX += (target - camX) * Math.min(1, dt * 5);
+    camX = clamp(camX, 0, room.w - W);
+    updateParts(dt);
+    for (var i = popups.length - 1; i >= 0; i--) {
+      popups[i].t += dt;
+      if (popups[i].t > 0.9) popups.splice(i, 1);
+    }
+    // ambient drips from stalactite tips that are on screen
+    dripT -= dt;
+    if (dripT <= 0 && room.drips.length) {
+      dripT = 0.25 + Math.random() * 0.5;
+      var dp = room.drips[(Math.random() * room.drips.length) | 0];
+      if (dp.x > camX - 10 && dp.x < camX + W + 10) part(dp.x, dp.y, 0, 0, 2.5, "#8fe8ff", 1, 360, 1, false);
+    }
+  }
+
+  function updateParts(dt) {
+    for (var i = 0; i < parts.length; i++) {
+      var p = parts[i];
+      if (!p.on) continue;
+      p.life -= dt;
+      if (p.life <= 0) { p.on = false; continue; }
+      var dr = Math.pow(p.drag, dt * 10);
+      p.vx *= dr;
+      p.vy = p.vy * dr + p.g * dt;
+      p.x += p.vx * dt;
+      p.y += p.vy * dt;
+      if (p.c === "#8fe8ff" && p.vy > 0 && solidPx(p.x, p.y + 1)) {
+        // drip splash
+        p.on = false;
+        for (var k = 0; k < 2; k++) part(p.x, p.y - 1, (Math.random() - 0.5) * 36, -25 - Math.random() * 25, 0.18, "#6fcfe0", 1, 300, 1);
+        if (!demo && g0.state === "play" && Math.random() < 0.5 && p.x > camX && p.x < camX + W) g0.tone({ freq: 1400 + Math.random() * 900, to: 900, dur: 0.06, vol: 0.05, type: "sine" });
+      }
+    }
+  }
+
+  // ------------------------------------------------------------------ drawing
+  function drawWorld(g, ctx) {
+    // Paint the letterbox behind any screen-shake offset.
+    ctx.save();
+    ctx.setTransform(1, 0, 0, 1, 0, 0);
+    ctx.fillStyle = C.ink;
+    ctx.fillRect(0, 0, g.canvas.width, g.canvas.height);
+    ctx.restore();
+    var cx = Math.round(camX);
+    var t = g.clock;
+    // parallax
+    var fx = Math.round(cx * 0.2) % bgFar.width;
+    ctx.drawImage(bgFar, -fx, 0);
+    ctx.drawImage(bgFar, -fx + bgFar.width, 0);
+    var mx = Math.round(cx * 0.45) % bgMid.width;
+    ctx.drawImage(bgMid, -mx, 0);
+    if (-mx + bgMid.width < W) ctx.drawImage(bgMid, -mx + bgMid.width, 0);
+
+    // crystal light (behind the rock so it reads as ambient)
+    ctx.globalCompositeOperation = "lighter";
+    for (var i = 0; i < room.glows.length; i++) {
+      var gl = room.glows[i];
+      if (gl.x < cx - 40 || gl.x > cx + W + 40) continue;
+      glow(ctx, gl.x - cx, gl.y, gl.c, gl.r, 0.22 + Math.sin(t * 1.6 + gl.ph) * 0.07);
+    }
+    ctx.globalCompositeOperation = "source-over";
+
+    var sw = Math.min(W, room.w - cx);
+    ctx.drawImage(room.layer, cx, 0, sw, H, 0, 0, sw, H);
+
+    ctx.globalCompositeOperation = "lighter";
+    for (i = 0; i < room.glows.length; i++) {
+      gl = room.glows[i];
+      if (gl.x < cx - 20 || gl.x > cx + W + 20) continue;
+      glow(ctx, gl.x - cx, gl.y, gl.c, Math.round(gl.r * 0.45), 0.25 + Math.sin(t * 2.2 + gl.ph) * 0.1);
+    }
+    for (i = 0; i < room.spikes.length; i++) {
+      var sp = room.spikes[i];
+      if (sp.x < cx - 12 || sp.x > cx + W + 12) continue;
+      glow(ctx, sp.x - cx, sp.y, C.red, 9, 0.28 + Math.sin(t * 4 + sp.x * 0.3) * 0.1);
+    }
+    ctx.globalCompositeOperation = "source-over";
+
+    // crumbling blocks
+    for (i = 0; i < room.crumbles.length; i++) {
+      var cr = room.crumbles[i];
+      if (cr.state === 2) continue;
+      var bx = cr.tx * T - cx, by = cr.ty * T;
+      if (bx < -T || bx > W) continue;
+      if (cr.state === 1) bx += Math.round(Math.sin(t * 70 + i) * 1);
+      var popS = cr.pop > 0 ? cr.pop * 4 : 0;
+      ctx.fillStyle = "#2c6466"; ctx.fillRect(bx, by, T, T);
+      ctx.fillStyle = "#6fd1c2"; ctx.fillRect(bx, by, T, 1);
+      ctx.fillStyle = "#3f8786"; ctx.fillRect(bx, by + 1, T, 1);
+      ctx.fillStyle = "#183f44"; ctx.fillRect(bx, by + T - 1, T, 1); ctx.fillRect(bx + T - 1, by, 1, T);
+      ctx.fillStyle = "#123236";
+      ctx.fillRect(bx + 3, by + 2, 1, 3); ctx.fillRect(bx + 4, by + 5, 2, 1); ctx.fillRect(bx + 6, by + 6, 1, 3);
+      if (popS > 0) { ctx.fillStyle = "rgba(185,255,242," + Math.min(0.8, popS) + ")"; ctx.fillRect(bx, by, T, T); }
+    }
+
+    // door
+    var dr = room.door;
+    if (dr && dr.x - cx > -40 && dr.x - cx < W + 10) drawDoor(ctx, dr.x - cx, dr.y, t);
+
+    // checkpoints
+    for (i = 0; i < room.checks.length; i++) {
+      var ck = room.checks[i];
+      if (ck.x - cx < -20 || ck.x - cx > W + 20) continue;
+      drawPylon(ctx, ck.x - cx, ck.y, ck.on, t);
+    }
+
+    // gems
+    for (i = 0; i < room.gems.length; i++) {
+      var gm = room.gems[i];
+      if (gm.taken || gm.x - cx < -12 || gm.x - cx > W + 12) continue;
+      var bob = Math.round(Math.sin(t * 3 + gm.ph) * 1.5);
+      var gx = gm.x - cx, gy = gm.y + bob;
+      ctx.globalCompositeOperation = "lighter";
+      glow(ctx, gx, gy, gm.big ? C.violet : C.gold, gm.big ? 16 : 10, gm.big ? 0.5 : 0.4);
+      ctx.globalCompositeOperation = "source-over";
+      var spr = gm.big ? SPR.big : SPR.gem;
+      ctx.drawImage(spr, Math.round(gx - spr.width / 2), Math.round(gy - spr.height / 2));
+      var gl2 = (t * 0.7 + gm.ph * 0.37) % 2.2;
+      if (gl2 < 0.25) {
+        ctx.fillStyle = "#ffffff";
+        var sx = Math.round(gx - 2), sy = Math.round(gy - 3);
+        ctx.fillRect(sx, sy - 2, 1, 5); ctx.fillRect(sx - 2, sy, 5, 1);
+      }
+    }
+
+    // stalactites (falling kind)
+    for (i = 0; i < room.stalas.length; i++) {
+      var st = room.stalas[i];
+      if (st.state === 3 || st.x - cx < -10 || st.x - cx > W + 10) continue;
+      var ox = st.state === 1 ? Math.round(Math.sin(t * 80) * 1) : 0;
+      drawStala(ctx, st.x - cx + ox, Math.round(st.y), st.len);
+    }
+
+    // bats
+    for (i = 0; i < room.bats.length; i++) {
+      var b = room.bats[i];
+      var bxx = Math.round(b.x - cx), byy = Math.round(b.y);
+      if (bxx < -12 || bxx > W + 12 || byy > H + 10) continue;
+      if (!b.alive) {
+        ctx.globalAlpha = Math.max(0, 1 - b.deadT * 1.5);
+        ctx.drawImage(SPR.batB, bxx - 5, byy - 3);
+        ctx.globalAlpha = 1;
+        continue;
+      }
+      if (b.state === 0) {
+        ctx.drawImage(SPR.batHang, bxx - 4, byy - 3);
+        continue;
+      }
+      ctx.globalCompositeOperation = "lighter";
+      glow(ctx, bxx, byy, C.red, 7, 0.35);
+      ctx.globalCompositeOperation = "source-over";
+      var flap = Math.floor(t * (b.state === 1 ? 18 : 10) + b.ph) % 2;
+      ctx.drawImage(flap ? SPR.batA : SPR.batB, bxx - 5, byy - 3);
+    }
+
+    // hero
+    if (!P.dead && !(P.inv > 0 && Math.floor(P.inv * 16) % 2 === 1)) drawHero(ctx, cx);
+
+    // particles
+    for (i = 0; i < parts.length; i++) {
+      var p = parts[i];
+      if (!p.on) continue;
+      var px = Math.round(p.x - cx), py = Math.round(p.y);
+      if (px < -4 || px > W + 4) continue;
+      ctx.globalAlpha = Math.min(1, (p.life / p.max) * 1.6);
+      ctx.fillStyle = p.c;
+      ctx.fillRect(px, py, p.s, p.c === "#8fe8ff" ? 2 : p.s);
+    }
+    ctx.globalAlpha = 1;
+    ctx.globalCompositeOperation = "lighter";
+    for (i = 0; i < parts.length; i++) {
+      p = parts[i];
+      if (!p.on || !p.glow) continue;
+      glow(ctx, p.x - cx, p.y, p.c, 4, (p.life / p.max) * 0.5);
+    }
+    ctx.globalCompositeOperation = "source-over";
+
+    // popups
+    for (i = 0; i < popups.length; i++) {
+      var pu = popups[i];
+      g.text(pu.text, Math.round(pu.x - cx), Math.round(pu.y - pu.t * 16), { align: "center", color: pu.c, alpha: Math.min(1, (0.9 - pu.t) * 3), shadow: C.ink });
+    }
+    ctx.drawImage(vignette, 0, 0);
+  }
+
+  function drawStala(ctx, x, y, len) {
+    for (var k = 0; k < len; k++) {
+      var w = Math.max(1, Math.round((1 - k / len) * 7));
+      var x0 = x - Math.floor(w / 2);
+      ctx.fillStyle = k >= len - 2 ? "#e6fffb" : k > len - 6 ? "#7fd6ca" : "#4f9a98";
+      ctx.fillRect(x0, y + k, w, 1);
+      if (w > 2) {
+        ctx.fillStyle = "#9fe6dc"; ctx.fillRect(x0, y + k, 1, 1);
+        ctx.fillStyle = "#24575c"; ctx.fillRect(x0 + w - 1, y + k, 1, 1);
+      }
+    }
+    ctx.fillStyle = "#1b4549";
+    ctx.fillRect(x - 3, y, 7, 1);
+  }
+
+  function drawPylon(ctx, x, y, on, t) {
+    // pedestal
+    ctx.fillStyle = "#123a40"; ctx.fillRect(x - 6, y - 3, 12, 3);
+    ctx.fillStyle = "#2a7a78"; ctx.fillRect(x - 6, y - 4, 12, 1);
+    var bob = on ? Math.round(Math.sin(t * 2.5) * 1.5) : 0;
+    var pal = on ? ["#e6fffb", "#2fe0c4", "#16968c", "#ffffff"] : ["#4a6f72", "#2b4f55", "#1b3a40", "#6d9599"];
+    if (on) {
+      ctx.globalCompositeOperation = "lighter";
+      glow(ctx, x, y - 14 + bob, C.teal, 26, 0.45 + Math.sin(t * 3) * 0.1);
+      ctx.globalCompositeOperation = "source-over";
+    }
+    shard(ctx, x, y - 6 + bob, 0, -1, 15, 5, 0, pal);
+    shard(ctx, x - 3, y - 5 + bob, 0, -1, 8, 3, -0.2, pal);
+    shard(ctx, x + 3, y - 5 + bob, 0, -1, 7, 3, 0.2, pal);
+    if (on && Math.floor(t * 4) % 3 === 0) { ctx.fillStyle = "#ffffff"; ctx.fillRect(x - 1, y - 18 + bob, 1, 1); }
+  }
+
+  function drawDoor(ctx, x, y, t) {
+    // stone arch with a swirling portal
+    ctx.globalCompositeOperation = "lighter";
+    glow(ctx, x + 10, y + 16, C.teal, 34, 0.35 + Math.sin(t * 2) * 0.08);
+    ctx.globalCompositeOperation = "source-over";
+    ctx.fillStyle = "#0b2a30";
+    ctx.fillRect(x + 2, y + 4, 16, 26);
+    ctx.fillRect(x + 4, y + 2, 12, 2);
+    // portal interior bands
+    for (var k = 0; k < 24; k++) {
+      var yy = y + 5 + k;
+      var w = k < 3 ? 8 + k * 2 : 14;
+      var c = (Math.floor(k * 0.5 - t * 8) % 4 + 4) % 4;
+      ctx.fillStyle = ["#2fe0c4", "#1ba89a", "#7ff2e0", "#13706c"][c];
+      ctx.fillRect(x + 10 - w / 2, yy, w, 1);
+    }
+    // sparkles rising
+    for (k = 0; k < 5; k++) {
+      var ph = (t * 0.6 + k * 0.21) % 1;
+      ctx.fillStyle = k % 2 ? "#ffffff" : "#b9fff2";
+      ctx.fillRect(Math.round(x + 5 + ((k * 37) % 10)), Math.round(y + 28 - ph * 24), 1, 1);
+    }
+    // arch stones
+    var stones = [[0, 6, 3, 24], [17, 6, 3, 24], [1, 2, 4, 5], [15, 2, 4, 5], [4, 0, 12, 3]];
+    for (k = 0; k < stones.length; k++) {
+      var s = stones[k];
+      ctx.fillStyle = "#3f8a88"; ctx.fillRect(x + s[0], y + s[1], s[2], s[3]);
+      ctx.fillStyle = "#7fe8d6"; ctx.fillRect(x + s[0], y + s[1], s[2], 1);
+      ctx.fillStyle = "#1d4d52"; ctx.fillRect(x + s[0] + s[2] - 1, y + s[1] + 1, 1, s[3] - 1);
+    }
+    ctx.fillStyle = "#ffd23f"; ctx.fillRect(x + 9, y + 1, 2, 1);
+    // EXIT arrow
+    if (Math.floor(t * 2) % 2 === 0) {
+      ctx.fillStyle = "#ffd23f";
+      ctx.fillRect(x + 9, y - 9, 2, 4);
+      ctx.fillRect(x + 7, y - 6, 6, 1);
+      ctx.fillRect(x + 8, y - 5, 4, 1);
+    }
+  }
+
+  function drawHero(ctx, cx) {
+    var p = P;
+    var spr;
+    if (!p.onGround) spr = p.vy < -20 ? SPR.jump : SPR.fall;
+    else if (Math.abs(p.vx) > 12) spr = SPR.run[Math.floor(p.animT * 12) % 4];
+    else spr = p.blinkT < 0 ? SPR.blink : SPR.idle;
+    var fx = p.x + 3.5 - cx, fy = p.y + p.h;
+    // scarf trail (behind the body)
+    for (var i = scarf.length - 1; i >= 1; i--) {
+      var s = scarf[i], a = scarf[i - 1];
+      ctx.fillStyle = i >= 3 ? "#c23f52" : "#ff6b6b";
+      var sz = i >= 3 ? 1 : 2;
+      ctx.fillRect(Math.round(s.x - cx - (sz > 1 ? 0.5 : 0)), Math.round(s.y - (sz > 1 ? 0.5 : 0)), sz, sz);
+      ctx.fillRect(Math.round((s.x + a.x) / 2 - cx), Math.round((s.y + a.y) / 2), 1, 1);
+    }
+    var w = Math.max(5, Math.round(9 * p.sx)), h = Math.max(7, Math.round(12 * p.sy));
+    blit(ctx, spr, Math.round(fx - w / 2), Math.round(fy - h), w, h, p.face < 0);
+  }
+
+  function drawHUD(g, ctx) {
+    ctx.fillStyle = "rgba(4,14,18,0.78)";
+    ctx.fillRect(0, 0, W, 11);
+    ctx.fillStyle = "rgba(47,224,196,0.35)";
+    ctx.fillRect(0, 11, W, 1);
+    var n = Math.max(0, lives);
+    if (n <= 5) {
+      var hearts = "";
+      for (var i = 0; i < n; i++) hearts += "@";
+      g.text(hearts, 5, 2, { color: C.red });
+    } else {
+      g.text("@", 5, 2, { color: C.red });
+      g.text("×" + n, 12, 2, { color: "#ffb0b0" });
+    }
+    ctx.drawImage(SPR.gem, 46, 2);
+    g.text("×" + (demo ? 0 : gems), 55, 2, { color: "#fff3b0" });
+    g.text("ROOM " + (demo ? 1 : roomNo), W / 2, 2, { align: "center", color: C.teal });
+    g.text(String(g.score).padStart(6, "0"), W - 5, 2, { align: "right", color: C.text });
+  }
+
+  function drawTrans(g, ctx) {
+    var tr = trans;
+    var r;
+    if (tr.phase === 0) r = (1 - tr.t / 0.6) * 380;
+    else if (tr.phase === 1) r = 0;
+    else r = (tr.t / 0.55) * 380;
+    var cx = tr.phase === 0 && room.door ? room.door.x + 10 - Math.round(camX) : P.x + 3.5 - Math.round(camX);
+    var cy = tr.phase === 0 && room.door ? room.door.y + 16 : P.y + 6;
+    ctx.fillStyle = "#03090c";
+    ctx.beginPath();
+    ctx.rect(0, 0, W, H);
+    if (r > 0.5) ctx.arc(cx, cy, r, 0, Math.PI * 2, true);
+    ctx.fill("evenodd");
+    if (!tr.demo && tr.phase >= 1) {
+      var a = tr.phase === 1 ? Math.min(1, tr.t * 4) : Math.max(0, 1 - tr.t * 3);
+      g.text("ROOM " + roomNo, W / 2, 70, { scale: 3, align: "center", color: "#ffffff", shadow: C.teal, alpha: a });
+      if (tr.bonus) g.text("CLEAR BONUS +" + tr.bonus, W / 2, 100, { align: "center", color: C.gold, alpha: a });
+      else g.text("FIND THE GLOWING DOOR", W / 2, 100, { align: "center", color: "#9fd8d0", alpha: a });
+    }
+  }
+
+
+  // ------------------------------------------------------------------ music
+  // Look-ahead scheduler: notes are queued ~0.12 s early with exact delays,
+  // and nothing is queued while paused or after game over.
+  function midi(n) { return 440 * Math.pow(2, (n - 69) / 12); }
+  var mus = { now: 0, next: 0, step: 0 };
+  function resetMusic() { mus.now = 0; mus.next = 0.3; mus.step = 0; }
+  var CC_BARS = [
+    [45, [57, 64, 69, 72, 69, 64, 69, 64]],
+    [41, [53, 60, 65, 69, 65, 60, 65, 60]],
+    [48, [60, 67, 72, 76, 72, 67, 72, 67]],
+    [43, [55, 62, 67, 71, 67, 62, 67, 62]],
+  ];
+  function music(g, dt) {
+    mus.now += dt;
+    var STEP = 0.28;
+    while (mus.next < mus.now + 0.12) {
+      var bar = CC_BARS[Math.floor(mus.step / 8) % CC_BARS.length], i = mus.step % 8;
+      var d = Math.max(0, mus.next - mus.now);
+      g.tone({ freq: midi(bar[1][i]), dur: 0.26, vol: 0.035, type: "triangle", delay: d });
+      if (i === 0) g.tone({ freq: midi(bar[0]), dur: 2.1, vol: 0.06, type: "sine", delay: d, attack: 0.05 });
+      if (i === 5 && (mus.step >> 3) % 2 === 1) g.tone({ freq: midi(bar[1][3] + 24), dur: 0.5, vol: 0.02, type: "sine", delay: d });
+      mus.next += STEP;
+      mus.step++;
+    }
+  }
+
+  // ------------------------------------------------------------------ run
+  function resetWorld(isDemo) {
+    demo = isDemo;
+    hitstop = 0;
+    trans = null;
+    roomTime = 0;
+    comboT = 0;
+    comboN = 0;
+    popups.length = 0;
+    for (var i = 0; i < parts.length; i++) parts[i].on = false;
+    ai = { hold: 0, stuck: 0, lastX: 0 };
+    room = buildRoom(isDemo ? 1 : roomNo, isDemo);
+    spawnAt(room.start);
+    P.inv = 0;
+    camX = 0;
+  }
+
+  Arcade.run({
+    id: "crystal-caverns",
+    title: "Crystal Caverns",
+    tagline: "Every gem glows. So do the spikes.",
+    accent: "#2fe0c4",
+    width: W,
+    height: H,
+    bg: "#06131a",
+    touch: "dpad",
+    touchButtons: [{ id: "a", label: "JUMP" }],
+    controls: [["←→", "MOVE"], ["SPACE/↑", "JUMP"], ["HOLD", "JUMP HIGHER"]],
+
+    init: function (g) {
+      g0 = g;
+      buildSprites(g);
+      makeBackgrounds();
+      roomNo = 1;
+      lives = 3;
+      gems = 0;
+      resetWorld(true);
+    },
+    start: function (g) {
+      roomNo = 1;
+      lives = 3;
+      gems = 0;
+      totalGems = 0;
+      resetWorld(false);
+      resetMusic();
+      trans = { phase: 1, t: 0.75, bonus: 0 };
+    },
+    attract: function (g, dt) {
+      sim(g, dt, aiControl());
+    },
+    update: function (g, dt) {
+      var i = g.input;
+      var ix = i.x;
+      var ctl = {
+        x: ix > 0.3 ? 1 : ix < -0.3 ? -1 : 0,
+        jumpPressed: i.pressed("a") || (!g.isTouch && i.pressed("up")),
+        jumpHeld: i.a || (!g.isTouch && i.up),
+        down: i.down,
+      };
+      sim(g, dt, ctl);
+      music(g, dt);
+    },
+    draw: function (g, ctx) {
+      drawWorld(g, ctx);
+      if (g.state !== "title") drawHUD(g, ctx);
+      if (trans) drawTrans(g, ctx);
+    },
+  });
+})();
+</script>
+</body>
+</html>

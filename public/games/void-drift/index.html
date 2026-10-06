@@ -1,0 +1,767 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover,user-scalable=no">
+<title>Void Drift</title>
+</head>
+<body>
+<script src="../_shared/arcade.js"></script>
+<script>
+(function () {
+  "use strict";
+
+  // ------------------------------------------------------------ constants
+  var W = 384, H = 216, PR = 3;
+  var TAU = Math.PI * 2;
+  var C = {
+    bg: "#05030c", neb1: "#1a0f33", neb2: "#4a2a8a", violet: "#9b6bff", cyan: "#5bf0ff", white: "#c9d4ff",
+    ship: "#eef2ff", rockL: "#b7a3ff", rockM: "#c9d4ff", rockS: "#e4e9ff", hud: "#c9d4ff", dim: "#7d6bb8", saucer: "#5bf0ff",
+  };
+  var ROCK_R = [0, 5, 10, 18];
+  var ROCK_PTS = [0, 100, 50, 20];
+  var ROT = 4.4, THRUST = 165, MAXV = 185, DRAG = 0.35;
+  var BULLET_V = 290, BULLET_LIFE = 0.85, MAX_BULLETS = 5;
+
+  // ------------------------------------------------------------ helpers
+  function clamp(v, a, b) { return v < a ? a : v > b ? b : v; }
+  function rgb(hex) { var n = parseInt(hex.slice(1), 16); return [n >> 16, (n >> 8) & 255, n & 255]; }
+  function hexA(hex, a) { var c = rgb(hex); return "rgba(" + c[0] + "," + c[1] + "," + c[2] + "," + a + ")"; }
+  function wrapD(d, size) { return d > size / 2 ? d - size : d < -size / 2 ? d + size : d; }
+  function wdist(ax, ay, bx, by) { return Math.hypot(wrapD(bx - ax, W), wrapD(by - ay, H)); }
+  function wrap(o) {
+    if (o.x < 0) o.x += W; else if (o.x >= W) o.x -= W;
+    if (o.y < 0) o.y += H; else if (o.y >= H) o.y -= H;
+  }
+  function pad(n, d) { var s = String(Math.max(0, Math.floor(n))); while (s.length < d) s = "0" + s; return s; }
+
+  // Value noise for the nebula.
+  function makeNoise(seedRand) {
+    var P = 64, tab = new Float32Array(P * P);
+    for (var i = 0; i < tab.length; i++) tab[i] = seedRand();
+    function at(x, y) { return tab[((y % P + P) % P) * P + ((x % P + P) % P)]; }
+    return function (x, y) {
+      var xi = Math.floor(x), yi = Math.floor(y), fx = x - xi, fy = y - yi;
+      var u = fx * fx * (3 - 2 * fx), v = fy * fy * (3 - 2 * fy);
+      var a = at(xi, yi), b = at(xi + 1, yi), c = at(xi, yi + 1), d = at(xi + 1, yi + 1);
+      return a + (b - a) * u + (c - a) * v + (a - b - c + d) * u * v;
+    };
+  }
+
+  function makeNebula(g) {
+    var lw = 96, lh = 54;
+    var low = document.createElement("canvas");
+    low.width = lw;
+    low.height = lh;
+    var lx = low.getContext("2d");
+    var img = lx.createImageData(lw, lh);
+    var n1 = makeNoise(Math.random), n2 = makeNoise(Math.random);
+    var c0 = rgb(C.bg), c1 = rgb(C.neb1), c2 = rgb(C.neb2), c3 = rgb(C.violet), cc = rgb(C.cyan);
+    for (var y = 0; y < lh; y++) {
+      for (var x = 0; x < lw; x++) {
+        var fx = x / 12, fy = y / 12;
+        var d = n1(fx, fy) * 0.5 + n1(fx * 2, fy * 2) * 0.25 + n1(fx * 4, fy * 4) * 0.15 + n1(fx * 8, fy * 8) * 0.1;
+        // A diagonal band where the cloud is densest.
+        var band = 1 - Math.min(1, Math.abs((y / lh) - 0.25 - (x / lw) * 0.55) * 2.6);
+        d = clamp(d * 0.65 + band * 0.5 - 0.18, 0, 1);
+        var col;
+        if (d < 0.35) col = lerp3(c0, c1, d / 0.35);
+        else if (d < 0.7) col = lerp3(c1, c2, (d - 0.35) / 0.35);
+        else col = lerp3(c2, c3, Math.min(1, (d - 0.7) / 0.5));
+        var cy = clamp((n2(fx * 1.5 + 9, fy * 1.5) - 0.62) * 3, 0, 1) * band;
+        col = lerp3(col, cc, cy * 0.25);
+        var i = (y * lw + x) * 4;
+        img.data[i] = col[0];
+        img.data[i + 1] = col[1];
+        img.data[i + 2] = col[2];
+        img.data[i + 3] = 255;
+      }
+    }
+    lx.putImageData(img, 0, 0);
+    var big = document.createElement("canvas");
+    big.width = W * PR;
+    big.height = H * PR;
+    var bx = big.getContext("2d");
+    bx.imageSmoothingEnabled = true;
+    bx.drawImage(low, 0, 0, W * PR, H * PR);
+    // Stars.
+    for (var s = 0; s < 260; s++) {
+      var sx = g.rand(0, W * PR), sy = g.rand(0, H * PR), b = g.rand();
+      bx.fillStyle = b > 0.93 ? "#ffffff" : b > 0.6 ? "rgba(201,212,255,0.75)" : "rgba(155,107,255,0.6)";
+      var sz = b > 0.97 ? 3 : b > 0.75 ? 2 : 1;
+      bx.fillRect(Math.round(sx), Math.round(sy), sz, sz);
+    }
+    // Vignette.
+    var v = bx.createRadialGradient(W * PR / 2, H * PR / 2, H * PR * 0.3, W * PR / 2, H * PR / 2, W * PR * 0.62);
+    v.addColorStop(0, "rgba(0,0,0,0)");
+    v.addColorStop(1, "rgba(2,1,6,0.55)");
+    bx.fillStyle = v;
+    bx.fillRect(0, 0, W * PR, H * PR);
+    return big;
+  }
+  function lerp3(a, b, t) { return [a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t, a[2] + (b[2] - a[2]) * t]; }
+
+  // ------------------------------------------------------------ state
+  var nebula, twinkle;
+  var ship, bullets, rocks, saucer, sBullets, parts, debris, rings, popups;
+  var wave, lives, demo, saucerT, beatT, beatI, deadT, nextLife, thrustSndT, fireCD, slowT, banner, bannerT, waveDelay, saucerSndT, ai;
+
+  function makeRock(g, x, y, size, vx, vy) {
+    var r = ROCK_R[size];
+    var n = size === 3 ? 11 : size === 2 ? 9 : 7;
+    var verts = [];
+    var dent = g.randInt(0, n - 1);
+    for (var i = 0; i < n; i++) {
+      var a = (i / n) * TAU + g.rand(-0.18, 0.18);
+      var rr = r * g.rand(0.8, 1.1);
+      if (i === dent || (size > 1 && g.chance(0.18))) rr = r * g.rand(0.52, 0.7);
+      verts.push(Math.cos(a) * rr, Math.sin(a) * rr);
+    }
+    return { x: x, y: y, vx: vx, vy: vy, size: size, r: r, verts: verts, a: g.rand(0, TAU), va: g.rand(-1, 1) * (1.3 / size), flash: 0 };
+  }
+
+  function speedMul() { return Math.min(1.8, 1 + (wave - 1) * 0.09); }
+
+  function spawnWave(g) {
+    wave++;
+    var n = Math.min(3 + wave, 11);
+    for (var i = 0; i < n; i++) {
+      var x, y, guard = 0;
+      do {
+        if (g.chance(0.5)) { x = g.rand(0, W); y = g.chance(0.5) ? 1 : H - 1; }
+        else { x = g.chance(0.5) ? 1 : W - 1; y = g.rand(0, H); }
+        guard++;
+      } while (ship.alive && wdist(x, y, ship.x, ship.y) < 90 && guard < 30);
+      var sp = g.rand(14, 30) * speedMul(), a = g.rand(0, TAU);
+      rocks.push(makeRock(g, x, y, 3, Math.cos(a) * sp, Math.sin(a) * sp));
+    }
+    saucerT = g.rand(12, 20);
+    banner = "WAVE " + wave;
+    bannerT = 2.2;
+    beatT = 0.6;
+  }
+
+  function newShip(inv) {
+    return { x: W / 2, y: H / 2, vx: 0, vy: 0, a: -Math.PI / 2, alive: true, inv: inv, thrust: false, hyper: 0, flame: 0 };
+  }
+
+  function reset(g, isDemo) {
+    demo = isDemo;
+    wave = 0;
+    lives = 3;
+    ship = newShip(isDemo ? 0 : 2);
+    bullets = [];
+    rocks = [];
+    saucer = null;
+    sBullets = [];
+    parts = [];
+    debris = [];
+    rings = [];
+    popups = [];
+    deadT = 0;
+    nextLife = 10000;
+    thrustSndT = 0;
+    fireCD = 0;
+    slowT = 0;
+    beatI = 0;
+    waveDelay = 0;
+    saucerSndT = 0;
+    ai = { fireT: 0, thrustT: 0 };
+    spawnWave(g);
+  }
+
+  // ------------------------------------------------------------ effects
+  function addParts(x, y, n, colors, speed, life) {
+    for (var i = 0; i < n && parts.length < 420; i++) {
+      var a = Math.random() * TAU, s = speed * (0.25 + Math.random() * 0.75);
+      parts.push({ x: x, y: y, vx: Math.cos(a) * s, vy: Math.sin(a) * s, life: life * (0.5 + Math.random() * 0.5), max: life, c: colors[(Math.random() * colors.length) | 0] });
+    }
+  }
+  function addRing(x, y, r, color, dur) {
+    if (rings.length < 16) rings.push({ x: x, y: y, r: r, t: 0, dur: dur, c: color });
+  }
+
+  function explodeRock(g, idx, byPlayer) {
+    var r = rocks[idx];
+    rocks.splice(idx, 1);
+    if (byPlayer && !demo) g.addScore(ROCK_PTS[r.size]);
+    var col = r.size === 3 ? C.rockL : r.size === 2 ? C.rockM : C.rockS;
+    addParts(r.x, r.y, 6 + r.size * 6, [col, C.violet, "#ffffff"], 40 + r.size * 18, 0.7 + r.size * 0.15);
+    addRing(r.x, r.y, r.r * 1.6, C.violet, 0.35);
+    g.shake(r.size === 3 ? 3 : r.size === 2 ? 2 : 1, 0.15);
+    if (!demo) {
+      g.noise({ dur: 0.12 + r.size * 0.07, vol: 0.25 + r.size * 0.1, filter: 3600 - r.size * 800, to: 90 });
+      g.tone({ freq: 140 - r.size * 25, to: 40, dur: 0.12 + r.size * 0.05, vol: 0.25, type: "triangle" });
+    }
+    if (r.size > 1) {
+      var sp = Math.hypot(r.vx, r.vy) * 1.35 + 10;
+      for (var k = 0; k < 2; k++) {
+        var a = Math.atan2(r.vy, r.vx) + (k ? 1 : -1) * g.rand(0.35, 1.1);
+        var s = clamp(sp * g.rand(0.8, 1.25), 12, 110 * speedMul());
+        rocks.push(makeRock(g, r.x, r.y, r.size - 1, Math.cos(a) * s, Math.sin(a) * s));
+      }
+    }
+  }
+
+  function killShip(g) {
+    if (!ship.alive) return;
+    ship.alive = false;
+    var c = Math.cos(ship.a), s = Math.sin(ship.a);
+    var pts = shipPts(ship.x, ship.y, c, s);
+    for (var i = 0; i < 4; i++) {
+      var ax = pts[i * 2], ay = pts[i * 2 + 1], bx = pts[((i + 1) % 4) * 2], by = pts[((i + 1) % 4) * 2 + 1];
+      var mx = (ax + bx) / 2, my = (ay + by) / 2;
+      var out = Math.atan2(my - ship.y, mx - ship.x);
+      debris.push({ x: mx, y: my, vx: ship.vx * 0.4 + Math.cos(out) * g.rand(14, 34), vy: ship.vy * 0.4 + Math.sin(out) * g.rand(14, 34), a: Math.atan2(by - ay, bx - ax), va: g.rand(-4, 4), len: Math.hypot(bx - ax, by - ay), life: 2.2 });
+    }
+    addParts(ship.x, ship.y, 40, ["#ffffff", C.cyan, C.white, C.violet], 90, 1.1);
+    addRing(ship.x, ship.y, 40, C.cyan, 0.6);
+    addRing(ship.x, ship.y, 22, "#ffffff", 0.35);
+    g.shake(7, 0.5);
+    slowT = 0.7;
+    if (!demo) {
+      g.flash("#ffffff", 0.25, 0.4);
+      g.noise({ dur: 0.9, vol: 0.7, filter: 1400, to: 60 });
+      g.tone({ freq: 220, to: 40, dur: 0.9, vol: 0.35, type: "sawtooth" });
+    }
+    lives--;
+    deadT = lives > 0 || demo ? 2.0 : 2.4;
+  }
+
+  function shipPts(x, y, c, s) {
+    // nose, left wing, notch, right wing
+    var L = [[7.5, 0], [-5, -4.6], [-2.6, 0], [-5, 4.6]];
+    var out = [];
+    for (var i = 0; i < 4; i++) out.push(x + L[i][0] * c - L[i][1] * s, y + L[i][0] * s + L[i][1] * c);
+    return out;
+  }
+
+  function fire(g) {
+    if (bullets.length >= MAX_BULLETS) return;
+    var c = Math.cos(ship.a), s = Math.sin(ship.a);
+    bullets.push({ x: ship.x + c * 8, y: ship.y + s * 8, vx: ship.vx + c * BULLET_V, vy: ship.vy + s * BULLET_V, life: BULLET_LIFE });
+    addParts(ship.x + c * 9, ship.y + s * 9, 3, [C.cyan, "#ffffff"], 30, 0.15);
+    if (!demo) g.tone({ freq: 1250, to: 260, dur: 0.09, vol: 0.18, type: "square" });
+  }
+
+  function hyperspace(g) {
+    if (ship.hyper > 0 || !ship.alive) return;
+    addRing(ship.x, ship.y, 18, C.cyan, 0.3);
+    addParts(ship.x, ship.y, 14, [C.cyan, "#ffffff"], 60, 0.4);
+    ship.hyper = 0.55;
+    if (!demo) {
+      g.tone({ freq: 300, to: 1800, dur: 0.25, vol: 0.25, type: "sine" });
+    }
+  }
+
+  function reappear(g) {
+    ship.x = g.rand(30, W - 30);
+    ship.y = g.rand(30, H - 30);
+    ship.vx *= 0.2;
+    ship.vy *= 0.2;
+    addRing(ship.x, ship.y, 20, C.cyan, 0.35);
+    addParts(ship.x, ship.y, 12, [C.cyan, "#ffffff"], 50, 0.35);
+    if (!demo) g.tone({ freq: 1800, to: 400, dur: 0.2, vol: 0.2, type: "sine" });
+  }
+
+  function spawnSaucer(g) {
+    var small = (!demo && (g.score >= 8000 || wave >= 4)) && g.chance(0.4 + Math.min(0.4, wave * 0.05));
+    var fromLeft = g.chance(0.5);
+    saucer = { x: fromLeft ? -10 : W + 10, y: g.rand(30, H - 30), vx: (fromLeft ? 1 : -1) * (small ? 62 : 46), vy: 0, small: small, r: small ? 5 : 8, fireT: 1.0, turnT: g.rand(0.8, 1.6), travelled: 0 };
+  }
+
+  // ------------------------------------------------------------ update
+  function controlShip(g, dt) {
+    var inp = g.input;
+    ship.a += clamp(inp.x, -1, 1) * ROT * dt;
+    ship.thrust = inp.up;
+    if (inp.pressed("a")) { fire(g); fireCD = 0.2; }
+    else if (inp.a) { fireCD -= dt; if (fireCD <= 0) { fire(g); fireCD = 0.2; } }
+    if (inp.pressed("b") || (inp.pressed("down") && !inp.left && !inp.right)) hyperspace(g);
+  }
+
+  function aiShip(g, dt) {
+    // Aim at the nearest rock with lead; thrust away from close threats.
+    var best = null, bd = 1e9;
+    for (var i = 0; i < rocks.length; i++) {
+      var r = rocks[i], d = wdist(ship.x, ship.y, r.x, r.y);
+      if (d < bd) { bd = d; best = r; }
+    }
+    var targetA = ship.a, threat = false;
+    if (best) {
+      var dx = wrapD(best.x - ship.x, W), dy = wrapD(best.y - ship.y, H);
+      var t = Math.hypot(dx, dy) / BULLET_V;
+      dx += best.vx * t;
+      dy += best.vy * t;
+      targetA = Math.atan2(dy, dx);
+      threat = bd < best.r + 28;
+    }
+    var diff = Math.atan2(Math.sin(targetA - ship.a), Math.cos(targetA - ship.a));
+    ship.a += clamp(diff * 8, -ROT, ROT) * dt;
+    ai.fireT -= dt;
+    if (Math.abs(diff) < 0.14 && ai.fireT <= 0 && bd < 150) { fire(g); ai.fireT = 0.28; }
+    ai.thrustT -= dt;
+    if (threat && ai.thrustT <= 0) ai.thrustT = 0.35;
+    ship.thrust = ai.thrustT > 0 && Math.hypot(ship.vx, ship.vy) < 70;
+  }
+
+  function physics(dt) {
+    if (ship.thrust) {
+      ship.vx += Math.cos(ship.a) * THRUST * dt;
+      ship.vy += Math.sin(ship.a) * THRUST * dt;
+    }
+    var sp = Math.hypot(ship.vx, ship.vy);
+    if (sp > MAXV) { ship.vx *= MAXV / sp; ship.vy *= MAXV / sp; }
+    var dr = Math.exp(-DRAG * dt);
+    ship.vx *= dr;
+    ship.vy *= dr;
+    ship.x += ship.vx * dt;
+    ship.y += ship.vy * dt;
+    wrap(ship);
+  }
+
+  function step(g, dt) {
+    var i, j;
+    bannerT = Math.max(0, bannerT - dt);
+    if (slowT > 0) { slowT -= dt; dt *= 0.4; }
+
+    // Particles & effects.
+    for (i = parts.length - 1; i >= 0; i--) {
+      var p = parts[i];
+      p.life -= dt;
+      if (p.life <= 0) { parts.splice(i, 1); continue; }
+      var dg = Math.exp(-1.6 * dt);
+      p.vx *= dg; p.vy *= dg;
+      p.x += p.vx * dt; p.y += p.vy * dt;
+    }
+    for (i = debris.length - 1; i >= 0; i--) {
+      var d = debris[i];
+      d.life -= dt;
+      if (d.life <= 0) { debris.splice(i, 1); continue; }
+      d.x += d.vx * dt; d.y += d.vy * dt; d.a += d.va * dt;
+    }
+    for (i = rings.length - 1; i >= 0; i--) { rings[i].t += dt; if (rings[i].t > rings[i].dur) rings.splice(i, 1); }
+    for (i = popups.length - 1; i >= 0; i--) { popups[i].t += dt; if (popups[i].t > 1.2) popups.splice(i, 1); }
+
+    // Ship.
+    if (ship.alive) {
+      if (ship.inv > 0) ship.inv -= dt;
+      if (ship.hyper > 0) {
+        ship.hyper -= dt;
+        if (ship.hyper <= 0) reappear(g);
+      } else {
+        if (demo) aiShip(g, dt);
+        else controlShip(g, dt);
+        physics(dt);
+        ship.flame += dt;
+        if (ship.thrust && !demo) {
+          thrustSndT -= dt;
+          if (thrustSndT <= 0) { thrustSndT = 0.08; g.noise({ dur: 0.11, vol: 0.16, filter: 700, to: 300 }); }
+        }
+        if (ship.thrust && g.chance(0.6)) {
+          var bc = Math.cos(ship.a), bs = Math.sin(ship.a);
+          parts.push({ x: ship.x - bc * 5, y: ship.y - bs * 5, vx: ship.vx - bc * g.rand(40, 80) + g.rand(-12, 12), vy: ship.vy - bs * g.rand(40, 80) + g.rand(-12, 12), life: 0.25, max: 0.3, c: g.chance(0.5) ? C.cyan : "#ffffff" });
+        }
+      }
+    } else {
+      deadT -= dt;
+      if (deadT <= 0) {
+        if (lives <= 0 && !demo) {
+          g.gameOver({ sub: "WAVE " + wave });
+          return;
+        }
+        if (demo && lives <= 0) { reset(g, true); return; }
+        // Respawn at centre once it's clear (or after a short wait).
+        var clear = true;
+        for (i = 0; i < rocks.length; i++) if (wdist(W / 2, H / 2, rocks[i].x, rocks[i].y) < rocks[i].r + 36) clear = false;
+        if (clear || deadT < -3) ship = newShip(2.2);
+      }
+    }
+
+    // Bullets.
+    for (i = bullets.length - 1; i >= 0; i--) {
+      var b = bullets[i];
+      b.life -= dt;
+      b.x += b.vx * dt; b.y += b.vy * dt;
+      wrap(b);
+      if (b.life <= 0) { bullets.splice(i, 1); continue; }
+      var hit = false;
+      for (j = rocks.length - 1; j >= 0; j--) {
+        if (wdist(b.x, b.y, rocks[j].x, rocks[j].y) < rocks[j].r * 0.92 + 1) {
+          explodeRock(g, j, true);
+          hit = true;
+          break;
+        }
+      }
+      if (!hit && saucer && wdist(b.x, b.y, saucer.x, saucer.y) < saucer.r + 1.5) {
+        var pts = saucer.small ? 1000 : 200;
+        if (!demo) {
+          g.addScore(pts);
+          if (popups.length < 6) popups.push({ x: saucer.x, y: saucer.y, text: String(pts), t: 0 });
+          g.sfx("explode");
+        }
+        addParts(saucer.x, saucer.y, 36, [C.cyan, "#ffffff", C.violet], 90, 0.9);
+        addRing(saucer.x, saucer.y, 30, C.cyan, 0.45);
+        g.shake(4, 0.25);
+        saucer = null;
+        hit = true;
+      }
+      if (hit) bullets.splice(i, 1);
+    }
+
+    // Rocks.
+    for (i = 0; i < rocks.length; i++) {
+      var r = rocks[i];
+      r.x += r.vx * dt; r.y += r.vy * dt; r.a += r.va * dt;
+      wrap(r);
+      if (ship.alive && ship.hyper <= 0 && ship.inv <= 0 && wdist(ship.x, ship.y, r.x, r.y) < r.r * 0.86 + 4) {
+        explodeRock(g, i, true);
+        killShip(g);
+        break;
+      }
+    }
+
+    // Saucer.
+    if (saucer) {
+      var sc = saucer;
+      sc.x += sc.vx * dt;
+      sc.y += sc.vy * dt;
+      sc.travelled += Math.abs(sc.vx * dt);
+      if (sc.y < 0) sc.y += H; else if (sc.y >= H) sc.y -= H;
+      sc.turnT -= dt;
+      if (sc.turnT <= 0) { sc.turnT = g.rand(0.7, 1.5); sc.vy = g.pick([-1, 0, 1]) * Math.abs(sc.vx) * 0.7; }
+      sc.fireT -= dt;
+      if (sc.fireT <= 0 && sBullets.length < 4) {
+        sc.fireT = sc.small ? 0.9 : 1.3;
+        var ang;
+        if (sc.small && ship.alive) {
+          var err = Math.max(0.05, 0.5 - wave * 0.05);
+          ang = Math.atan2(wrapD(ship.y - sc.y, H), wrapD(ship.x - sc.x, W)) + g.rand(-err, err);
+        } else ang = g.rand(0, TAU);
+        sBullets.push({ x: sc.x, y: sc.y, vx: Math.cos(ang) * 150, vy: Math.sin(ang) * 150, life: 1.3 });
+        if (!demo) g.tone({ freq: 700, to: 240, dur: 0.1, vol: 0.12, type: "sawtooth" });
+      }
+      if (!demo) {
+        saucerSndT -= dt;
+        if (saucerSndT <= 0) {
+          saucerSndT = 0.14;
+          var hi = Math.floor(g.clock * 7) % 2;
+          g.tone({ freq: (sc.small ? 1100 : 620) * (hi ? 1.25 : 1), dur: 0.12, vol: 0.06, type: "square" });
+        }
+      }
+      // Saucer vs rocks.
+      for (j = rocks.length - 1; j >= 0; j--) {
+        if (wdist(sc.x, sc.y, rocks[j].x, rocks[j].y) < rocks[j].r * 0.86 + sc.r) {
+          explodeRock(g, j, false);
+          addParts(sc.x, sc.y, 30, [C.cyan, "#ffffff"], 80, 0.8);
+          addRing(sc.x, sc.y, 26, C.cyan, 0.4);
+          saucer = null;
+          break;
+        }
+      }
+      if (saucer && ship.alive && ship.hyper <= 0 && ship.inv <= 0 && wdist(sc.x, sc.y, ship.x, ship.y) < sc.r + 4) {
+        addParts(sc.x, sc.y, 30, [C.cyan, "#ffffff"], 80, 0.8);
+        saucer = null;
+        killShip(g);
+      }
+      if (saucer && sc.travelled > W + 24) saucer = null;
+    } else if (rocks.length) {
+      saucerT -= dt;
+      if (saucerT <= 0) {
+        spawnSaucer(g);
+        saucerT = g.rand(16, 26) - Math.min(8, wave);
+      }
+    }
+    for (i = sBullets.length - 1; i >= 0; i--) {
+      var sb = sBullets[i];
+      sb.life -= dt;
+      sb.x += sb.vx * dt; sb.y += sb.vy * dt;
+      wrap(sb);
+      if (sb.life <= 0) { sBullets.splice(i, 1); continue; }
+      if (ship.alive && ship.hyper <= 0 && ship.inv <= 0 && wdist(sb.x, sb.y, ship.x, ship.y) < 5) {
+        sBullets.splice(i, 1);
+        killShip(g);
+        continue;
+      }
+      for (j = rocks.length - 1; j >= 0; j--) {
+        if (wdist(sb.x, sb.y, rocks[j].x, rocks[j].y) < rocks[j].r * 0.9) {
+          explodeRock(g, j, false);
+          sBullets.splice(i, 1);
+          break;
+        }
+      }
+    }
+
+    // Wave progression.
+    if (!rocks.length && !saucer) {
+      waveDelay += dt;
+      if (waveDelay > 1.6) {
+        waveDelay = 0;
+        if (!demo) g.sfx("power");
+        spawnWave(g);
+      }
+    } else waveDelay = 0;
+
+    // Heartbeat: quickens as the wave thins out.
+    if (!demo && rocks.length && ship.alive) {
+      beatT -= dt;
+      if (beatT <= 0) {
+        var k = clamp(rocks.length / (Math.min(3 + wave, 11) * 4), 0, 1);
+        beatT = 0.28 + 0.62 * k;
+        beatI ^= 1;
+        g.tone({ freq: beatI ? 62 : 55, dur: 0.12, vol: 0.4, type: "square" });
+      }
+    }
+
+    // Extra lives.
+    if (!demo && g.score >= nextLife) {
+      nextLife += 10000;
+      lives = Math.min(8, lives + 1);
+      g.sfx("coin");
+      if (popups.length < 6) popups.push({ x: W / 2, y: H / 2 - 30, text: "EXTRA SHIP", t: 0 });
+    }
+  }
+
+  // ------------------------------------------------------------ drawing
+  function strokeGlow(ctx, color, wide, thin, glowA) {
+    ctx.globalCompositeOperation = "lighter";
+    ctx.strokeStyle = hexA(color, glowA);
+    ctx.lineWidth = wide;
+    ctx.stroke();
+    ctx.globalCompositeOperation = "source-over";
+    ctx.strokeStyle = color;
+    ctx.lineWidth = thin;
+    ctx.stroke();
+  }
+
+  function forWrap(x, y, r, fn) {
+    fn(x, y);
+    var ox = x < r ? W : x > W - r ? -W : 0;
+    var oy = y < r ? H : y > H - r ? -H : 0;
+    if (ox) fn(x + ox, y);
+    if (oy) fn(x, y + oy);
+    if (ox && oy) fn(x + ox, y + oy);
+  }
+
+  function drawRock(ctx, r) {
+    var c = Math.cos(r.a), s = Math.sin(r.a), v = r.verts;
+    var col = r.size === 3 ? C.rockL : r.size === 2 ? C.rockM : C.rockS;
+    forWrap(r.x, r.y, r.r + 2, function (x, y) {
+      ctx.beginPath();
+      for (var i = 0; i < v.length; i += 2) {
+        var px = x + v[i] * c - v[i + 1] * s, py = y + v[i] * s + v[i + 1] * c;
+        if (i) ctx.lineTo(px, py); else ctx.moveTo(px, py);
+      }
+      ctx.closePath();
+      ctx.fillStyle = "rgba(14,8,32,0.55)";
+      ctx.fill();
+      strokeGlow(ctx, col, 3.2, 0.8, 0.28);
+    });
+  }
+
+  function drawShipAt(ctx, x, y, a, scale, color, flame) {
+    var c = Math.cos(a) * scale, s = Math.sin(a) * scale;
+    var p = shipPts(0, 0, c, s);
+    ctx.beginPath();
+    ctx.moveTo(x + p[0], y + p[1]);
+    ctx.lineTo(x + p[2], y + p[3]);
+    ctx.lineTo(x + p[4], y + p[5]);
+    ctx.lineTo(x + p[6], y + p[7]);
+    ctx.closePath();
+    ctx.fillStyle = "rgba(10,8,30,0.6)";
+    ctx.fill();
+    strokeGlow(ctx, color, 2.8, 0.8, 0.25);
+    if (flame) {
+      var fl = 6 + Math.sin(flame * 60) * 1.5 + Math.random() * 2.5;
+      var bx = -3.2, ww = 2.2;
+      ctx.beginPath();
+      ctx.moveTo(x + bx * c - -ww * s, y + bx * s + -ww * c);
+      ctx.lineTo(x + (bx - fl) * c, y + (bx - fl) * s);
+      ctx.lineTo(x + bx * c - ww * s, y + bx * s + ww * c);
+      strokeGlow(ctx, C.cyan, 2.6, 0.7, 0.35);
+    }
+  }
+
+  function drawSaucer(ctx, sc) {
+    var k = sc.small ? 5 : 9;
+    forWrap(sc.x, sc.y, k + 2, function (x, y) {
+      ctx.beginPath();
+      ctx.moveTo(x - k, y);
+      ctx.lineTo(x - k * 0.45, y - k * 0.36);
+      ctx.lineTo(x + k * 0.45, y - k * 0.36);
+      ctx.lineTo(x + k, y);
+      ctx.lineTo(x + k * 0.45, y + k * 0.38);
+      ctx.lineTo(x - k * 0.45, y + k * 0.38);
+      ctx.closePath();
+      ctx.moveTo(x - k, y);
+      ctx.lineTo(x + k, y);
+      ctx.moveTo(x - k * 0.3, y - k * 0.36);
+      ctx.lineTo(x - k * 0.17, y - k * 0.72);
+      ctx.lineTo(x + k * 0.17, y - k * 0.72);
+      ctx.lineTo(x + k * 0.3, y - k * 0.36);
+      strokeGlow(ctx, C.saucer, 2.8, 0.8, 0.3);
+    });
+  }
+
+  Arcade.run({
+    id: "void-drift",
+    title: "Void Drift",
+    tagline: "Rocks, inertia, and nowhere to hide.",
+    accent: "#c9d4ff",
+    width: W,
+    height: H,
+    pixelRatio: PR,
+    bg: "#05030c",
+    touch: "dpad",
+    touchButtons: [{ id: "a", label: "FIRE" }, { id: "b", label: "WARP" }],
+    controls: [["←→", "ROTATE"], ["↑", "THRUST"], ["SPACE", "FIRE"], ["↓ / SHIFT", "HYPERSPACE"]],
+
+    init: function (g) {
+      nebula = makeNebula(g);
+      twinkle = [];
+      for (var i = 0; i < 40; i++) twinkle.push({ x: g.rand(0, W), y: g.rand(0, H), p: g.rand(0, TAU), s: g.rand(1.5, 4) });
+      reset(g, true);
+    },
+    start: function (g) {
+      reset(g, false);
+    },
+    attract: function (g, dt) {
+      step(g, dt);
+    },
+    update: function (g, dt) {
+      step(g, dt);
+    },
+    overUpdate: function (g, dt) {
+      // Keep the rocks drifting behind the game-over card.
+      for (var i = 0; i < rocks.length; i++) {
+        var r = rocks[i];
+        r.x += r.vx * dt; r.y += r.vy * dt; r.a += r.va * dt;
+        wrap(r);
+      }
+      for (i = parts.length - 1; i >= 0; i--) {
+        var p = parts[i];
+        p.life -= dt;
+        if (p.life <= 0) { parts.splice(i, 1); continue; }
+        p.x += p.vx * dt; p.y += p.vy * dt;
+      }
+      for (i = debris.length - 1; i >= 0; i--) {
+        var d = debris[i];
+        d.life -= dt;
+        if (d.life <= 0) { debris.splice(i, 1); continue; }
+        d.x += d.vx * dt; d.y += d.vy * dt; d.a += d.va * dt;
+      }
+    },
+    draw: function (g, ctx) {
+      var i;
+      ctx.fillStyle = C.bg;
+      ctx.fillRect(-16, -16, W + 32, H + 32);
+      ctx.drawImage(nebula, 0, 0, W, H);
+      // Twinkling stars.
+      for (i = 0; i < twinkle.length; i++) {
+        var tw = twinkle[i];
+        var a = 0.5 + 0.5 * Math.sin(g.clock * tw.s + tw.p);
+        ctx.fillStyle = "rgba(220,228,255," + (a * 0.8).toFixed(3) + ")";
+        ctx.fillRect(tw.x, tw.y, 0.67, 0.67);
+      }
+      ctx.lineJoin = "round";
+      ctx.lineCap = "round";
+
+      // Rings.
+      for (i = 0; i < rings.length; i++) {
+        var rg = rings[i], k = rg.t / rg.dur;
+        ctx.beginPath();
+        ctx.arc(rg.x, rg.y, Math.max(0.5, rg.r * (0.2 + 0.8 * Math.sqrt(k))), 0, TAU);
+        ctx.globalAlpha = 1 - k;
+        strokeGlow(ctx, rg.c, 2.4, 0.6, 0.3);
+        ctx.globalAlpha = 1;
+      }
+
+      for (i = 0; i < rocks.length; i++) drawRock(ctx, rocks[i]);
+      if (saucer) drawSaucer(ctx, saucer);
+
+      // Bullets: short glowing streaks.
+      ctx.globalCompositeOperation = "lighter";
+      for (i = 0; i < bullets.length; i++) {
+        var b = bullets[i], bl = Math.hypot(b.vx, b.vy) || 1;
+        ctx.beginPath();
+        ctx.moveTo(b.x, b.y);
+        ctx.lineTo(b.x - (b.vx / bl) * 5, b.y - (b.vy / bl) * 5);
+        ctx.strokeStyle = hexA(C.cyan, 0.35);
+        ctx.lineWidth = 2.6;
+        ctx.stroke();
+        ctx.strokeStyle = "#ffffff";
+        ctx.lineWidth = 0.9;
+        ctx.stroke();
+      }
+      for (i = 0; i < sBullets.length; i++) {
+        var sb = sBullets[i];
+        ctx.fillStyle = hexA(C.violet, 0.45);
+        ctx.beginPath();
+        ctx.arc(sb.x, sb.y, 2.4, 0, TAU);
+        ctx.fill();
+        ctx.fillStyle = "#ffffff";
+        ctx.fillRect(sb.x - 0.6, sb.y - 0.6, 1.2, 1.2);
+      }
+      // Particles.
+      for (i = 0; i < parts.length; i++) {
+        var p = parts[i];
+        ctx.globalAlpha = Math.min(1, (p.life / p.max) * 1.6);
+        ctx.fillStyle = p.c;
+        ctx.fillRect(p.x - 0.5, p.y - 0.5, 1, 1);
+      }
+      ctx.globalAlpha = 1;
+      ctx.globalCompositeOperation = "source-over";
+
+      // Ship debris.
+      for (i = 0; i < debris.length; i++) {
+        var d = debris[i];
+        var dc = Math.cos(d.a) * d.len / 2, ds = Math.sin(d.a) * d.len / 2;
+        ctx.beginPath();
+        ctx.moveTo(d.x - dc, d.y - ds);
+        ctx.lineTo(d.x + dc, d.y + ds);
+        ctx.globalAlpha = Math.min(1, d.life);
+        strokeGlow(ctx, C.ship, 2.6, 0.8, 0.3);
+        ctx.globalAlpha = 1;
+      }
+
+      // Ship.
+      if (ship.alive && ship.hyper <= 0 && g.state !== "over") {
+        var blink = ship.inv > 0 && Math.floor(ship.inv * 10) % 2 === 0;
+        if (!blink) {
+          forWrap(ship.x, ship.y, 9, function (x, y) {
+            drawShipAt(ctx, x, y, ship.a, 1, C.ship, ship.thrust ? ship.flame : 0);
+          });
+        }
+        if (ship.inv > 0) {
+          ctx.beginPath();
+          ctx.arc(ship.x, ship.y, 11, 0, TAU);
+          ctx.globalAlpha = Math.min(1, ship.inv) * 0.6;
+          strokeGlow(ctx, C.cyan, 2.2, 0.5, 0.25);
+          ctx.globalAlpha = 1;
+        }
+      }
+
+      // Popups & banner.
+      for (i = 0; i < popups.length; i++) {
+        var pp = popups[i];
+        g.text(pp.text, pp.x, pp.y - 8 - pp.t * 12, { align: "center", color: C.cyan, alpha: Math.min(1, 2.4 - pp.t * 2) });
+      }
+      if (bannerT > 0 && g.state === "play") {
+        var ba = Math.min(1, bannerT * 2, (2.2 - bannerT) * 4);
+        g.text(banner, W / 2, H / 2 - 30, { align: "center", scale: 2, color: "#ffffff", shadow: C.violet, alpha: ba });
+      }
+      if (!ship.alive && lives > 0 && g.state === "play" && deadT < 0.6) {
+        if (Math.floor(g.clock * 3) % 2 === 0) g.text("READY", W / 2, H / 2 - 30, { align: "center", color: C.cyan });
+      }
+
+      // HUD.
+      g.text(pad(g.score, 6), 6, 5, { color: C.hud, scale: 2 });
+      for (i = 0; i < Math.min(lives, 8); i++) drawShipAt(ctx, 10 + i * 10, 28, -Math.PI / 2, 0.75, C.white, 0);
+      g.text("HI " + pad(Math.max(g.best, g.score), 6), W / 2, 6, { align: "center", color: C.dim });
+      g.text(demo ? "DEMO" : "WAVE " + wave, W - 6, 6, { align: "right", color: C.violet });
+    },
+  });
+})();
+</script>
+</body>
+</html>

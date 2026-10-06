@@ -1,0 +1,717 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover,user-scalable=no">
+<title>Lunar Drop</title>
+</head>
+<body>
+<script src="../_shared/arcade.js"></script>
+<script>
+(function () {
+  "use strict";
+
+  // ------------------------------------------------------------ constants
+  var W = 320, H = 180, PR = 3;
+  var SEG = 4, NSEG = W / SEG;          // terrain resolution (wraps horizontally)
+  var THRUST = 36, ROT = 2.7, MAXANG = 1.75;
+  var BURN = 62;                        // fuel units per second of thrust
+  var SAFE_VY = 16, SAFE_VX = 9, SAFE_ANG = 0.21;
+  var TAU = Math.PI * 2;
+  var C = {
+    space: "#05060a", deep: "#1b1f2b", rock: "#4a5468", rim: "#a7b4c8", gold: "#ffe066", blue: "#5ab9ff", hot: "#ff6b3d",
+    hud: "#d6deea", dim: "#7d889c", ok: "#9ff0b8",
+  };
+  var FEET = [[-6, 9], [6, 9]];
+  var HULL = [[-4, 5], [4, 5], [-4, 1], [4, 1], [-3, -4], [3, -4], [0, -6]];
+
+  // ------------------------------------------------------------ helpers
+  function clamp(v, a, b) { return v < a ? a : v > b ? b : v; }
+  function rgb(hex) { var n = parseInt(hex.slice(1), 16); return [n >> 16, (n >> 8) & 255, n & 255]; }
+  function hexA(hex, a) { var c = rgb(hex); return "rgba(" + c[0] + "," + c[1] + "," + c[2] + "," + a + ")"; }
+  function canvas(w, h) { var c = document.createElement("canvas"); c.width = w; c.height = h; return c; }
+  function pad(n, d) { var s = String(Math.max(0, Math.floor(n))); while (s.length < d) s = "0" + s; return s; }
+  function wrapX(x) { return ((x % W) + W) % W; }
+  function makeGlow(color, r, a) {
+    var c = canvas(r * 2, r * 2), x = c.getContext("2d");
+    var gr = x.createRadialGradient(r, r, 0, r, r, r);
+    gr.addColorStop(0, hexA(color, a));
+    gr.addColorStop(0.4, hexA(color, a * 0.4));
+    gr.addColorStop(1, hexA(color, 0));
+    x.fillStyle = gr;
+    x.fillRect(0, 0, r * 2, r * 2);
+    return c;
+  }
+
+  // ------------------------------------------------------------ backdrop
+  function makeSky(g) {
+    var c = canvas(W * PR, H * PR), x = c.getContext("2d");
+    x.scale(PR, PR);
+    var gr = x.createLinearGradient(0, 0, 0, H);
+    gr.addColorStop(0, "#05060a");
+    gr.addColorStop(0.6, "#0a0c14");
+    gr.addColorStop(1, "#1b1f2b");
+    x.fillStyle = gr;
+    x.fillRect(0, 0, W, H);
+    // Milky band.
+    for (var i = 0; i < 6; i++) {
+      var bx = 40 + i * 50, by = 20 + i * 14;
+      var bg = x.createRadialGradient(bx, by, 0, bx, by, 60);
+      bg.addColorStop(0, "rgba(90,110,170,0.07)");
+      bg.addColorStop(1, "rgba(90,110,170,0)");
+      x.fillStyle = bg;
+      x.fillRect(0, 0, W, H);
+    }
+    for (var s = 0; s < 220; s++) {
+      var b = g.rand();
+      x.fillStyle = b > 0.94 ? "#ffffff" : b > 0.6 ? "rgba(214,222,234,0.8)" : "rgba(167,180,200,0.5)";
+      var sz = b > 0.97 ? 1 : b > 0.7 ? 0.67 : 0.34;
+      x.fillRect(g.rand(0, W), g.rand(0, H * 0.75), sz, sz);
+    }
+    // The Earth.
+    var ex = 252, ey = 34, er = 15;
+    var atm = x.createRadialGradient(ex, ey, er * 0.9, ex, ey, er * 1.9);
+    atm.addColorStop(0, "rgba(90,185,255,0.35)");
+    atm.addColorStop(1, "rgba(90,185,255,0)");
+    x.fillStyle = atm;
+    x.fillRect(ex - er * 2, ey - er * 2, er * 4, er * 4);
+    x.save();
+    x.beginPath();
+    x.arc(ex, ey, er, 0, TAU);
+    x.clip();
+    x.fillStyle = "#1d5fb8";
+    x.fillRect(ex - er, ey - er, er * 2, er * 2);
+    var land = [[-6, -8, 7, 5], [4, -2, 6, 8], [-9, 4, 5, 4], [7, 9, 4, 3], [-2, 8, 4, 3]];
+    land.forEach(function (l) {
+      x.fillStyle = "#4f9a4a";
+      x.beginPath();
+      x.ellipse(ex + l[0], ey + l[1], l[2], l[3], 0.4, 0, TAU);
+      x.fill();
+      x.fillStyle = "#a8925a";
+      x.beginPath();
+      x.ellipse(ex + l[0] + 1, ey + l[1] + 0.5, l[2] * 0.45, l[3] * 0.4, 0.4, 0, TAU);
+      x.fill();
+    });
+    x.strokeStyle = "rgba(255,255,255,0.85)";
+    x.lineWidth = 1.3;
+    [[-12, -4, 7], [-3, 3, 9], [2, -10, 6], [-8, 11, 6]].forEach(function (cl) {
+      x.beginPath();
+      x.moveTo(ex + cl[0], ey + cl[1]);
+      x.quadraticCurveTo(ex + cl[0] + cl[2] / 2, ey + cl[1] - 1.5, ex + cl[0] + cl[2], ey + cl[1]);
+      x.stroke();
+    });
+    // Night side.
+    var sh = x.createLinearGradient(ex - er, ey - er, ex + er, ey + er);
+    sh.addColorStop(0, "rgba(0,0,0,0)");
+    sh.addColorStop(0.55, "rgba(0,0,0,0.05)");
+    sh.addColorStop(0.8, "rgba(2,4,12,0.75)");
+    sh.addColorStop(1, "rgba(2,4,12,0.95)");
+    x.fillStyle = sh;
+    x.fillRect(ex - er, ey - er, er * 2, er * 2);
+    x.restore();
+    return c;
+  }
+
+  function genTerrain(g, level) {
+    var hts = new Float32Array(NSEG + 1);
+    var rough = Math.min(1, 0.45 + level * 0.07);
+    var waves = [[1, 18], [2, 14], [3, 10], [5, 7], [8, 5], [13, 3]];
+    var ph = waves.map(function () { return g.rand(0, TAU); });
+    for (var i = 0; i <= NSEG; i++) {
+      var x = i * SEG, h = 140;
+      for (var k = 0; k < waves.length; k++) h += Math.sin((x / W) * TAU * waves[k][0] + ph[k]) * waves[k][1] * rough;
+      hts[i] = h;
+    }
+    for (i = 1; i < NSEG; i++) hts[i] += g.rand(-2.5, 2.5) * rough;
+    hts[NSEG] = hts[0];
+    // Pads: [segments wide, multiplier].
+    var specs = level < 2 ? [[8, 1], [5, 2], [3, 5]] : level < 5 ? [[6, 1], [4, 3], [3, 5]] : [[5, 2], [4, 3], [3, 5]];
+    var pads = [];
+    for (var p = 0; p < specs.length; p++) {
+      var w = specs[p][0], tries = 0, i0;
+      do {
+        i0 = g.randInt(1, NSEG - w - 2);
+        tries++;
+      } while (tries < 60 && pads.some(function (q) { return i0 < q.i1 + 6 && i0 + w > q.i0 - 6; }));
+      var y = 0;
+      for (i = i0; i <= i0 + w; i++) y = Math.max(y, hts[i]);
+      y = clamp(Math.round(y - 2), 104, 170);
+      for (i = i0; i <= i0 + w; i++) hts[i] = y;
+      pads.push({ i0: i0, i1: i0 + w, x0: i0 * SEG, x1: (i0 + w) * SEG, y: y, mult: specs[p][1] });
+    }
+    for (i = 0; i <= NSEG; i++) hts[i] = clamp(hts[i], 92, 174);
+    hts[NSEG] = hts[0];
+    return { hts: hts, pads: pads };
+  }
+
+  function groundAt(x) {
+    x = wrapX(x);
+    var i = Math.floor(x / SEG), f = (x - i * SEG) / SEG;
+    var a = terrain.hts[i], b = terrain.hts[Math.min(NSEG, i + 1)];
+    return a + (b - a) * f;
+  }
+
+  function renderTerrain(g) {
+    var c = canvas(W * PR, H * PR), x = c.getContext("2d");
+    x.scale(PR, PR);
+    // Distant ridge.
+    x.fillStyle = "#151924";
+    x.beginPath();
+    x.moveTo(0, H);
+    for (var i = 0; i <= 80; i++) {
+      var rx = i * 4;
+      x.lineTo(rx, 104 + Math.sin(rx * 0.031 + 1) * 9 + Math.sin(rx * 0.093) * 4);
+    }
+    x.lineTo(W, H);
+    x.fill();
+    // Ground body.
+    x.beginPath();
+    x.moveTo(0, H);
+    for (i = 0; i <= NSEG; i++) x.lineTo(i * SEG, terrain.hts[i]);
+    x.lineTo(W, H);
+    x.closePath();
+    var gr = x.createLinearGradient(0, 95, 0, H);
+    gr.addColorStop(0, "#6d7891");
+    gr.addColorStop(0.3, "#4a5468");
+    gr.addColorStop(1, "#22273a");
+    x.fillStyle = gr;
+    x.fill();
+    x.save();
+    x.clip();
+    // Craters.
+    for (var k = 0; k < 26; k++) {
+      var cx = g.rand(0, W), top = groundAt(cx), cy = g.rand(top + 6, H + 4), rr = g.rand(2, 7);
+      x.fillStyle = "rgba(20,24,36,0.5)";
+      x.beginPath();
+      x.ellipse(cx, cy, rr, rr * 0.45, 0, 0, TAU);
+      x.fill();
+      x.strokeStyle = "rgba(190,200,220,0.35)";
+      x.lineWidth = 0.6;
+      x.beginPath();
+      x.ellipse(cx, cy + 0.4, rr, rr * 0.45, 0, 0.1, Math.PI - 0.1);
+      x.stroke();
+    }
+    // Grit.
+    for (k = 0; k < 900; k++) {
+      var gx = g.rand(0, W), gy = g.rand(groundAt(gx) + 1, H);
+      x.fillStyle = g.chance(0.5) ? "rgba(167,180,200,0.18)" : "rgba(10,12,20,0.25)";
+      x.fillRect(gx, gy, 0.67, 0.67);
+    }
+    x.restore();
+    // Sunlit rim.
+    x.strokeStyle = C.rim;
+    x.lineWidth = 0.9;
+    x.beginPath();
+    for (i = 0; i <= NSEG; i++) {
+      if (i) x.lineTo(i * SEG, terrain.hts[i]);
+      else x.moveTo(0, terrain.hts[0]);
+    }
+    x.stroke();
+    // Pad bases + labels.
+    terrain.pads.forEach(function (p) {
+      x.fillStyle = "#2a3042";
+      x.fillRect(p.x0 + 1, p.y + 1, p.x1 - p.x0 - 2, 4);
+      x.fillStyle = "#8d98ad";
+      x.fillRect(p.x0, p.y, p.x1 - p.x0, 1.2);
+      for (var sx = p.x0 + 2; sx < p.x1 - 1; sx += 4) {
+        x.fillStyle = "#3a4256";
+        x.fillRect(sx, p.y + 1.2, 1, 3);
+      }
+    });
+    return c;
+  }
+
+  // ------------------------------------------------------------ state
+  var sky, terrainImg, terrain, glowFlame, glowGold, glowRed;
+  var lander, dust, debris, popups, level, landings, fuel, demo, phase, phaseT, fade, thrustSnd, warnT, ai, perfectStreak;
+
+  function newLander(g) {
+    var dir = g.chance(0.5) ? 1 : -1;
+    return {
+      x: g.rand(30, W - 30), y: 22, vx: dir * g.rand(8, 14 + Math.min(14, level * 2)), vy: g.rand(0, 4),
+      a: 0, va: 0, thrust: false, alive: true, rcs: 0, flicker: 0,
+    };
+  }
+
+  function newRound(g) {
+    terrain = genTerrain(g, level);
+    terrainImg = renderTerrain(g);
+    lander = newLander(g);
+    dust.length = 0;
+    debris.length = 0;
+    phase = "fly";
+    phaseT = 0;
+    ai = { pad: null };
+  }
+
+  function reset(g, isDemo) {
+    demo = isDemo;
+    level = 0;
+    landings = 0;
+    perfectStreak = 0;
+    fuel = 2000;
+    dust = [];
+    debris = [];
+    popups = [];
+    fade = 1;
+    thrustSnd = 0;
+    warnT = 0;
+    newRound(g);
+  }
+
+  function gravity() { return 13 + Math.min(7, level * 0.6); }
+
+  function toWorld(px, py) {
+    var c = Math.cos(lander.a), s = Math.sin(lander.a);
+    return [lander.x + px * c - py * s, lander.y + px * s + py * c];
+  }
+
+  function padAt(x) {
+    x = wrapX(x);
+    for (var i = 0; i < terrain.pads.length; i++) {
+      var p = terrain.pads[i];
+      if (x >= p.x0 && x <= p.x1) return p;
+    }
+    return null;
+  }
+  function footOnPad(ft, p) {
+    var fx = wrapX(ft[0]);
+    return fx >= p.x0 - 1 && fx <= p.x1 + 1 && Math.abs(groundAt(fx) - p.y) < 1.5;
+  }
+
+  // ------------------------------------------------------------ outcomes
+  function land(g, p) {
+    phase = "landed";
+    phaseT = 0;
+    lander.vx = lander.vy = 0;
+    lander.a = 0;
+    lander.y = p.y - 9;
+    var perfect = Math.abs(lander.lastVy) < 7 && Math.abs(lander.lastA) < 0.07;
+    perfectStreak = perfect ? perfectStreak + 1 : 0;
+    var pts = 100 * p.mult * (perfect ? 2 : 1);
+    var refuel = 60 * p.mult + (perfect ? 80 : 0);
+    landings++;
+    if (!demo) {
+      g.addScore(pts);
+      fuel += refuel;
+      [523, 659, 784, 1047, 1319].forEach(function (f, i) { g.tone({ freq: f, dur: 0.14, vol: 0.3, type: "triangle", delay: i * 0.08 }); });
+      if (perfect) g.flash("#ffffff", 0.25, 0.3);
+    }
+    g.burst(lander.x, p.y, { n: 30, colors: [C.gold, "#ffffff", C.blue], speed: 80, life: 0.9, angle: -Math.PI / 2, spread: 2.6 });
+    popups.push({ text: perfect ? "PERFECT LANDING!" : "TOUCHDOWN!", sub: "×" + p.mult + "  +" + pts + "   FUEL +" + refuel, t: 0, color: perfect ? C.gold : C.ok });
+    level++;
+  }
+
+  function crash(g, why) {
+    if (phase !== "fly") return;
+    phase = "crashed";
+    phaseT = 0;
+    lander.alive = false;
+    perfectStreak = 0;
+    var pen = Math.min(fuel, 150);
+    if (!demo) {
+      fuel -= pen;
+      g.flash(C.hot, 0.3, 0.4);
+      g.noise({ dur: 1.0, vol: 0.7, filter: 1500, to: 60 });
+      g.tone({ freq: 160, to: 40, dur: 0.9, vol: 0.35, type: "sawtooth" });
+    }
+    g.shake(7, 0.5);
+    g.burst(lander.x, lander.y, { n: 50, colors: [C.hot, C.gold, "#ffffff", C.rim], speed: 120, life: 1.1, gravity: 60 });
+    // Lander breaks into tumbling pieces.
+    var parts = [[-4, 2, 8, 4, C.gold], [-3, -4, 6, 4, "#d8dde8"], [-7, 6, 3, 1, C.rim], [4, 6, 3, 1, C.rim], [-1, 5, 2, 2, "#8d98ad"]];
+    parts.forEach(function (p) {
+      var wpt = toWorld(p[0] + p[2] / 2, p[1] + p[3] / 2);
+      debris.push({ x: wpt[0], y: wpt[1], vx: lander.vx * 0.3 + g.rand(-40, 40), vy: -g.rand(20, 60), a: lander.a, va: g.rand(-8, 8), w: p[2], h: p[3], c: p[4], rest: false });
+    });
+    popups.push({ text: why, sub: demo || pen <= 0 ? "" : "-" + Math.round(pen) + " FUEL", t: 0, color: C.hot });
+  }
+
+  // ------------------------------------------------------------ control
+  function aiControl(g, dt) {
+    // Pick the most valuable reachable pad, hover over it, descend gently.
+    if (!ai.pad) {
+      var best = null, bs = -1e9;
+      terrain.pads.forEach(function (p) {
+        var cx = (p.x0 + p.x1) / 2;
+        var dx = Math.abs(cx - lander.x);
+        var s = p.mult * 30 - dx * 0.5 + (p.x1 - p.x0) * 2;
+        if (s > bs) { bs = s; best = p; }
+      });
+      ai.pad = best;
+    }
+    var p = ai.pad, G = gravity();
+    var tx = (p.x0 + p.x1) / 2;
+    var dx = tx - lander.x;
+    var h = p.y - (lander.y + 9);
+    var vxd = clamp(dx * 0.6, -34, 34);
+    var axd = clamp((vxd - lander.vx) * 1.6, -20, 20);
+    var aligned = Math.abs(dx) < 6 && Math.abs(lander.vx) < 4;
+    var clearance = 1e9;
+    for (var sx = -8; sx <= 8; sx += 4) clearance = Math.min(clearance, groundAt(lander.x + sx + lander.vx * 0.6) - (lander.y + 9));
+    var vyd = aligned ? clamp(h * 0.32, 4, 26) : clearance < 22 ? -8 : clamp((h - 30) * 0.3, -8, 20);
+    var ayd = (vyd - lander.vy) * 2.4;
+    var up = G - ayd;
+    var ad = clamp(Math.atan2(axd, Math.max(4, up)), -0.55, 0.55);
+    if (h < 10) ad = clamp(ad, -0.08, 0.08);
+    var da = ad - lander.a;
+    lander.a += clamp(da, -ROT * dt, ROT * dt);
+    lander.thrust = up > G * 0.55 && Math.abs(da) < 0.6 && fuel > 0;
+  }
+
+  function updateFx(dt) {
+    var i;
+    for (i = dust.length - 1; i >= 0; i--) {
+      var d = dust[i];
+      d.life -= dt;
+      if (d.life <= 0) { dust.splice(i, 1); continue; }
+      d.vy += 20 * dt;
+      d.vx *= Math.exp(-2 * dt);
+      d.x += d.vx * dt;
+      d.y += d.vy * dt;
+      if (d.y > groundAt(d.x)) { d.y = groundAt(d.x); d.vy *= -0.2; }
+    }
+    for (i = 0; i < debris.length; i++) {
+      var db = debris[i];
+      if (db.rest) continue;
+      db.vy += gravity() * 2.2 * dt;
+      db.x += db.vx * dt;
+      db.y += db.vy * dt;
+      db.a += db.va * dt;
+      var gy = groundAt(db.x);
+      if (db.y > gy - 1) {
+        db.y = gy - 1;
+        db.vy *= -0.35;
+        db.vx *= 0.6;
+        db.va *= 0.5;
+        if (Math.abs(db.vy) < 6) db.rest = true;
+      }
+      db.x = wrapX(db.x);
+    }
+
+  }
+
+  function step(g, dt) {
+    var i;
+    fade = Math.max(0, fade - dt * 2.5);
+    for (i = popups.length - 1; i >= 0; i--) { popups[i].t += dt; if (popups[i].t > 2.6) popups.splice(i, 1); }
+    updateFx(dt);
+
+    if (phase === "landed" || phase === "crashed") {
+      phaseT += dt;
+      if (phaseT > 2.6) {
+        if (!demo && fuel <= 0) {
+          g.gameOver({ message: "OUT OF FUEL", sub: landings + " LANDING" + (landings === 1 ? "" : "S") });
+          phase = "over";
+          return;
+        }
+        if (demo && phase === "crashed" && level > 6) level = 0;
+        fade = 1;
+        newRound(g);
+      }
+      return;
+    }
+    if (phase !== "fly") return;
+    phaseT += dt;
+
+    // Control.
+    var wasThrust = lander.thrust;
+    if (demo) aiControl(g, dt);
+    else {
+      var inp = g.input;
+      var rx = clamp(inp.x, -1, 1);
+      lander.va = g.approach(lander.va, rx * ROT, 32 * dt);
+      lander.a += lander.va * dt;
+      lander.thrust = (inp.up || inp.a) && fuel > 0;
+      if (Math.abs(rx) > 0.2) lander.rcs += dt;
+      else lander.rcs = 0;
+    }
+    lander.a = clamp(lander.a, -MAXANG, MAXANG);
+
+    // Physics.
+    var G = gravity();
+    if (lander.thrust) {
+      lander.vx += Math.sin(lander.a) * THRUST * dt;
+      lander.vy -= Math.cos(lander.a) * THRUST * dt;
+      if (!demo) fuel = Math.max(0, fuel - BURN * dt);
+      lander.flicker += dt;
+      // Exhaust + dust kicked off the surface.
+      var nz = toWorld(0, 7);
+      if (g.chance(0.7)) {
+        var ea = lander.a + Math.PI / 2 + g.rand(-0.25, 0.25), es = g.rand(40, 70);
+        dust.push({ x: nz[0], y: nz[1], vx: Math.cos(ea) * es + lander.vx, vy: Math.sin(ea) * es + lander.vy, life: 0.35, max: 0.35, c: g.chance(0.5) ? C.gold : "#ffffff", hot: true });
+      }
+      var below = groundAt(nz[0]) - nz[1];
+      if (below < 34 && below > 0 && dust.length < 220) {
+        var k = 1 - below / 34;
+        for (var q = 0; q < 2; q++) {
+          if (!g.chance(k)) continue;
+          var dir = g.chance(0.5) ? 1 : -1;
+          dust.push({ x: nz[0] + g.rand(-3, 3), y: groundAt(nz[0]) - 0.5, vx: dir * g.rand(25, 70) * k, vy: -g.rand(5, 22) * k, life: g.rand(0.5, 1.1), max: 1.1, c: g.chance(0.5) ? C.rim : "#8d98ad", hot: false });
+        }
+      }
+      if (!demo) {
+        thrustSnd -= dt;
+        if (thrustSnd <= 0) { thrustSnd = 0.07; g.noise({ dur: 0.11, vol: 0.22, filter: 520, to: 300 }); }
+      }
+    }
+    if (!demo && !wasThrust && lander.thrust) g.noise({ dur: 0.08, vol: 0.15, filter: 2500 });
+    if (lander.rcs > 0 && lander.rcs < 0.05 && !demo) g.noise({ dur: 0.05, vol: 0.08, filter: 6000 });
+    if (lander.rcs > 0 && g.chance(0.4)) {
+      var side = lander.va > 0 ? -1 : 1, rp = toWorld(side * 4, -3);
+      dust.push({ x: rp[0], y: rp[1], vx: side * 30 * Math.cos(lander.a), vy: side * 30 * Math.sin(lander.a), life: 0.2, max: 0.2, c: "#ffffff", hot: true });
+    }
+    lander.vy += G * dt;
+    lander.x = wrapX(lander.x + lander.vx * dt);
+    lander.y += lander.vy * dt;
+    if (lander.y < 8) { lander.y = 8; lander.vy = Math.max(0, lander.vy); }
+
+    // Warnings.
+    var alt = groundAt(lander.x) - (lander.y + 9);
+    if (!demo) {
+      warnT -= dt;
+      if (warnT <= 0 && alt < 45 && lander.vy > SAFE_VY) { warnT = 0.22; g.tone({ freq: 1320, dur: 0.06, vol: 0.18 }); }
+      else if (warnT <= 0 && fuel > 0 && fuel < 250) { warnT = 0.6; g.tone({ freq: 660, dur: 0.08, vol: 0.15, type: "triangle" }); }
+    }
+
+    // Contact.
+    lander.lastVy = lander.vy;
+    lander.lastA = lander.a;
+    var fl = toWorld(FEET[0][0], FEET[0][1]), fr = toWorld(FEET[1][0], FEET[1][1]);
+    var hitL = fl[1] >= groundAt(fl[0]), hitR = fr[1] >= groundAt(fr[0]);
+    var hullHit = false;
+    for (i = 0; i < HULL.length; i++) {
+      var hp = toWorld(HULL[i][0], HULL[i][1]);
+      if (hp[1] >= groundAt(hp[0])) hullHit = true;
+    }
+    if (hullHit) { crash(g, "CRASHED!"); return; }
+    if (hitL || hitR) {
+      // Every foot that touched must be on the pad deck, and the lander's
+      // centre must be over the pad (a foot may hang over the edge).
+      var pd = padAt(lander.x);
+      var onDeck = !!pd;
+      if (pd && hitL && !footOnPad(fl, pd)) onDeck = false;
+      if (pd && hitR && !footOnPad(fr, pd)) onDeck = false;
+      var fast = lander.vy > SAFE_VY || Math.abs(lander.vx) > SAFE_VX;
+      if (!onDeck) crash(g, "MISSED THE PAD");
+      else if (fast) crash(g, "TOO FAST!");
+      else if (Math.abs(lander.a) > SAFE_ANG) crash(g, "TIPPED OVER!");
+      else land(g, pd);
+    }
+  }
+
+  // ------------------------------------------------------------ drawing
+  function drawLander(ctx, g, x, y, a, thrust, flick) {
+    ctx.save();
+    ctx.translate(x, y);
+    ctx.rotate(a);
+    if (thrust) {
+      var len = 7 + Math.sin(flick * 70) * 1.5 + Math.random() * 2.5;
+      ctx.globalCompositeOperation = "lighter";
+      ctx.drawImage(glowFlame, -9, 4, 18, 18);
+      var fg = ctx.createLinearGradient(0, 6, 0, 7 + len);
+      fg.addColorStop(0, "#ffffff");
+      fg.addColorStop(0.35, C.gold);
+      fg.addColorStop(1, "rgba(255,107,61,0)");
+      ctx.fillStyle = fg;
+      ctx.beginPath();
+      ctx.moveTo(-2.2, 6.5);
+      ctx.quadraticCurveTo(0, 7 + len * 1.15, 2.2, 6.5);
+      ctx.fill();
+      ctx.globalCompositeOperation = "source-over";
+    }
+    // Legs.
+    ctx.strokeStyle = "#b9c3d6";
+    ctx.lineWidth = 0.8;
+    ctx.beginPath();
+    ctx.moveTo(-3.5, 4); ctx.lineTo(-6, 9);
+    ctx.moveTo(3.5, 4); ctx.lineTo(6, 9);
+    ctx.moveTo(-4, 2); ctx.lineTo(-6, 9);
+    ctx.moveTo(4, 2); ctx.lineTo(6, 9);
+    ctx.stroke();
+    ctx.fillStyle = "#d6deea";
+    ctx.fillRect(-7.5, 8.6, 3, 0.9);
+    ctx.fillRect(4.5, 8.6, 3, 0.9);
+    // Nozzle.
+    ctx.fillStyle = "#5c6478";
+    ctx.beginPath();
+    ctx.moveTo(-1.2, 5); ctx.lineTo(1.2, 5); ctx.lineTo(2, 7); ctx.lineTo(-2, 7);
+    ctx.fill();
+    // Descent stage: gold foil.
+    var gg = ctx.createLinearGradient(-4.5, 0, 4.5, 0);
+    gg.addColorStop(0, "#b8860b");
+    gg.addColorStop(0.35, "#ffe066");
+    gg.addColorStop(0.55, "#fff2b3");
+    gg.addColorStop(1, "#a8740c");
+    ctx.fillStyle = gg;
+    ctx.beginPath();
+    ctx.moveTo(-4.5, 1); ctx.lineTo(4.5, 1); ctx.lineTo(4, 5); ctx.lineTo(-4, 5);
+    ctx.fill();
+    ctx.strokeStyle = "rgba(120,80,10,0.8)";
+    ctx.lineWidth = 0.35;
+    ctx.beginPath();
+    ctx.moveTo(-1.5, 1); ctx.lineTo(-1.5, 5);
+    ctx.moveTo(1.5, 1); ctx.lineTo(1.5, 5);
+    ctx.stroke();
+    // Ascent stage.
+    var ag = ctx.createLinearGradient(-3.5, 0, 3.5, 0);
+    ag.addColorStop(0, "#8d98ad");
+    ag.addColorStop(0.4, "#eef2f8");
+    ag.addColorStop(1, "#7d889c");
+    ctx.fillStyle = ag;
+    ctx.beginPath();
+    ctx.moveTo(-3.5, 1); ctx.lineTo(-3, -3.5); ctx.lineTo(-1, -4.5); ctx.lineTo(1, -4.5); ctx.lineTo(3, -3.5); ctx.lineTo(3.5, 1);
+    ctx.fill();
+    ctx.fillStyle = "#1b2a44";
+    ctx.fillRect(-1.6, -3, 2.2, 1.6);
+    ctx.fillStyle = C.blue;
+    ctx.fillRect(-1.4, -2.8, 0.8, 0.6);
+    ctx.strokeStyle = "#d6deea";
+    ctx.lineWidth = 0.4;
+    ctx.beginPath();
+    ctx.moveTo(1.5, -4.4); ctx.lineTo(2.4, -6.5);
+    ctx.stroke();
+    ctx.restore();
+  }
+
+  function drawPads(ctx, g) {
+    for (var i = 0; i < terrain.pads.length; i++) {
+      var p = terrain.pads[i];
+      var on = Math.floor(g.clock * 3 + i) % 2 === 0;
+      var col = p.mult >= 5 ? C.hot : p.mult >= 2 ? C.gold : C.blue;
+      if (on) {
+        ctx.globalCompositeOperation = "lighter";
+        ctx.drawImage(p.mult >= 5 ? glowRed : glowGold, p.x0 - 6, p.y - 7, 12, 12);
+        ctx.drawImage(p.mult >= 5 ? glowRed : glowGold, p.x1 - 6, p.y - 7, 12, 12);
+        ctx.globalCompositeOperation = "source-over";
+      }
+      ctx.fillStyle = on ? "#ffffff" : col;
+      ctx.fillRect(p.x0, p.y - 1.4, 1.2, 1.2);
+      ctx.fillRect(p.x1 - 1.2, p.y - 1.4, 1.2, 1.2);
+      var label = "×" + p.mult;
+      var tw = g.textWidth(label);
+      ctx.fillStyle = "rgba(5,6,10,0.65)";
+      ctx.fillRect((p.x0 + p.x1) / 2 - tw / 2 - 2, p.y + 4, tw + 4, 9);
+      g.text(label, (p.x0 + p.x1) / 2, p.y + 5, { align: "center", color: col });
+    }
+  }
+
+  function telemetry(g, label, value, x, y, warn) {
+    g.text(label, x, y, { color: C.dim });
+    g.text(value, x + 42, y, { color: warn === 2 ? C.hot : warn === 1 ? C.gold : C.hud, align: "right" });
+  }
+
+  Arcade.run({
+    id: "lunar-drop",
+    title: "Lunar Drop",
+    tagline: "Gently does it.",
+    accent: "#a7b4c8",
+    width: W,
+    height: H,
+    pixelRatio: PR,
+    bg: "#05060a",
+    touch: "dpad",
+    touchButtons: [{ id: "a", label: "THRUST" }],
+    controls: [["←→", "ROTATE"], ["↑ / SPACE", "THRUST"], ["LAND SOFT + LEVEL", "ON A PAD"]],
+
+    init: function (g) {
+      sky = makeSky(g);
+      glowFlame = makeGlow(C.gold, 24, 0.55);
+      glowGold = makeGlow(C.gold, 16, 0.6);
+      glowRed = makeGlow(C.hot, 16, 0.6);
+      reset(g, true);
+      fade = 0;
+    },
+    start: function (g) {
+      reset(g, false);
+    },
+    attract: function (g, dt) {
+      step(g, dt);
+    },
+    update: function (g, dt) {
+      step(g, dt);
+    },
+    overUpdate: function (g, dt) {
+      for (var i = popups.length - 1; i >= 0; i--) { popups[i].t += dt; if (popups[i].t > 2.6) popups.splice(i, 1); }
+      updateFx(dt);
+    },
+    draw: function (g, ctx) {
+      var i;
+      ctx.fillStyle = C.space;
+      ctx.fillRect(-16, -16, W + 32, H + 32);
+      ctx.drawImage(sky, 0, 0, W, H);
+      ctx.drawImage(terrainImg, 0, 0, W, H);
+      drawPads(ctx, g);
+
+      // Debris and dust.
+      for (i = 0; i < debris.length; i++) {
+        var db = debris[i];
+        ctx.save();
+        ctx.translate(db.x, db.y);
+        ctx.rotate(db.a);
+        ctx.fillStyle = db.c;
+        ctx.fillRect(-db.w / 2, -db.h / 2, db.w, db.h);
+        ctx.restore();
+      }
+      for (i = 0; i < dust.length; i++) {
+        var d = dust[i];
+        ctx.globalAlpha = clamp(d.life / d.max, 0, 1) * (d.hot ? 1 : 0.8);
+        ctx.fillStyle = d.c;
+        var s = d.hot ? 0.8 : 0.67;
+        ctx.fillRect(d.x - s / 2, d.y - s / 2, s, s);
+      }
+      ctx.globalAlpha = 1;
+
+      // Lander (drawn twice near the wrap seam).
+      if (lander.alive && g.state !== "over") {
+        drawLander(ctx, g, lander.x, lander.y, lander.a, lander.thrust && phase === "fly", lander.flicker);
+        if (lander.x < 10) drawLander(ctx, g, lander.x + W, lander.y, lander.a, lander.thrust && phase === "fly", lander.flicker);
+        if (lander.x > W - 10) drawLander(ctx, g, lander.x - W, lander.y, lander.a, lander.thrust && phase === "fly", lander.flicker);
+      }
+
+      // Popups.
+      for (i = 0; i < popups.length; i++) {
+        var p = popups[i];
+        if (g.state === "title") continue;
+        var a = Math.min(1, p.t * 5, (2.6 - p.t) * 3);
+        var yy = 62 - Math.round((1 - Math.min(1, p.t * 4)) * 6);
+        g.text(p.text, W / 2, yy, { align: "center", scale: 2, color: p.color, shadow: C.space, alpha: a });
+        if (p.sub) g.text(p.sub, W / 2, yy + 19, { align: "center", color: C.hud, shadow: C.space, alpha: a });
+      }
+
+      // HUD.
+      g.text("SCORE " + pad(g.score, 5), 4, 3, { color: C.hud });
+      g.text(demo ? "DEMO" : "LANDINGS " + landings, W - 4, 3, { align: "right", color: C.dim });
+      var fw = 70, fx = W / 2 - fw / 2 + 12, fy = 4;
+      var lowFuel = fuel < 250;
+      g.text("FUEL", fx - 28, 3, { color: lowFuel && Math.floor(g.clock * 4) % 2 ? C.hot : C.dim });
+      ctx.fillStyle = "rgba(167,180,200,0.25)";
+      ctx.fillRect(fx, fy, fw, 5);
+      var ff = clamp(fuel / 2000, 0, 1);
+      ctx.fillStyle = lowFuel ? C.hot : fuel < 600 ? C.gold : C.blue;
+      ctx.fillRect(fx, fy, fw * ff, 5);
+      ctx.fillStyle = "rgba(255,255,255,0.45)";
+      ctx.fillRect(fx, fy, fw * ff, 1);
+      if (fuel > 2000) { ctx.fillStyle = C.ok; ctx.fillRect(fx + fw + 2, fy, 2, 5); }
+
+      if (phase === "fly" && g.state !== "title") {
+        var alt = Math.max(0, groundAt(lander.x) - (lander.y + 9));
+        var vyBad = lander.vy > SAFE_VY ? 2 : lander.vy > SAFE_VY * 0.7 ? 1 : 0;
+        var vxBad = Math.abs(lander.vx) > SAFE_VX ? 2 : Math.abs(lander.vx) > SAFE_VX * 0.7 ? 1 : 0;
+        var deg = Math.round((lander.a * 180) / Math.PI);
+        var angBad = Math.abs(lander.a) > SAFE_ANG ? 2 : Math.abs(lander.a) > SAFE_ANG * 0.6 ? 1 : 0;
+        telemetry(g, "ALT", String(Math.round(alt)), 4, 15, 0);
+        telemetry(g, "V", (lander.vy >= 0 ? "↓" : "↑") + Math.abs(Math.round(lander.vy)), 4, 24, vyBad);
+        telemetry(g, "H", (lander.vx >= 0 ? "→" : "←") + Math.abs(Math.round(lander.vx)), 4, 33, vxBad);
+        telemetry(g, "ANG", deg + "", 4, 42, angBad);
+      }
+
+      if (fade > 0) {
+        ctx.fillStyle = "rgba(5,6,10," + fade.toFixed(3) + ")";
+        ctx.fillRect(0, 0, W, H);
+      }
+    },
+  });
+})();
+</script>
+</body>
+</html>

@@ -1,0 +1,1071 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover,user-scalable=no">
+<title>Neon Dash</title>
+</head>
+<body>
+<script src="../_shared/arcade.js"></script>
+<script>
+(function () {
+  "use strict";
+
+  // ------------------------------------------------------------------ setup
+  var W = 384, H = 216, HORIZON = 112, RX = 92; // runner screen x
+  var COL = {
+    ink: "#0a0420", plum: "#2a0b52", violet: "#7a2cff", pink: "#ff4fd8", cyan: "#4ff0ff", gold: "#ffe066",
+    roof: "#120630", roofL: "#1c0a44", white: "#ffffff", dim: "#9a7ac8",
+  };
+  var GRAV = 1500, JUMP = 470, JUMP2 = 410;
+  var TAU = Math.PI * 2, DEG = Math.PI / 180;
+  var BAYER = [0, 8, 2, 10, 12, 4, 14, 6, 3, 11, 1, 9, 15, 7, 13, 5];
+
+  function clamp(v, a, b) { return v < a ? a : v > b ? b : v; }
+  function lerp(a, b, t) { return a + (b - a) * t; }
+  function rnd(a, b) { return a + Math.random() * (b - a); }
+  function hexA(hex, a) {
+    var n = parseInt(hex.slice(1), 16);
+    return "rgba(" + (n >> 16) + "," + ((n >> 8) & 255) + "," + (n & 255) + "," + a + ")";
+  }
+  function mk(w, h) {
+    var c = document.createElement("canvas");
+    c.width = w;
+    c.height = h;
+    return c;
+  }
+  function paint(w, h, fn) {
+    var c = mk(w, h);
+    var x = c.getContext("2d");
+    fn(function (px, py, pw, ph, col) { x.fillStyle = col; x.fillRect(px, py, pw, ph); }, x);
+    return c;
+  }
+  function glowTex(color, r, a) {
+    var c = mk(r * 2, r * 2);
+    var x = c.getContext("2d");
+    var gr = x.createRadialGradient(r, r, 0, r, r, r);
+    gr.addColorStop(0, hexA(color, a == null ? 0.6 : a));
+    gr.addColorStop(1, hexA(color, 0));
+    x.fillStyle = gr;
+    x.fillRect(0, 0, r * 2, r * 2);
+    return c;
+  }
+  function hash(n) {
+    var h = Math.imul(n ^ 0x9e3779b9, 0x85ebca6b);
+    h = Math.imul(h ^ (h >>> 13), 0xc2b2ae35);
+    return ((h ^ (h >>> 16)) >>> 0) / 4294967296;
+  }
+  // hard-edged capsule (rows of runs)
+  function capsule(ctx, ax, ay, bx, by, r, col) {
+    var minx = Math.floor(Math.min(ax, bx) - r), maxx = Math.ceil(Math.max(ax, bx) + r);
+    var miny = Math.floor(Math.min(ay, by) - r), maxy = Math.ceil(Math.max(ay, by) + r);
+    var dx = bx - ax, dy = by - ay, l2 = dx * dx + dy * dy || 1;
+    ctx.fillStyle = col;
+    for (var py = miny; py <= maxy; py++) {
+      var run = -1, cy = py + 0.5;
+      for (var px = minx; px <= maxx + 1; px++) {
+        var inside = false;
+        if (px <= maxx) {
+          var cx = px + 0.5;
+          var t = ((cx - ax) * dx + (cy - ay) * dy) / l2;
+          t = t < 0 ? 0 : t > 1 ? 1 : t;
+          var qx = ax + dx * t - cx, qy = ay + dy * t - cy;
+          inside = qx * qx + qy * qy <= r * r;
+        }
+        if (inside && run < 0) run = px;
+        else if (!inside && run >= 0) {
+          ctx.fillRect(run, py, px - run, 1);
+          run = -1;
+        }
+      }
+    }
+  }
+
+  // ------------------------------------------------------------------ art
+  var SKY = null, SUN = null, FAR = null, MID = null, GLOW = {};
+  var stars = [];
+
+  function buildArt() {
+    SKY = paint(W, HORIZON + 2, function (R, x) {
+      var bands = ["#0a0420", "#10052c", "#170638", "#200846", "#2a0b52", "#3a0f68", "#4c1480", "#5e1a98", "#7a2cff"];
+      var bh = (HORIZON + 2) / bands.length;
+      for (var i = 0; i < bands.length; i++) {
+        var y0 = Math.round(i * bh);
+        R(0, y0, W, HORIZON + 2 - y0, bands[i]);
+        if (i > 0) for (var xx = i & 1; xx < W; xx += 2) R(xx, y0 - 1, 1, 1, bands[i]);
+      }
+      var gr = x.createLinearGradient(0, HORIZON - 30, 0, HORIZON + 2);
+      gr.addColorStop(0, hexA(COL.pink, 0));
+      gr.addColorStop(1, hexA(COL.pink, 0.45));
+      x.fillStyle = gr;
+      x.fillRect(0, HORIZON - 30, W, 32);
+    });
+    // striped synthwave sun (stripes are cut live so they can scroll)
+    SUN = paint(96, 52, function (R) {
+      var cx = 48, cy = 50, r = 46;
+      for (var y = 0; y < 52; y++) {
+        var dy = y - cy;
+        if (dy > 0) continue;
+        var span = Math.floor(Math.sqrt(Math.max(0, r * r - dy * dy)));
+        var k = y / 50;
+        var c = k < 0.25 ? "#fff3a0" : k < 0.45 ? COL.gold : k < 0.62 ? "#ffb060" : k < 0.8 ? "#ff7aa0" : COL.pink;
+        R(cx - span, y, span * 2, 1, c);
+      }
+    });
+    FAR = skyline(W * 2, 44, 9, "#1e0840", [COL.pink, COL.violet, COL.cyan], 0.07);
+    GLOW.pink = glowTex(COL.pink, 16, 0.6);
+    GLOW.cyan = glowTex(COL.cyan, 16, 0.6);
+    GLOW.gold = glowTex(COL.gold, 16, 0.6);
+    GLOW.white = glowTex(COL.white, 16, 0.85);
+    GLOW.sun = glowTex("#ff6ad0", 80, 0.5);
+    stars = [];
+    for (var i = 0; i < 70; i++) stars.push({ x: Math.random() * W, y: Math.random() * (HORIZON - 30), k: Math.random() });
+  }
+
+  function skyline(w, h, seed, col, lights, litP) {
+    return paint(w, h, function (R) {
+      var x = 0, k = seed;
+      while (x < w) {
+        k = (k * 1103515245 + 12345) & 0x7fffffff;
+        var bw = 10 + (k % 26), bh = 14 + ((k >> 7) % (h - 16));
+        var top = h - bh;
+        R(x, top, bw, bh, col);
+        if ((k >> 3) % 4 === 0) {
+          R(x + Math.floor(bw / 2), top - 8, 1, 8, col);
+          R(x + Math.floor(bw / 2), top - 9, 1, 1, lights[0]);
+        }
+        if ((k >> 5) % 5 === 0) R(x + 2, top - 3, bw - 4, 3, col);
+        for (var wy = top + 3; wy < h - 2; wy += 4) {
+          for (var wx = x + 2; wx < x + bw - 2; wx += 3) {
+            var hsh = hash(wx * 31 + wy * 977 + seed);
+            if (hsh < litP) R(wx, wy, 1, 2, lights[Math.floor(hash(wx + wy * 7) * lights.length)]);
+          }
+        }
+        // neon rooftop edge
+        if ((k >> 9) % 3 === 0) R(x, top, bw, 1, lights[(k >> 11) % lights.length]);
+        x += bw + ((k >> 13) % 4);
+      }
+    });
+  }
+
+  // ------------------------------------------------------------------ state
+  var S = null;
+  var music = { next: 0, step: 0 };
+
+  function newGame(g, demo) {
+    S = {
+      demo: demo, t: 0, cam: 0, speed: demo ? 200 : 150, dist: 0,
+      p: {
+        y: 168, vy: 0, ground: true, jumps: 0, slide: 0, coyote: 0, buffer: 0, phase: 0, dash: 0, dead: false,
+        deadT: 0, x: 0, trail: [], land: 0, spin: 0, hold: false,
+      },
+      blds: [], obs: [], orbs: [], parts: [], fx: [], pops: [], meter: 0, combo: 0, comboT: 0,
+      genX: 0, lastY: 150, shakeQ: 0, hitstop: 0, over: false, smashed: 0, orbsTaken: 0, slowmo: 0, lastMile: 0,
+    };
+    S.blds.push({ x: -40, w: 620, y: 168, c: 0 });
+    S.genX = 580;
+    S.lastY = 168;
+    S.p.x = RX;
+    gen();
+  }
+
+  function speedK() {
+    return S.speed / 150;
+  }
+
+  // ------------------------------------------------------------------ level generation
+  function gen() {
+    while (S.genX < S.cam + W + 260) {
+      var k = speedK();
+      var air = (2 * JUMP) / GRAV;
+      var reach = S.speed * air;
+      var gap = rnd(0.2, 0.45) * reach;
+      var x = S.genX + gap;
+      var y = clamp(S.lastY + rnd(-26, 40), 140, 190);
+      var w = rnd(240, 460) * Math.min(1.5, 0.8 + k * 0.3);
+      var b = { x: x, w: w, y: y, c: (Math.random() * 3) | 0 };
+      S.blds.push(b);
+      // orbs arcing over the gap
+      if (Math.random() < 0.55) {
+        for (var i = 0; i < 4; i++) {
+          var u = (i + 0.5) / 4;
+          S.orbs.push({ x: S.genX + gap * u - 10 + i * 4, y: Math.min(S.lastY, y) - 28 - Math.sin(u * Math.PI) * 26, t: 0, got: false });
+        }
+      }
+      // obstacles along the roof
+      var margin = Math.max(90, S.speed * 0.42);
+      var ox = x + margin + rnd(0, 40);
+      var lastType = "";
+      while (ox < x + w - margin) {
+        var type = pickObstacle(lastType);
+        lastType = type;
+        addObstacle(type, ox, y);
+        if (Math.random() < 0.4) {
+          // a short line of orbs to reward the line
+          var oy = type === "beam" ? y - 7 : y - 44;
+          for (var j = 0; j < 3; j++) S.orbs.push({ x: ox - 4 + j * 12, y: oy, t: j * 0.3, got: false });
+        }
+        ox += rnd(130, 230) * Math.min(1.6, 0.75 + k * 0.32);
+      }
+      S.genX = x + w;
+      S.lastY = y;
+    }
+    // drop what is far behind
+    var cut = S.cam - 120;
+    while (S.blds.length && S.blds[0].x + S.blds[0].w < cut) S.blds.shift();
+    var j2 = 0, i2;
+    for (i2 = 0; i2 < S.obs.length; i2++) if (S.obs[i2].x + 40 > cut) S.obs[j2++] = S.obs[i2];
+    S.obs.length = j2;
+    j2 = 0;
+    for (i2 = 0; i2 < S.orbs.length; i2++) if (S.orbs[i2].x + 10 > cut && !S.orbs[i2].gone) S.orbs[j2++] = S.orbs[i2];
+    S.orbs.length = j2;
+  }
+
+  function pickObstacle(last) {
+    var d = S.dist;
+    var pool = ["barrier", "barrier", "vent"];
+    if (d > 300) pool.push("beam", "beam");
+    if (d > 700) pool.push("drone", "vent");
+    if (d > 1400) pool.push("beam", "drone", "double");
+    var t = pool[(Math.random() * pool.length) | 0];
+    if (t === last && Math.random() < 0.5) t = pool[(Math.random() * pool.length) | 0];
+    return t;
+  }
+
+  function addObstacle(type, x, y) {
+    if (type === "barrier") S.obs.push({ type: type, x: x, y: y, w: 12, h: 14 });
+    else if (type === "vent") S.obs.push({ type: type, x: x, y: y, w: 22, h: 19 });
+    else if (type === "beam") S.obs.push({ type: type, x: x, y: y, w: 10, h: 0, gapH: 14 });
+    else if (type === "drone") S.obs.push({ type: type, x: x, y: y, w: 16, h: 8, alt: rnd(10, 16), ph: rnd(0, TAU) });
+    else if (type === "double") {
+      S.obs.push({ type: "barrier", x: x, y: y, w: 12, h: 14 });
+      S.obs.push({ type: "beam", x: x + Math.max(70, S.speed * 0.42), y: y, w: 10, h: 0, gapH: 14 });
+    }
+  }
+
+  // collision box of an obstacle: x, top, w, h (world space)
+  function obsBox(o) {
+    if (o.type === "beam") return { x: o.x, y: o.y - 200, w: o.w, h: 200 - o.gapH };
+    if (o.type === "drone") {
+      var cy = o.y - o.alt + Math.sin(S.t * 3 + o.ph) * 2;
+      return { x: o.x, y: cy - o.h, w: o.w, h: o.h };
+    }
+    return { x: o.x, y: o.y - o.h, w: o.w, h: o.h };
+  }
+
+  function buildingAt(x) {
+    for (var i = 0; i < S.blds.length; i++) {
+      var b = S.blds[i];
+      if (x >= b.x && x <= b.x + b.w) return b;
+    }
+    return null;
+  }
+
+  // ------------------------------------------------------------------ fx
+  function part(x, y, vx, vy, life, col, size, grav) {
+    if (S.parts.length >= 500) return;
+    S.parts.push({ x: x, y: y, vx: vx, vy: vy, life: life, max: life, col: col, size: size || 1, g: grav || 0 });
+  }
+  function shards(x, y, n, cols, spd) {
+    for (var i = 0; i < n; i++) {
+      var a = Math.random() * TAU, s = rnd(0.3, 1) * spd;
+      part(x, y, Math.cos(a) * s + S.speed * 0.3, Math.sin(a) * s - 40, rnd(0.3, 0.8), cols[(Math.random() * cols.length) | 0], Math.random() < 0.3 ? 2 : 1, 600);
+    }
+  }
+  function pop(x, y, text, color) {
+    if (S.pops.length > 8) S.pops.shift();
+    S.pops.push({ x: x, y: y, text: text, color: color, t: 0 });
+  }
+
+  // ------------------------------------------------------------------ player
+  function demoInput() {
+    var p = S.p, wx = S.cam + p.x;
+    var look = S.speed * 0.32;
+    var jump = false, slide = false, dash = S.meter >= 100 && Math.random() < 0.01;
+    for (var i = 0; i < S.obs.length; i++) {
+      var o = S.obs[i];
+      if (o.dead) continue;
+      var d = o.x - wx;
+      if (d < -4 || d > look) continue;
+      if (o.type === "beam") slide = d < look * 0.9;
+      else if (d < look * 0.62) jump = true;
+    }
+    var b = buildingAt(wx);
+    if (b && b.x + b.w - wx < S.speed * 0.13 && p.ground) jump = true;
+    if (!b && !p.ground && p.vy > 0 && p.jumps < 2) {
+      var nb = buildingAt(wx + 60);
+      if (!nb || nb.y < p.y) jump = true;
+    }
+    // hold the jump over gaps for full height
+    return { jump: jump, hold: jump || (!p.ground && p.vy < 0), slide: slide && !jump, dash: dash };
+  }
+
+  function die(g, why) {
+    var p = S.p;
+    if (p.dead) return;
+    if (S.demo) {
+      // attract mode just keeps running
+      p.y = Math.min(p.y, 140);
+      p.vy = -JUMP;
+      return;
+    }
+    p.dead = true;
+    p.deadT = 0;
+    p.spin = 0;
+    p.vy = why === "fall" ? p.vy : -300;
+    S.slowmo = why === "fall" ? 0 : 0.5;
+    S.hitstop = why === "fall" ? 0 : 0.12;
+    S.shakeQ = why === "fall" ? 3 : 8;
+    shards(p.x + S.cam, p.y - 12, 30, [COL.pink, COL.cyan, COL.white], 180);
+    g.flash(COL.pink, 0.3, 0.45);
+    g.noise({ dur: 0.5, vol: 0.5, filter: 2000, to: 100 });
+    g.tone({ freq: 660, to: 70, dur: 0.6, vol: 0.3, type: "sawtooth" });
+    S.why = why;
+  }
+
+  function updatePlayer(g, dt) {
+    var p = S.p;
+    if (p.dead) {
+      p.deadT += dt;
+      p.vy += GRAV * dt;
+      p.y += p.vy * dt;
+      p.spin += dt * 12;
+      if (p.deadT > 1.1 && !S.over) {
+        S.over = true;
+        var m = Math.floor(S.dist);
+        g.gameOver({ message: S.why === "fall" ? "WIPEOUT" : "CRASHED", sub: m + " M · " + S.orbsTaken + " ORBS · TOP SPEED " + Math.round(S.speed / 10) * 10 + " KM/H" });
+      }
+      return;
+    }
+    var inp;
+    if (S.demo || S.bot) inp = demoInput();
+    else {
+      var I = g.input;
+      inp = {
+        jump: I.pressed("a") || I.pressed("up") || (!g.isTouch && g.pointer.pressed),
+        hold: I.a || I.up || g.isTouch || g.pointer.down,
+        slide: I.down,
+        dash: I.pressed("b") || I.pressed("c") || (g.isTouch && I.pressed("right")),
+      };
+    }
+    var wx = S.cam + p.x;
+    var b = buildingAt(wx);
+    // jump with coyote time + buffer
+    if (inp.jump) p.buffer = 0.12;
+    if (p.buffer > 0) p.buffer -= dt;
+    if (p.ground) p.coyote = 0.09;
+    else if (p.coyote > 0) p.coyote -= dt;
+    if (p.buffer > 0) {
+      if (p.ground || p.coyote > 0) {
+        p.vy = -JUMP;
+        p.ground = false;
+        p.coyote = 0;
+        p.buffer = 0;
+        p.jumps = 1;
+        p.slide = 0;
+        if (!S.demo) g.tone({ freq: 300, to: 760, dur: 0.12, vol: 0.2, type: "square" });
+        for (var i = 0; i < 6; i++) part(wx, p.y, rnd(-40, 20), rnd(-30, 0), 0.3, COL.cyan, 1, 0);
+      } else if (p.jumps < 2) {
+        p.vy = -JUMP2;
+        p.jumps = 2;
+        p.buffer = 0;
+        if (!S.demo) g.tone({ freq: 500, to: 1200, dur: 0.14, vol: 0.2, type: "square" });
+        S.fx.push({ kind: "ring", x: wx, y: p.y - 6, t: 0, dur: 0.3, r: 12, c: COL.pink });
+      }
+    }
+    // variable jump height
+    if (!inp.hold && p.vy < -220 && p.jumps === 1) p.vy = -220;
+    // slide (or dive while airborne)
+    if (inp.slide) {
+      if (p.ground) {
+        if (p.slide <= 0 && !S.demo) g.noise({ dur: 0.2, vol: 0.15, filter: 3500, to: 1200 });
+        p.slide = Math.max(p.slide, 0.32);
+      } else p.vy = Math.max(p.vy, 380);
+    }
+    if (p.slide > 0 && (!inp.slide || !p.ground)) p.slide -= dt;
+    // dash
+    if (inp.dash && S.meter >= 100 && p.dash <= 0) {
+      p.dash = 2.4;
+      S.meter = 0;
+      S.shakeQ = Math.max(S.shakeQ, 3);
+      if (!S.demo) {
+        g.flash(COL.cyan, 0.2, 0.35);
+        g.tone({ freq: 110, to: 880, dur: 0.4, vol: 0.32, type: "sawtooth" });
+        g.noise({ dur: 0.5, vol: 0.3, filter: 1200, to: 6000 });
+      }
+      pop(p.x, p.y - 34, "DASH!", COL.cyan);
+    }
+    if (p.dash > 0) {
+      p.dash -= dt;
+      if (p.dash <= 0) {
+        // afterglow: a short grace period and a fresh air jump
+        p.grace = 0.45;
+        if (!p.ground) p.jumps = 1;
+      }
+    }
+    if (p.grace > 0) p.grace -= dt;
+    // physics
+    var prevY = p.y;
+    if (p.dash > 0 && !b) {
+      // dashing glides level across gaps
+      p.vy = Math.min(p.vy, 0) * 0.85;
+    } else p.vy += GRAV * dt;
+    p.y += p.vy * dt;
+    var wasGround = p.ground;
+    p.ground = false;
+    if (b && p.vy >= 0 && prevY <= b.y + 2 && p.y >= b.y) {
+      p.y = b.y;
+      p.vy = 0;
+      p.ground = true;
+      p.jumps = 0;
+      if (!wasGround) {
+        p.land = 0.12;
+        for (var k = 0; k < 6; k++) part(wx + rnd(-4, 4), b.y, rnd(-50, 30), rnd(-40, -5), 0.3, COL.pink, 1, 200);
+        if (!S.demo) g.tone({ freq: 120, to: 80, dur: 0.06, vol: 0.2, type: "triangle" });
+      }
+    }
+    if (p.land > 0) p.land -= dt;
+    // running into the side of a taller roof
+    var ahead = buildingAt(wx + 5);
+    if (ahead && ahead !== b && p.y > ahead.y + 1) {
+      if (p.y - ahead.y < 9) {
+        p.y = ahead.y;
+        p.vy = 0;
+        p.ground = true;
+      } else if (p.dash > 0) {
+        p.y = ahead.y;
+        p.vy = 0;
+      } else die(g, "wall");
+    }
+    if (p.y > H + 40) die(g, "fall");
+    if (p.ground) p.phase += dt * S.speed * 0.07;
+    // footsteps
+    if (p.ground && p.slide <= 0 && Math.floor(p.phase / Math.PI) !== Math.floor((p.phase - dt * S.speed * 0.07) / Math.PI)) {
+      if (!S.demo) g.tone({ freq: 90, dur: 0.03, vol: 0.06, type: "square" });
+    }
+    // trail
+    p.trail.push(wx, p.y - (p.slide > 0 ? 6 : 15));
+    if (p.trail.length > 30) p.trail.splice(0, 2);
+    // collisions
+    var hb = hitbox();
+    for (var j = 0; j < S.obs.length; j++) {
+      var o = S.obs[j];
+      if (o.dead) continue;
+      var ob = obsBox(o);
+      if (hb.x < ob.x + ob.w - 2 && hb.x + hb.w > ob.x + 2 && hb.y < ob.y + ob.h - 1 && hb.y + hb.h > ob.y + 1) {
+        if (p.dash > 0 || p.grace > 0) smash(g, o);
+        else {
+          die(g, "hit");
+          return;
+        }
+      } else if (!o.passed && ob.x + ob.w < hb.x) {
+        o.passed = true;
+        if (!S.demo) {
+          S.combo++;
+          S.comboT = 2.5;
+          var pts = 25 * Math.min(8, S.combo);
+          g.addScore(pts);
+          if (S.combo >= 3) pop(p.x, p.y - 36, "x" + Math.min(8, S.combo) + " CLEAN", COL.gold);
+        }
+      }
+    }
+    if (S.comboT > 0) {
+      S.comboT -= dt;
+      if (S.comboT <= 0) S.combo = 0;
+    }
+    // orbs
+    for (var q = 0; q < S.orbs.length; q++) {
+      var orb = S.orbs[q];
+      if (orb.got) continue;
+      var dx = orb.x - (wx + 1), dy = orb.y - (p.y - 11);
+      var mag = p.dash > 0 ? 40 : 14;
+      if (dx * dx + dy * dy < mag * mag) {
+        orb.got = true;
+        orb.gone = true;
+        S.orbsTaken++;
+        S.meter = Math.min(100, S.meter + 20);
+        S.orbStreak = (S.orbStreak || 0) + 1;
+        S.orbStreakT = 0.6;
+        for (var e = 0; e < 8; e++) part(orb.x, orb.y, rnd(-60, 60), rnd(-60, 60), 0.3, COL.cyan, 1, 0);
+        if (!S.demo) {
+          g.addScore(50);
+          var n = Math.min(10, S.orbStreak);
+          g.tone({ freq: 660 * Math.pow(1.06, n * 2), dur: 0.08, vol: 0.18, type: "triangle" });
+          if (S.meter === 100) g.sfx("power");
+        }
+      }
+    }
+    if (S.orbStreakT > 0) {
+      S.orbStreakT -= dt;
+      if (S.orbStreakT <= 0) S.orbStreak = 0;
+    }
+  }
+
+  function hitbox() {
+    var p = S.p, wx = S.cam + p.x;
+    if (p.slide > 0 && p.ground) return { x: wx - 7, y: p.y - 10, w: 15, h: 10 };
+    return { x: wx - 4, y: p.y - 25, w: 9, h: 24 };
+  }
+
+  function smash(g, o) {
+    o.dead = true;
+    S.smashed++;
+    var b = obsBox(o);
+    var cx = b.x + b.w / 2, cy = Math.max(b.y, b.y + b.h - 20) + Math.min(10, b.h / 2);
+    shards(cx, cy, 22, [COL.pink, COL.cyan, COL.gold, COL.white], 220);
+    S.fx.push({ kind: "flash", x: cx, y: cy, t: 0, dur: 0.15, r: 20 });
+    S.shakeQ = Math.max(S.shakeQ, 4);
+    S.hitstop = Math.max(S.hitstop, 0.03);
+    if (!S.demo) {
+      g.addScore(150);
+      pop(S.p.x, S.p.y - 34, "SMASH +150", COL.pink);
+      g.noise({ dur: 0.25, vol: 0.45, filter: 3000, to: 300 });
+      g.tone({ freq: 200, to: 60, dur: 0.18, vol: 0.25, type: "square" });
+    }
+  }
+
+  // ------------------------------------------------------------------ update
+  function step(g, dt) {
+    if (S.hitstop > 0) {
+      S.hitstop -= dt;
+      return;
+    }
+    if (S.slowmo > 0) {
+      S.slowmo -= dt;
+      dt *= 0.35;
+    }
+    S.t += dt;
+    if (S.shakeQ > 0) {
+      g.shake(S.shakeQ, 0.25);
+      S.shakeQ = 0;
+    }
+    var p = S.p;
+    if (!p.dead) {
+      var target = Math.min(340, (S.demo ? 200 : 150) + S.t * 3.4);
+      S.speed = target;
+      var sp = S.speed * (p.dash > 0 ? 1.6 : 1);
+      S.cam += sp * dt;
+      S.dist += (sp * dt) / 10;
+      if (!S.demo) {
+        g.addScore(Math.floor(S.dist) - Math.floor(S.dist - (sp * dt) / 10));
+        var mile = Math.floor(S.dist / 500);
+        if (mile > S.lastMile) {
+          S.lastMile = mile;
+          pop(p.x + 40, 60, mile * 500 + " M", COL.gold);
+          g.sfx("coin");
+        }
+      }
+    }
+    gen();
+    updatePlayer(g, dt);
+    // fx
+    var i, j = 0;
+    for (i = 0; i < S.parts.length; i++) {
+      var q = S.parts[i];
+      q.life -= dt;
+      if (q.life <= 0) continue;
+      q.vy += q.g * dt;
+      q.x += q.vx * dt;
+      q.y += q.vy * dt;
+      S.parts[j++] = q;
+    }
+    S.parts.length = j;
+    j = 0;
+    for (i = 0; i < S.fx.length; i++) {
+      S.fx[i].t += dt;
+      if (S.fx[i].t < S.fx[i].dur) S.fx[j++] = S.fx[i];
+    }
+    S.fx.length = j;
+    j = 0;
+    for (i = 0; i < S.pops.length; i++) {
+      S.pops[i].t += dt;
+      if (S.pops[i].t < 1) S.pops[j++] = S.pops[i];
+    }
+    S.pops.length = j;
+    for (i = 0; i < S.orbs.length; i++) S.orbs[i].t += dt;
+    if (p.dash > 0 && Math.random() < 0.8) part(S.cam + p.x - 8, p.y - rnd(2, 20), -S.speed * 0.5, rnd(-10, 10), 0.25, Math.random() < 0.5 ? COL.cyan : COL.pink, 1, 0);
+  }
+
+  // ------------------------------------------------------------------ music: synthwave bass + arp
+  var CH = [
+    [110, 130.8, 164.8, 220],
+    [87.3, 110, 130.8, 174.6],
+    [130.8, 164.8, 196, 261.6],
+    [98, 123.5, 146.8, 196],
+  ];
+  function musicTick(g) {
+    var au = g.audio;
+    if (!au) return;
+    var now = au.ctx.currentTime;
+    if (music.next < now - 0.2 || music.next > now + 1) music.next = now + 0.06;
+    var stepDur = 0.125;
+    while (music.next < now + 0.2) {
+      var st = music.step, d = music.next - now;
+      var ch = CH[Math.floor(st / 16) % 4];
+      g.tone({ freq: ch[0] / 2, dur: 0.11, vol: st % 2 ? 0.07 : 0.11, type: "sawtooth", delay: d });
+      if (st % 2 === 0) g.tone({ freq: ch[(st / 2) % 4] * 4, dur: 0.1, vol: 0.035, type: "square", delay: d });
+      if (st % 4 === 0) g.tone({ freq: 100, to: 40, dur: 0.12, vol: 0.18, type: "sine", delay: d });
+      if (st % 8 === 4) g.noise({ dur: 0.12, vol: 0.1, filter: 4000, to: 1200, delay: d });
+      if (st % 2 === 1) g.noise({ dur: 0.02, vol: 0.03, filter: 9000, delay: d });
+      music.next += stepDur;
+      music.step++;
+    }
+  }
+
+  // ------------------------------------------------------------------ draw
+  function drawBackdrop(ctx, g) {
+    ctx.drawImage(SKY, 0, 0);
+    for (var i = 0; i < stars.length; i++) {
+      var s = stars[i];
+      var tw = Math.sin(g.clock * 2 + s.k * 20) > 0.3;
+      ctx.fillStyle = tw ? "#ffffff" : "#9a7ac8";
+      ctx.fillRect(Math.round((s.x - S.cam * 0.01 + W * 4) % W), Math.round(s.y), 1, 1);
+    }
+    // sun
+    var sx = 250, sy = HORIZON - 50;
+    ctx.globalCompositeOperation = "lighter";
+    ctx.drawImage(GLOW.sun, sx - 32, sy - 54, 160, 140);
+    ctx.globalCompositeOperation = "source-over";
+    ctx.drawImage(SUN, sx, sy);
+    // scrolling stripe cuts in the lower half of the sun
+    ctx.fillStyle = "#4c1480";
+    var off = (g.clock * 6) % 8;
+    for (var k = 0; k < 6; k++) {
+      var yy = sy + 26 + k * 5 + off * (k + 1) * 0.12;
+      var th = 1 + Math.floor(k / 2);
+      if (yy < sy + 52) ctx.fillRect(sx, Math.round(yy), 96, th);
+    }
+    // parallax skyline on the horizon
+    var o1 = Math.floor((S.cam * 0.08) % FAR.width);
+    ctx.drawImage(FAR, -o1, HORIZON - FAR.height + 1);
+    ctx.drawImage(FAR, FAR.width - o1, HORIZON - FAR.height + 1);
+    // perspective grid below the horizon
+    ctx.fillStyle = COL.ink;
+    ctx.fillRect(0, HORIZON, W, H - HORIZON);
+    var gy0 = HORIZON + 2;
+    ctx.fillStyle = "#3a0f68";
+    ctx.fillRect(0, HORIZON, W, 2);
+    ctx.fillStyle = COL.pink;
+    var phase = (S.cam * 0.02) % 1;
+    for (var r = 0; r < 12; r++) {
+      var z = r + 1 - phase;
+      var y = Math.round(gy0 + 90 / z - 6);
+      if (y < gy0 || y > H) continue;
+      ctx.globalAlpha = clamp(1.1 - z / 10, 0.2, 1);
+      ctx.fillRect(0, y, W, 1);
+    }
+    var vx = W / 2;
+    for (var c = -14; c <= 14; c++) {
+      var xb = vx + c * 46 - ((S.cam * 0.6) % 46);
+      ctx.globalAlpha = 0.65;
+      // line from the vanishing point to the bottom
+      var steps = 24;
+      for (var q = 0; q < steps; q++) {
+        var tq = q / steps;
+        var px = lerp(vx + (xb - vx) * 0.06, xb, tq);
+        var py = lerp(gy0, H, tq * tq);
+        ctx.fillRect(Math.round(px), Math.round(py), 1, 2);
+      }
+    }
+    ctx.globalAlpha = 1;
+  }
+
+  var NEON = [COL.pink, COL.cyan, COL.violet];
+  function drawRoofs(ctx, g) {
+    for (var i = 0; i < S.blds.length; i++) {
+      var b = S.blds[i];
+      var x = Math.round(b.x - S.cam), y = Math.round(b.y);
+      if (x > W || x + b.w < 0) continue;
+      var w = Math.round(b.w);
+      ctx.fillStyle = COL.roof;
+      ctx.fillRect(x, y, w, H - y);
+      // facade windows
+      for (var wy = y + 8; wy < H; wy += 7) {
+        for (var wx = 6; wx < w - 6; wx += 9) {
+          var hsh = hash(Math.floor(b.x) + wx * 13 + wy * 71);
+          if (hsh < 0.16) {
+            ctx.fillStyle = hsh < 0.04 ? COL.cyan : hsh < 0.08 ? COL.pink : "#3a1470";
+            ctx.fillRect(x + wx, wy, 4, 3);
+          }
+        }
+      }
+      ctx.fillStyle = COL.roofL;
+      ctx.fillRect(x, y, w, 3);
+      // neon edge with a glow
+      var nc = NEON[b.c];
+      ctx.globalCompositeOperation = "lighter";
+      ctx.globalAlpha = 0.5;
+      ctx.drawImage(b.c === 1 ? GLOW.cyan : GLOW.pink, x - 10, y - 10, w + 20, 20);
+      ctx.globalAlpha = 1;
+      ctx.globalCompositeOperation = "source-over";
+      ctx.fillStyle = nc;
+      ctx.fillRect(x, y, w, 1);
+      ctx.fillRect(x, y, 1, H - y);
+      ctx.fillRect(x + w - 1, y, 1, H - y);
+      ctx.fillStyle = COL.white;
+      ctx.fillRect(x, y, Math.min(w, 2), 1);
+      // rooftop props: water tanks / antennas (decor)
+      var props = Math.floor(hash(Math.floor(b.x)) * 3);
+      for (var k = 0; k < props; k++) {
+        var px = x + 30 + Math.floor(hash(Math.floor(b.x) + k * 9) * (w - 60));
+        ctx.fillStyle = COL.roofL;
+        ctx.fillRect(px, y - 10, 1, 10);
+        ctx.fillRect(px - 3, y - 10, 7, 1);
+        if (Math.floor(g.clock * 2 + k) % 2) {
+          ctx.fillStyle = "#ff3a5a";
+          ctx.fillRect(px, y - 11, 1, 1);
+        }
+      }
+    }
+  }
+
+  function drawObstacles(ctx, g) {
+    for (var i = 0; i < S.obs.length; i++) {
+      var o = S.obs[i];
+      if (o.dead) continue;
+      var b = obsBox(o);
+      var x = Math.round(b.x - S.cam), y = Math.round(b.y);
+      if (x > W + 30 || x < -40) continue;
+      if (o.type === "barrier") {
+        ctx.fillStyle = COL.ink;
+        ctx.fillRect(x, y, b.w, b.h);
+        for (var s = 0; s < b.h; s += 4) {
+          ctx.fillStyle = (s / 4) % 2 ? COL.gold : COL.ink;
+          ctx.fillRect(x + 1, y + s + 1, b.w - 2, 2);
+        }
+        ctx.fillStyle = COL.gold;
+        ctx.fillRect(x, y, b.w, 1);
+        ctx.fillRect(x, y, 1, b.h);
+        ctx.fillRect(x + b.w - 1, y, 1, b.h);
+      } else if (o.type === "vent") {
+        ctx.fillStyle = "#2a0b52";
+        ctx.fillRect(x, y, b.w, b.h);
+        ctx.fillStyle = COL.violet;
+        ctx.fillRect(x, y, b.w, 1);
+        ctx.fillRect(x, y, 1, b.h);
+        ctx.fillRect(x + b.w - 1, y, 1, b.h);
+        // spinning fan
+        var fa = g.clock * 18;
+        ctx.fillStyle = COL.ink;
+        ctx.fillRect(x + 4, y + 4, b.w - 8, b.h - 7);
+        ctx.fillStyle = COL.cyan;
+        for (var f = 0; f < 3; f++) {
+          var aa = fa + (f * TAU) / 3;
+          ctx.fillRect(Math.round(x + b.w / 2 + Math.cos(aa) * 4), Math.round(y + b.h / 2 - 1 + Math.sin(aa) * 3), 2, 1);
+        }
+        ctx.globalCompositeOperation = "lighter";
+        ctx.drawImage(GLOW.cyan, x + b.w / 2 - 8, y + b.h / 2 - 9, 16, 16);
+        ctx.globalCompositeOperation = "source-over";
+      } else if (o.type === "beam") {
+        // two pylons with a laser beam across the top: slide under
+        var top = Math.round(o.y - 60), bottom = Math.round(o.y - o.gapH);
+        ctx.fillStyle = COL.ink;
+        ctx.fillRect(x - 3, top, 3, o.y - top);
+        ctx.fillRect(x + o.w, top, 3, o.y - top);
+        ctx.fillStyle = COL.violet;
+        ctx.fillRect(x - 3, top, 1, o.y - top);
+        ctx.fillRect(x + o.w + 2, top, 1, o.y - top);
+        var pulse = 0.6 + Math.sin(g.clock * 20) * 0.4;
+        ctx.globalCompositeOperation = "lighter";
+        ctx.globalAlpha = 0.7 * pulse;
+        ctx.drawImage(GLOW.pink, x - 10, top - 2, o.w + 20, bottom - top + 6);
+        ctx.globalAlpha = 1;
+        ctx.globalCompositeOperation = "source-over";
+        for (var ly = top + 2; ly < bottom; ly += 3) {
+          ctx.fillStyle = (ly + Math.floor(g.clock * 30)) % 2 ? COL.pink : "#ff9ae8";
+          ctx.fillRect(x, ly, o.w, 1);
+        }
+        ctx.fillStyle = COL.white;
+        ctx.fillRect(x, bottom - 1, o.w, 1);
+        ctx.fillStyle = COL.pink;
+        ctx.fillRect(x - 1, bottom, o.w + 2, 1);
+      } else if (o.type === "drone") {
+        var bob = 0;
+        ctx.fillStyle = COL.ink;
+        ctx.fillRect(x, y + bob, b.w, b.h);
+        ctx.fillStyle = "#3a0f68";
+        ctx.fillRect(x + 1, y + 1 + bob, b.w - 2, 2);
+        var blur = Math.floor(g.clock * 30) % 2;
+        ctx.fillStyle = "#9a7ac8";
+        ctx.fillRect(x - 2 + blur, y - 2, 6, 1);
+        ctx.fillRect(x + b.w - 4 - blur, y - 2, 6, 1);
+        ctx.fillStyle = "#ff3a5a";
+        ctx.fillRect(x + 2, y + 4, 3, 2);
+        ctx.globalCompositeOperation = "lighter";
+        ctx.drawImage(GLOW.pink, x - 4, y - 4, 16, 16);
+        ctx.globalCompositeOperation = "source-over";
+        // scanning beam down
+        ctx.globalAlpha = 0.25;
+        ctx.fillStyle = "#ff3a5a";
+        ctx.fillRect(x + 3, y + b.h, 1, Math.max(0, o.y - y - b.h));
+        ctx.globalAlpha = 1;
+      }
+    }
+  }
+
+  function drawOrbs(ctx, g) {
+    for (var i = 0; i < S.orbs.length; i++) {
+      var o = S.orbs[i];
+      if (o.got) continue;
+      var x = Math.round(o.x - S.cam), y = Math.round(o.y + Math.sin(o.t * 4) * 1.5);
+      if (x < -10 || x > W + 10) continue;
+      var r = 7 + Math.sin(o.t * 6) * 1.5;
+      ctx.globalCompositeOperation = "lighter";
+      ctx.drawImage(GLOW.cyan, Math.round(x - r), Math.round(y - r), Math.round(r * 2), Math.round(r * 2));
+      ctx.globalCompositeOperation = "source-over";
+      ctx.fillStyle = COL.cyan;
+      ctx.fillRect(x - 2, y - 1, 5, 3);
+      ctx.fillRect(x - 1, y - 2, 3, 5);
+      ctx.fillStyle = COL.white;
+      ctx.fillRect(x, y - 1, 1, 2);
+    }
+  }
+
+  // runner pose angles (degrees, facing right): torso, armF up/fore, armB up/fore, legF thigh/shin, legB thigh/shin
+  function runnerPose(p) {
+    if (p.dead) return [-90 + p.spin * 57, 200, 240, 140, 160, 30, 60, 150, 110];
+    if (p.slide > 0 && p.ground) return [-150, 160, 120, 190, 150, 2, 4, 20, 30];
+    if (p.dash > 0) return [-60, 10, 0, 160, 170, 40, 110, 140, 130];
+    if (!p.ground) {
+      if (p.jumps === 2) {
+        var sp = S.t * 20;
+        return [-80 + Math.sin(sp) * 10, -40, -100, 150, 210, 10, 120, 70, 150];
+      }
+      return p.vy < 0 ? [-80, -30, -80, 150, 170, 20, 110, 80, 150] : [-84, 20, -40, 170, 140, 45, 100, 110, 120];
+    }
+    var ph = p.phase;
+    var s = Math.sin(ph), c = Math.cos(ph);
+    return [
+      -76,
+      90 - s * 55, 30 - s * 50,
+      90 + s * 55, 30 + s * 50,
+      90 - s * 42, 90 - s * 42 + 35 + Math.max(0, c) * 60,
+      90 + s * 42, 90 + s * 42 + 35 + Math.max(0, -c) * 60,
+    ];
+  }
+
+  function drawRunner(ctx, g) {
+    var p = S.p;
+    var pose = runnerPose(p);
+    var fx = function (a) { return Math.cos(a * DEG); };
+    var fy = function (a) { return Math.sin(a * DEG); };
+    var hipX = p.x, hipY = p.y - (p.slide > 0 && p.ground ? 4 : 12);
+    if (!p.ground && !p.dead) hipY = p.y - 13;
+    var T = 8.5, TH = 6.5, SH = 6.5, UA = 5, FA = 4.8;
+    var nx = hipX + fx(pose[0]) * T, ny = hipY + fy(pose[0]) * T;
+    var hx = hipX + fx(pose[0]) * (T + 4), hy = hipY + fy(pose[0]) * (T + 4);
+    var shx = hipX + fx(pose[0]) * (T - 1), shy = hipY + fy(pose[0]) * (T - 1);
+    function limb2(ax, ay, a1, a2, l1, l2, r1, r2, rim, fill) {
+      var ex = ax + fx(a1) * l1, ey = ay + fy(a1) * l1;
+      var wx = ex + fx(a2) * l2, wy = ey + fy(a2) * l2;
+      capsule(ctx, ax, ay, ex, ey, r1 + 1, rim);
+      capsule(ctx, ex, ey, wx, wy, r2 + 1, rim);
+      capsule(ctx, ax, ay, ex, ey, r1, fill);
+      capsule(ctx, ex, ey, wx, wy, r2, fill);
+    }
+    var dashing = p.dash > 0 || (p.grace > 0 && Math.floor(S.t * 20) % 2 === 0);
+    var rimA = dashing ? COL.white : COL.cyan, rimB = dashing ? COL.pink : "#2a8aa0";
+    var body = dashing ? "#ffd2f6" : COL.ink;
+    // glow
+    ctx.globalCompositeOperation = "lighter";
+    ctx.globalAlpha = dashing ? 0.9 : 0.5;
+    ctx.drawImage(dashing ? GLOW.white : GLOW.cyan, Math.round(hipX - 16), Math.round(hipY - 18), 32, 32);
+    ctx.globalAlpha = 1;
+    ctx.globalCompositeOperation = "source-over";
+    limb2(shx, shy, pose[3], pose[4], UA, FA, 1.2, 1.1, rimB, body);
+    limb2(hipX, hipY, pose[7], pose[8], TH, SH, 1.6, 1.3, rimB, body);
+    capsule(ctx, hipX, hipY, nx, ny, 3, rimA);
+    capsule(ctx, hipX, hipY, nx, ny, 2, body);
+    limb2(hipX, hipY, pose[5], pose[6], TH, SH, 1.6, 1.3, rimA, body);
+    capsule(ctx, hx, hy, hx, hy, 3.8, rimA);
+    capsule(ctx, hx, hy, hx, hy, 2.9, body);
+    // visor
+    ctx.fillStyle = dashing ? COL.pink : COL.pink;
+    ctx.fillRect(Math.round(hx), Math.round(hy - 1), 2, 1);
+    limb2(shx, shy, pose[1], pose[2], UA, FA, 1.2, 1.1, rimA, body);
+  }
+
+  function drawTrail(ctx) {
+    var p = S.p, tr = p.trail;
+    if (tr.length < 4) return;
+    var n = tr.length / 2;
+    for (var i = 1; i < n; i++) {
+      var k = i / n;
+      var x0 = tr[(i - 1) * 2] - S.cam, y0 = tr[(i - 1) * 2 + 1], x1 = tr[i * 2] - S.cam, y1 = tr[i * 2 + 1];
+      var w = Math.max(1, Math.round(k * (p.dash > 0 ? 7 : 4)));
+      ctx.globalAlpha = k * 0.85;
+      ctx.fillStyle = k < 0.5 ? COL.violet : k < 0.8 ? COL.pink : COL.cyan;
+      var steps = Math.max(1, Math.ceil(Math.abs(x1 - x0)));
+      for (var s = 0; s <= steps; s++) {
+        var t = s / steps;
+        ctx.fillRect(Math.round(lerp(x0, x1, t)), Math.round(lerp(y0, y1, t) - w / 2), 1, w);
+      }
+    }
+    ctx.globalAlpha = 1;
+  }
+
+  function drawParts(ctx) {
+    ctx.globalCompositeOperation = "lighter";
+    for (var i = 0; i < S.parts.length; i++) {
+      var q = S.parts[i];
+      ctx.globalAlpha = clamp(q.life / q.max * 1.4, 0, 1);
+      ctx.fillStyle = q.col;
+      ctx.fillRect(Math.round(q.x - S.cam), Math.round(q.y), q.size, q.size);
+    }
+    ctx.globalAlpha = 1;
+    ctx.globalCompositeOperation = "source-over";
+    for (i = 0; i < S.fx.length; i++) {
+      var f = S.fx[i];
+      var k = f.t / f.dur;
+      if (f.kind === "ring") {
+        ctx.globalAlpha = 1 - k;
+        ctx.fillStyle = f.c;
+        var r = f.r * (0.3 + k), n = Math.max(12, Math.ceil(r * 5));
+        for (var s = 0; s < n; s++) {
+          var a = (s / n) * TAU;
+          ctx.fillRect(Math.round(f.x - S.cam + Math.cos(a) * r), Math.round(f.y + Math.sin(a) * r * 0.6), 1, 1);
+        }
+        ctx.globalAlpha = 1;
+      } else if (f.kind === "flash") {
+        ctx.globalCompositeOperation = "lighter";
+        ctx.globalAlpha = 1 - k;
+        var rr = f.r * (0.6 + k);
+        ctx.drawImage(GLOW.white, Math.round(f.x - S.cam - rr), Math.round(f.y - rr), Math.round(rr * 2), Math.round(rr * 2));
+        ctx.globalAlpha = 1;
+        ctx.globalCompositeOperation = "source-over";
+      }
+    }
+  }
+
+  function drawHud(ctx, g) {
+    var m = Math.floor(S.dist);
+    g.text(m + " M", 8, 7, { scale: 2, color: COL.white, shadow: COL.pink });
+    g.text("SCORE " + g.score, 8, 25, { color: COL.cyan, shadow: COL.ink });
+    g.text("BEST " + Math.max(g.best, g.score), 8, 35, { color: COL.dim, shadow: COL.ink });
+    // dash meter
+    var full = S.meter >= 100;
+    var mx = W - 74, my = 8;
+    g.text(full ? (g.isTouch ? "SWIPE → DASH" : "X DASH!") : "DASH", W - 8, my, { align: "right", color: full ? (Math.floor(g.clock * 6) % 2 ? COL.white : COL.cyan) : COL.cyan, shadow: COL.ink });
+    for (var i = 0; i < 5; i++) {
+      var on = S.meter >= (i + 1) * 20;
+      ctx.fillStyle = COL.ink;
+      ctx.fillRect(mx + i * 13, my + 11, 12, 6);
+      ctx.fillStyle = on ? (full ? COL.white : COL.cyan) : "#2a0b52";
+      ctx.fillRect(mx + i * 13 + 1, my + 12, 10, 4);
+    }
+    if (S.p.dash > 0) {
+      ctx.fillStyle = COL.pink;
+      ctx.fillRect(mx, my + 19, Math.round(64 * (S.p.dash / 2.4)), 2);
+    }
+    g.text(Math.round(S.speed / 10) * 10 + " KM/H", W - 8, my + 24, { align: "right", color: COL.gold, shadow: COL.ink });
+    for (i = 0; i < S.pops.length; i++) {
+      var p = S.pops[i];
+      g.text(p.text, p.x, p.y - p.t * 16, { align: "center", color: p.color, outline: COL.ink, alpha: p.t < 0.7 ? 1 : 1 - (p.t - 0.7) / 0.3 });
+    }
+  }
+
+  function promptText(g) {
+    if (g.gamepad) return "PRESS A TO START";
+    if (g.isTouch) return "TAP TO START";
+    return "PRESS ENTER TO START";
+  }
+
+  function drawTitle(ctx, g) {
+    var t = g.clock;
+    var y0 = 34 + Math.round(Math.sin(t * 2) * 2);
+    // chrome logo with neon underline
+    var o = { scale: 6, align: "center", color: COL.ink };
+    g.text("NEON", W / 2 + 3, y0 + 3, o);
+    g.text("NEON", W / 2, y0, { scale: 6, align: "center", color: COL.pink });
+    ctx.save();
+    ctx.beginPath();
+    ctx.rect(0, y0, W, 18);
+    ctx.clip();
+    g.text("NEON", W / 2, y0, { scale: 6, align: "center", color: "#ffb0f0" });
+    ctx.restore();
+    g.text("DASH", W / 2 + 3, y0 + 47, { scale: 6, align: "center", color: COL.ink });
+    g.text("DASH", W / 2, y0 + 44, { scale: 6, align: "center", color: COL.cyan });
+    ctx.save();
+    ctx.beginPath();
+    ctx.rect(0, y0 + 44, W, 18);
+    ctx.clip();
+    g.text("DASH", W / 2, y0 + 44, { scale: 6, align: "center", color: "#c0ffff" });
+    ctx.restore();
+    // speed streaks through the logo
+    for (var i = 0; i < 4; i++) {
+      var sx = ((t * 400 + i * 137) % (W + 80)) - 40;
+      ctx.fillStyle = i % 2 ? COL.cyan : COL.pink;
+      ctx.fillRect(Math.round(sx), y0 + 20 + i * 9, 26, 1);
+    }
+    g.text("THE CITY NEVER SLEEPS. NEITHER DO YOU.", W / 2, y0 + 96, { align: "center", color: COL.white, outline: COL.ink });
+    if (Math.floor(t * 2.2) % 2 === 0) g.text(promptText(g), W / 2, y0 + 112, { align: "center", color: COL.gold, outline: COL.ink });
+    if (g.best > 0) g.text("BEST " + g.best, W / 2, y0 + 124, { align: "center", color: COL.dim, outline: COL.ink });
+    var ctl = g.isTouch ? "TAP JUMP (TWICE TO DOUBLE)   SWIPE ↓ SLIDE   SWIPE → DASH" : "SPACE/↑ JUMP (x2)   ↓ SLIDE   X DASH";
+    g.text(ctl, W / 2, H - 12, { align: "center", color: COL.cyan, outline: COL.ink });
+  }
+
+  // ------------------------------------------------------------------ run
+  Arcade.run({
+    id: "neon-dash",
+    title: "Neon Dash",
+    tagline: "The city never sleeps. Neither do you.",
+    accent: "#ff4fd8",
+    width: W,
+    height: H,
+    bg: "#0a0420",
+    touch: "swipe",
+    controls: [["SPACE/↑", "JUMP x2"], ["↓", "SLIDE"], ["X", "DASH"]],
+    customTitle: true,
+
+    init: function (g) {
+      buildArt();
+      newGame(g, true);
+      window.__nd = {
+        state: function () { return S; },
+        meter: function () { S.meter = 100; },
+        bot: function () { S.bot = true; },
+      };
+    },
+    start: function (g) {
+      newGame(g, false);
+      music.next = 0;
+      music.step = 0;
+    },
+    attract: function (g, dt) {
+      step(g, dt);
+      if (S.t > 70) newGame(g, true);
+    },
+    update: function (g, dt) {
+      step(g, dt);
+      if (!S.over) musicTick(g);
+    },
+    overUpdate: function (g, dt) {
+      S.t += dt;
+      var j = 0;
+      for (var i = 0; i < S.parts.length; i++) {
+        var q = S.parts[i];
+        q.life -= dt;
+        if (q.life <= 0) continue;
+        q.vy += q.g * dt;
+        q.x += q.vx * dt;
+        q.y += q.vy * dt;
+        S.parts[j++] = q;
+      }
+      S.parts.length = j;
+    },
+    draw: function (g, ctx) {
+      drawBackdrop(ctx, g);
+      drawRoofs(ctx, g);
+      drawOrbs(ctx, g);
+      drawObstacles(ctx, g);
+      drawTrail(ctx);
+      if (!(S.p.dead && S.p.y > H + 30)) drawRunner(ctx, g);
+      drawParts(ctx);
+      if (g.state === "title") drawTitle(ctx, g);
+      else drawHud(ctx, g);
+    },
+  });
+})();
+</script>
+</body>
+</html>

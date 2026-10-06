@@ -1,0 +1,1351 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover,user-scalable=no">
+<title>Golazo</title>
+</head>
+<body>
+<script src="../_shared/arcade.js"></script>
+<script>
+(function () {
+  "use strict";
+
+  // ------------------------------------------------------------------ world
+  var W = 320, H = 180;
+  var CAM_D = 7.5, CAM_H = 2.2, FOC = 379.25, HOR = 48.9, CX = 160;
+  var GOAL_Z = 11, GW = 3.66, GH = 2.44, BALL_R = 0.11, POST_R = 0.06;
+  var KG = FOC / (GOAL_Z + CAM_D);   // px per metre on the goal plane
+  var KR = 0.27;               // keeper body radius (m)
+  var GRAVITY = 9.8;
+
+  var C = {
+    night: "#05140b", deep: "#0f5a2e", grass: "#1f8a45", accent: "#3ddc84", white: "#f4f4f4", gold: "#ffd23f", red: "#ff4f4f",
+    ink: "#020a05", skin: "#c98a5e", skinD: "#8e5a38", hair: "#2a1a10",
+  };
+
+  var TEAMS = [
+    { name: "ROVERS", code: "ROV", shirt: "#f4f4f4", trim: "#1f8a45", shorts: "#0f5a2e", keeper: "#ffd23f", ktrim: "#05140b", round: "QUARTER-FINAL", hair: "#3a2414", skin: "#e0a77a" },
+    { name: "TITANS", code: "TTN", shirt: "#ffd23f", trim: "#05140b", shorts: "#05140b", keeper: "#2b313d", ktrim: "#ffd23f", round: "SEMI-FINAL", hair: "#120c08", skin: "#8e5a38" },
+    { name: "DYNAMO", code: "DYN", shirt: "#7b5cff", trim: "#f4f4f4", shorts: "#f4f4f4", keeper: "#4fd1ff", ktrim: "#05140b", round: "THE FINAL", hair: "#d9b26a", skin: "#f0c49a" },
+  ];
+  var US = { name: "YOU", code: "YOU", shirt: "#ff4f4f", trim: "#f4f4f4", shorts: "#f4f4f4", keeper: "#ff4f4f", ktrim: "#f4f4f4", hair: "#2a1a10", skin: "#c98a5e" };
+
+  // ------------------------------------------------------------------ helpers
+  function mulberry(seed) {
+    var a = seed >>> 0;
+    return function () {
+      a = (a + 0x6d2b79f5) >>> 0;
+      var t = a;
+      t = Math.imul(t ^ (t >>> 15), t | 1);
+      t ^= t + Math.imul(t ^ (t >>> 7), t | 61);
+      return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+    };
+  }
+  function hexRgb(c) { var n = parseInt(c.slice(1), 16); return [(n >> 16) & 255, (n >> 8) & 255, n & 255]; }
+  function rgba(c, a) { var h = hexRgb(c); return "rgba(" + h[0] + "," + h[1] + "," + h[2] + "," + a + ")"; }
+  function mix(a, b, t) {
+    var A = hexRgb(a), B = hexRgb(b), s = "#";
+    for (var i = 0; i < 3; i++) { var v = Math.round(A[i] + (B[i] - A[i]) * t); s += (v < 16 ? "0" : "") + v.toString(16); }
+    return s;
+  }
+  function mk(w, h) { var c = document.createElement("canvas"); c.width = w; c.height = h; return c; }
+  function glowSprite(color, r, a) {
+    var c = mk(r * 2, r * 2), x = c.getContext("2d");
+    var gr = x.createRadialGradient(r, r, 0, r, r, r);
+    gr.addColorStop(0, rgba(color, a));
+    gr.addColorStop(1, rgba(color, 0));
+    x.fillStyle = gr;
+    x.fillRect(0, 0, r * 2, r * 2);
+    return c;
+  }
+  function addGlow(ctx, spr, x, y, alpha) {
+    ctx.globalCompositeOperation = "lighter";
+    ctx.globalAlpha = Math.max(0, Math.min(1, alpha == null ? 1 : alpha));
+    ctx.drawImage(spr, Math.round(x - spr.width / 2), Math.round(y - spr.height / 2));
+    ctx.globalAlpha = 1;
+    ctx.globalCompositeOperation = "source-over";
+  }
+  function clamp(v, a, b) { return v < a ? a : v > b ? b : v; }
+  function easeOut(t) { return 1 - (1 - t) * (1 - t); }
+  function proj(x, y, z) {
+    var k = FOC / Math.max(0.5, z + CAM_D);
+    return { x: CX + x * k, y: HOR + (CAM_H - y) * k, k: k };
+  }
+  function pline(ctx, x0, y0, x1, y1) {
+    x0 = Math.round(x0); y0 = Math.round(y0); x1 = Math.round(x1); y1 = Math.round(y1);
+    var dx = Math.abs(x1 - x0), dy = -Math.abs(y1 - y0), sx = x0 < x1 ? 1 : -1, sy = y0 < y1 ? 1 : -1, err = dx + dy;
+    for (var i = 0; i < 2000; i++) {
+      ctx.fillRect(x0, y0, 1, 1);
+      if (x0 === x1 && y0 === y1) break;
+      var e2 = 2 * err;
+      if (e2 >= dy) { err += dy; x0 += sx; }
+      if (e2 <= dx) { err += dx; y0 += sy; }
+    }
+  }
+  function gauss(g) { return (g.rand() + g.rand() + g.rand() - 1.5) * 1.15; }
+  function segDist(px, py, ax, ay, bx, by) {
+    var vx = bx - ax, vy = by - ay, wx = px - ax, wy = py - ay;
+    var l2 = vx * vx + vy * vy, t = l2 ? clamp((wx * vx + wy * vy) / l2, 0, 1) : 0;
+    var dx = px - (ax + vx * t), dy = py - (ay + vy * t);
+    return Math.sqrt(dx * dx + dy * dy);
+  }
+
+  // ------------------------------------------------------------------ audio
+  var au = { n: null, level: -1 };
+  function audioStart(g) {
+    if (au.n) return;
+    var a = g.audio;
+    if (!a) return;
+    try {
+      var ac = a.ctx, sr = ac.sampleRate, len = Math.floor(sr * 2);
+      var buf = ac.createBuffer(1, len, sr), d = buf.getChannelData(0);
+      for (var i = 0; i < len; i++) d[i] = Math.random() * 2 - 1;
+      var src = ac.createBufferSource();
+      src.buffer = buf;
+      src.loop = true;
+      var bp = ac.createBiquadFilter();
+      bp.type = "bandpass";
+      bp.frequency.value = 650;
+      bp.Q.value = 0.6;
+      var lfo = ac.createOscillator(), lg = ac.createGain();
+      lfo.frequency.value = 0.23;
+      lg.gain.value = 140;
+      lfo.connect(lg);
+      lg.connect(bp.frequency);
+      lfo.start();
+      var gain = ac.createGain();
+      gain.gain.value = 0;
+      src.connect(bp);
+      bp.connect(gain);
+      gain.connect(a.out);
+      src.start();
+      au.n = { ac: ac, gain: gain, buf: buf, out: a.out };
+    } catch (e) {
+      au.n = null;
+    }
+  }
+  function crowdLevel(v) {
+    if (!au.n || au.level === v) return;
+    au.level = v;
+    try { au.n.gain.gain.setTargetAtTime(v, au.n.ac.currentTime, 0.5); } catch (e) { /* ignore */ }
+  }
+  function swell(vol, dur, f0, f1) {
+    var n = au.n;
+    if (!n) return;
+    try {
+      var ac = n.ac, t = ac.currentTime;
+      var src = ac.createBufferSource();
+      src.buffer = n.buf;
+      src.loop = true;
+      var bp = ac.createBiquadFilter();
+      bp.type = "bandpass";
+      bp.Q.value = 0.7;
+      bp.frequency.setValueAtTime(f0, t);
+      bp.frequency.linearRampToValueAtTime(f1, t + dur * 0.5);
+      var gn = ac.createGain();
+      gn.gain.setValueAtTime(0.0001, t);
+      gn.gain.linearRampToValueAtTime(vol, t + 0.18);
+      gn.gain.setValueAtTime(vol, t + dur * 0.4);
+      gn.gain.exponentialRampToValueAtTime(0.0001, t + dur);
+      src.connect(bp);
+      bp.connect(gn);
+      gn.connect(n.out);
+      src.start(t, Math.random() * 1.5);
+      src.stop(t + dur + 0.05);
+    } catch (e) { /* ignore */ }
+  }
+  function sWhistle(g) {
+    for (var i = 0; i < 8; i++) g.tone({ freq: i % 2 ? 3050 : 2780, dur: 0.05, vol: 0.13, type: "sine", delay: i * 0.042 });
+  }
+  function sKick(g, p) {
+    g.tone({ freq: 95, to: 42, dur: 0.14, type: "sine", vol: 0.55 + p * 0.2 });
+    g.noise({ dur: 0.05, filter: 1800, vol: 0.3 });
+  }
+  function sDrum(g, k) { g.tone({ freq: 118, to: 62, dur: 0.2, type: "sine", vol: 0.22 * k }); g.noise({ dur: 0.04, filter: 500, vol: 0.12 * k }); }
+
+  // ------------------------------------------------------------------ art
+  var LAMPS = [[104, 0], [190, 0]];
+  var BOARD_Y = 70;
+  var bgFrames = [], netLayer, frameLayer, ballSprites = {}, keeperCache = {}, glowLamp, glowFlash, glowGold, glowGreen;
+  var lampSpots = [];
+
+  function makeBall(d, f) {
+    var pad = d <= 7 ? 1 : 0, size = d + pad * 2;
+    var c = mk(size, size), x = c.getContext("2d"), r = d / 2;
+    for (var py = -pad; py < d + pad; py++) {
+      for (var px = -pad; px < d + pad; px++) {
+        var u = px + 0.5 - r, v = py + 0.5 - r, dd = u * u + v * v;
+        if (dd > r * r + 0.3) {
+          if (pad && dd <= (r + 1) * (r + 1) + 0.3) { x.fillStyle = "rgba(4,24,12,0.75)"; x.fillRect(px + pad, py + pad, 1, 1); }
+          continue;
+        }
+        var col = u + v > r * 0.6 ? "#c9d2cc" : "#ffffff";
+        if (d >= 5) {
+          var a = Math.atan2(v, u) + f * 1.2, rr = Math.sqrt(dd) / r;
+          if ((rr < 0.38 && (f % 2 === 0)) || (rr > 0.55 && rr < 0.85 && Math.cos(a * 2.5) > 0.82)) col = "#1c2a22";
+        } else if (px === 1 && py === 1 && f % 2) col = "#5a6a62";
+        x.fillStyle = col;
+        x.fillRect(px + pad, py + pad, 1, 1);
+      }
+    }
+    return c;
+  }
+  function ballImg(d, f) {
+    d = clamp(Math.round(d), 3, 11);
+    var key = d + ":" + (f & 3);
+    if (!ballSprites[key]) ballSprites[key] = makeBall(d, f & 3);
+    return ballSprites[key];
+  }
+
+  /** Front-facing keeper. pose 0 = ready (arms out low), 1 = stretch (arms up). */
+  function keeperImg(kit, pose) {
+    var key = kit.keeper + kit.ktrim + kit.skin + pose;
+    if (keeperCache[key]) return keeperCache[key];
+    var w = 24, h = pose ? 42 : 36, c = mk(w, h), x = c.getContext("2d");
+    var oy = pose ? 6 : 0;
+    function r(a, b, cw, ch, col) { x.fillStyle = col; x.fillRect(a, b + oy, cw, ch); }
+    var glove = "#f4f4f4", gloveD = C.accent, boots = "#111611";
+    // legs
+    r(7, 33, 4, 2, boots); r(13, 33, 4, 2, boots);
+    r(8, 29, 3, 4, kit.keeper); r(13, 29, 3, 4, kit.keeper);
+    r(8, 29, 3, 1, kit.ktrim); r(13, 29, 3, 1, kit.ktrim);
+    r(8, 26, 3, 3, kit.skin); r(13, 26, 3, 3, mix(kit.skin, "#000000", 0.18));
+    // shorts
+    r(7, 21, 10, 5, kit.ktrim === "#f4f4f4" ? "#20242c" : kit.ktrim);
+    // jersey
+    r(7, 11, 10, 10, kit.keeper);
+    r(7, 11, 2, 10, mix(kit.keeper, "#000000", 0.25));
+    r(9, 11, 6, 1, kit.ktrim);
+    r(11, 14, 2, 4, kit.ktrim);
+    // head
+    r(10, 10, 4, 1, mix(kit.skin, "#000000", 0.3));
+    r(9, 4, 6, 6, kit.skin);
+    r(9, 3, 6, 2, kit.hair);
+    r(9, 5, 1, 2, kit.hair);
+    r(10, 6, 1, 1, "#14100c"); r(13, 6, 1, 1, "#14100c");
+    if (pose === 0) {
+      r(4, 12, 3, 3, kit.keeper); r(17, 12, 3, 3, kit.keeper);
+      r(3, 15, 3, 4, kit.keeper); r(18, 15, 3, 4, kit.keeper);
+      r(1, 19, 4, 3, glove); r(19, 19, 4, 3, glove);
+      r(1, 21, 4, 1, gloveD); r(19, 21, 4, 1, gloveD);
+    } else {
+      r(5, 7, 3, 5, kit.keeper); r(16, 7, 3, 5, kit.keeper);
+      r(5, 2, 3, 5, kit.keeper); r(16, 2, 3, 5, kit.keeper);
+      r(4, -3, 4, 5, glove); r(16, -3, 4, 5, glove);
+      r(4, 1, 4, 1, gloveD); r(16, 1, 4, 1, gloveD);
+    }
+    keeperCache[key] = c;
+    return c;
+  }
+
+  var M_TEAM_COL = "#f4f4f4";
+  function makeStadium(variant, r) {
+    var c = mk(W, H), x = c.getContext("2d");
+    // Night sky + roof.
+    x.fillStyle = C.night;
+    x.fillRect(0, 0, W, 74);
+    x.fillStyle = "#081c10";
+    x.fillRect(0, 0, W, 9);
+    x.fillStyle = "#0d2a19";
+    x.fillRect(0, 9, W, 1);
+    for (var bx = 0; bx < W; bx += 16) { x.fillStyle = "#0b2215"; x.fillRect(bx, 0, 1, 9); }
+    // Crowd tiers: chunky, dim fans with a few bright scarves.
+    var rows = [];
+    for (var y = 13; y < 69; y += 4) if (y !== 29 && y !== 49) rows.push(y);
+    var rr = mulberry(4242);
+    for (var ri = 0; ri < rows.length; ri++) {
+      var ry = rows[ri];
+      var shade = clamp((ry - 10) / 58, 0, 1);
+      for (var fx = (ri % 2) * 2; fx < W; fx += 4) {
+        var q = rr(), pick = rr(), arms = rr(), bob = rr(), jit = rr();
+        if (q < 0.05) continue;
+        var away = fx > 232 && fx < 300 && ry < 60;
+        var col = away ? (pick < 0.6 ? M_TEAM_COL : "#9fb7ab") : pick < 0.45 ? C.red : pick < 0.66 ? C.white : pick < 0.8 ? C.gold : pick < 0.9 ? C.accent : "#3d6fd9";
+        var bright = q > 0.93;
+        col = mix(col, C.night, bright ? 0.25 : 0.68 - shade * 0.3);
+        var head = mix(pick < 0.5 ? "#e0a77a" : "#8e5a38", C.night, 0.62 - shade * 0.3);
+        var yy = ry;
+        if (variant === 1 && bob < 0.3) yy -= 1;
+        if (variant === 2 && bob < 0.7) yy -= 1;
+        var xx = Math.round(fx + (jit - 0.5));
+        x.fillStyle = col;
+        x.fillRect(xx, yy, 3, 2);
+        x.fillStyle = head;
+        x.fillRect(xx + 1, yy - 1, 1, 1);
+        if ((variant === 2 && arms < 0.6) || (variant === 1 && arms < 0.07)) {
+          x.fillStyle = col;
+          x.fillRect(xx - 1, yy - 2, 1, 2);
+          x.fillRect(xx + 3, yy - 2, 1, 2);
+        }
+        if (bright && pick < 0.45) {
+          x.fillStyle = mix(C.white, C.night, 0.3);
+          x.fillRect(xx, yy + 1, 3, 1);
+        }
+      }
+    }
+    // aisles + tier rails
+    x.fillStyle = "#03100a";
+    x.fillRect(0, 29, W, 2);
+    x.fillRect(0, 49, W, 2);
+    for (var ax = 52; ax < W; ax += 108) x.fillRect(ax, 10, 3, 60);
+    x.fillStyle = "#123824";
+    x.fillRect(0, 31, W, 1);
+    x.fillRect(0, 51, W, 1);
+    // Flags/banners in the stands.
+    x.fillStyle = mix(C.red, C.night, 0.3);
+    x.fillRect(70, 40, 22, 6);
+    x.fillStyle = mix(C.white, C.night, 0.3);
+    x.fillRect(74, 42, 14, 2);
+    x.fillStyle = mix(C.gold, C.night, 0.35);
+    x.fillRect(176, 20, 18, 5);
+    x.fillStyle = mix(C.accent, C.night, 0.4);
+    x.fillRect(130, 58, 26, 5);
+    // Floodlight towers.
+    LAMPS.forEach(function (p) {
+      x.fillStyle = "#0e2216";
+      x.fillRect(p[0] - 2, 0, 31, 12);
+      for (var ly = 0; ly < 2; ly++) for (var lx = 0; lx < 6; lx++) {
+        x.fillStyle = (lx + ly) % 3 === 0 ? "#fffbe3" : "#e8f4ff";
+        x.fillRect(p[0] + lx * 5, 2 + ly * 4, 3, 3);
+      }
+    });
+    // Ad boards.
+    x.fillStyle = "#020a05";
+    x.fillRect(0, BOARD_Y, W, 17);
+    x.fillStyle = "#0b2a17";
+    x.fillRect(0, BOARD_Y, W, 1);
+    x.fillRect(0, BOARD_Y + 16, W, 1);
+    for (var bxx = 0; bxx < W; bxx += 64) x.fillRect(bxx, BOARD_Y + 1, 1, 15);
+    // Pitch: mowing stripes by depth.
+    for (var py = BOARD_Y + 17; py < H; py++) {
+      var z = (CAM_H * FOC) / (py + 0.5 - HOR) - CAM_D;
+      var stripe = Math.floor((z + 30) / 1.6) % 2;
+      var base = stripe ? "#1f8a45" : "#1a7a3c";
+      var dark = clamp((py - 88) / 92, 0, 1);
+      if (z > 14.6) base = "#174f2c";
+      x.fillStyle = mix(base, "#0f5a2e", 0.15 + dark * 0.15);
+      x.fillRect(0, py, W, 1);
+    }
+    // Floodlight pools + vignette on grass.
+    var pool = x.createRadialGradient(160, 110, 10, 160, 120, 180);
+    pool.addColorStop(0, "rgba(220,255,200,0.16)");
+    pool.addColorStop(1, "rgba(0,0,0,0.28)");
+    x.fillStyle = pool;
+    x.fillRect(0, BOARD_Y + 17, W, H - BOARD_Y - 17);
+    // Worn patches (goalmouth + spot).
+    x.fillStyle = "rgba(120,140,70,0.22)";
+    x.beginPath();
+    x.ellipse(160, 99, 62, 5, 0, 0, Math.PI * 2);
+    x.fill();
+    x.beginPath();
+    x.ellipse(160, 161, 26, 8, 0, 0, Math.PI * 2);
+    x.fill();
+    // Lines.
+    x.fillStyle = "rgba(244,244,244,0.85)";
+    var gl = proj(0, 0, GOAL_Z).y;
+    x.fillRect(0, Math.round(gl), W, 1);
+    var six = proj(0, 0, GOAL_Z - 5.5).y;
+    x.fillRect(0, Math.round(six), W, 1);
+    [-1, 1].forEach(function (s) {
+      var a = proj(s * 9.16, 0, GOAL_Z), b = proj(s * 9.16, 0, GOAL_Z - 5.5);
+      pline(x, a.x, a.y, b.x, b.y);
+      var a2 = proj(s * 20.16, 0, GOAL_Z), b2 = proj(s * 20.16, 0, GOAL_Z - 10);
+      pline(x, a2.x, a2.y, b2.x, b2.y);
+    });
+    x.fillStyle = "rgba(244,244,244,0.9)";
+    var sp = proj(0, 0, 0);
+    x.fillRect(Math.round(sp.x) - 4, Math.round(sp.y) - 1, 9, 3);
+    x.fillRect(Math.round(sp.x) - 3, Math.round(sp.y) - 2, 7, 1);
+    return c;
+  }
+
+  function makeNet() {
+    var c = mk(W, H), x = c.getContext("2d");
+    x.fillStyle = "rgba(230,240,232,0.30)";
+    // roof + back: polylines across x
+    var nx = 24;
+    for (var i = 0; i <= nx; i++) {
+      var wx = -GW + (i / nx) * GW * 2;
+      var a = proj(wx, GH, GOAL_Z), b = proj(wx, 2.2, GOAL_Z + 1.0), cc = proj(wx, 0, GOAL_Z + 2.2);
+      pline(x, a.x, a.y, b.x, b.y);
+      pline(x, b.x, b.y, cc.x, cc.y);
+    }
+    for (var j = 0; j <= 9; j++) {
+      var u = j / 9, y = 2.2 * (1 - u), z = GOAL_Z + 1.0 + 1.2 * u;
+      var p0 = proj(-GW, y, z), p1 = proj(GW, y, z);
+      pline(x, p0.x, p0.y, p1.x, p1.y);
+    }
+    var rf0 = proj(-GW, 2.32, GOAL_Z + 0.5), rf1 = proj(GW, 2.32, GOAL_Z + 0.5);
+    pline(x, rf0.x, rf0.y, rf1.x, rf1.y);
+    // sides
+    [-1, 1].forEach(function (s) {
+      for (var k = 0; k <= 8; k++) {
+        var yy = (k / 8) * GH;
+        var zb = yy > 2.2 ? GOAL_Z + 1.0 : GOAL_Z + 1.0 + 1.2 * (1 - yy / 2.2);
+        var q0 = proj(s * GW, yy, GOAL_Z), q1 = proj(s * GW, Math.min(yy, 2.2), zb);
+        pline(x, q0.x, q0.y, q1.x, q1.y);
+      }
+      for (var m = 1; m <= 4; m++) {
+        var zz = GOAL_Z + (m / 4) * 2.2;
+        var top = zz <= GOAL_Z + 1 ? 2.44 - 0.24 * (zz - GOAL_Z) : 2.2 * (1 - (zz - GOAL_Z - 1) / 1.2);
+        var r0 = proj(s * GW, 0, zz), r1 = proj(s * GW, top, zz);
+        pline(x, r0.x, r0.y, r1.x, r1.y);
+      }
+    });
+    return c;
+  }
+
+  function makeFrame() {
+    var c = mk(W, H), x = c.getContext("2d");
+    var l = proj(-GW, 0, GOAL_Z), r = proj(GW, 0, GOAL_Z), t = proj(0, GH, GOAL_Z);
+    var lx = Math.round(l.x), rx = Math.round(r.x), ty = Math.round(t.y), by = Math.round(l.y);
+    // back stanchions
+    x.fillStyle = "rgba(200,210,205,0.55)";
+    var bl = proj(-GW, 0, GOAL_Z + 2.2), bt = proj(-GW, 2.2, GOAL_Z + 1.0);
+    pline(x, bl.x, bl.y, bt.x, bt.y);
+    var br = proj(GW, 0, GOAL_Z + 2.2), btr = proj(GW, 2.2, GOAL_Z + 1.0);
+    pline(x, br.x, br.y, btr.x, btr.y);
+    pline(x, bt.x, bt.y, btr.x, btr.y);
+    // posts + bar
+    x.fillStyle = "#d6dcd8";
+    x.fillRect(lx - 1, ty, 3, by - ty + 1);
+    x.fillRect(rx - 1, ty, 3, by - ty + 1);
+    x.fillRect(lx - 1, ty - 1, rx - lx + 3, 3);
+    x.fillStyle = "#ffffff";
+    x.fillRect(lx - 1, ty, 1, by - ty + 1);
+    x.fillRect(rx - 1, ty, 1, by - ty + 1);
+    x.fillRect(lx - 1, ty - 1, rx - lx + 3, 1);
+    x.fillStyle = "rgba(0,0,0,0.25)";
+    x.fillRect(lx - 1, by + 1, 4, 1);
+    x.fillRect(rx - 1, by + 1, 4, 1);
+    return c;
+  }
+
+  // ------------------------------------------------------------------ state
+  var demo, M, ball, shot, kp, aim, charge, st, fx, ai, ptrAim, scoreTotal;
+
+  function newMatch(g, round) {
+    M = { round: round, team: TEAMS[round], pk: [], ck: [], phase: "intro", t: 0, winner: null, whistled: false, n: 0 };
+    banner(M.team.round, C.gold, "VS " + M.team.name, 2.0);
+    if (kp) { kp.kit = M.team; kp.dive = null; kp.catchBall = false; kp.x0 = 0; }
+    if (st) { st.kit = US; st.state = "idle"; st.x = st.fx = 128; st.y = st.fy = 182; }
+    if (ball) resetBall();
+    if (!demo) g.tone({ freq: 392, dur: 0.12, vol: 0.2, type: "triangle" });
+  }
+
+  function reset(g, isDemo) {
+    demo = isDemo;
+    fx = { banners: [], pops: [], net: null, cheer: 0, fade: 0, fadeLabel: "", flashes: [], drum: 0 };
+    ai = { plan: null };
+    ptrAim = false;
+    scoreTotal = 0;
+    ball = { x: 0, y: BALL_R, z: 0, vx: 0, vy: 0, vz: 0, mode: "spot", spin: 0, held: false };
+    shot = null;
+    kp = { kit: TEAMS[0], x0: 0, dive: null, catchBall: false, sway: 0 };
+    aim = { x: 0, y: 1.0 };
+    charge = { on: false, t: 0, src: "", power: 0 };
+    st = { kit: US, x: 124, y: 178, state: "idle", t: 0, fx: 124, fy: 178, tx: 139, ty: 168, dur: 0.45, stutter: 0, kickT: 0 };
+    newMatch(g, 0);
+  }
+
+  function banner(text, color, sub, life) {
+    fx.banners.push({ text: text, color: color, sub: sub || "", t: 0, life: life || 1.7 });
+    if (fx.banners.length > 3) fx.banners.shift();
+  }
+
+  function goalsOf(arr) { var n = 0; for (var i = 0; i < arr.length; i++) if (arr[i]) n++; return n; }
+
+  function decided() {
+    var p = M.pk, c = M.ck, pg = goalsOf(p), cg = goalsOf(c);
+    if (p.length <= 5 && c.length <= 5) {
+      if (pg > cg + (5 - c.length)) return "p";
+      if (cg > pg + (5 - p.length)) return "c";
+      return null;
+    }
+    if (p.length === c.length && pg !== cg) return pg > cg ? "p" : "c";
+    return null;
+  }
+
+  function resetBall() {
+    ball.x = 0; ball.y = BALL_R; ball.z = 0;
+    ball.vx = ball.vy = ball.vz = 0;
+    ball.mode = "spot";
+    fx.net = null;
+  }
+
+  function nextTurn(g) {
+    var w = decided();
+    if (w) {
+      M.phase = "end";
+      M.t = 0;
+      M.winner = w;
+      if (w === "p") {
+        banner(M.round === 2 ? "CHAMPIONS!" : "YOU WIN!", C.gold, M.round === 2 ? "THE CUP IS YOURS" : "ON TO THE " + TEAMS[M.round + 1].round, 2.6);
+        if (!demo) {
+          var bonus = 300 * (M.round + 1);
+          g.addScore(bonus);
+          g.sfx("win");
+          swell(0.4, 3.2, 900, 1700);
+          fx.cheer = 3;
+        }
+      } else {
+        banner("ELIMINATED", C.red, M.team.name + " GO THROUGH", 2.6);
+        if (!demo) { swell(0.16, 2.4, 700, 380); g.tone({ freq: 330, to: 160, dur: 0.9, vol: 0.25, type: "triangle" }); }
+      }
+      return;
+    }
+    resetBall();
+    shot = null;
+    charge.on = false;
+    M.whistled = false;
+    M.n++;
+    fx.fade = 0.5;
+    if (M.pk.length === M.ck.length) {
+      M.phase = "p_aim";
+      fx.fadeLabel = (M.pk.length >= 5 ? "SUDDEN DEATH · " : "KICK " + (M.pk.length + 1) + " · ") + "YOUR SHOT";
+      st.kit = US;
+      kp.kit = M.team;
+      st.state = "idle"; st.x = st.fx = 128; st.y = st.fy = 182; st.t = 0;
+      aim.x = 0; aim.y = 1.0;
+    } else {
+      M.phase = "c_ready";
+      fx.fadeLabel = "SAVE IT!";
+      st.kit = M.team;
+      kp.kit = US;
+      st.state = "idle"; st.x = st.fx = 118; st.y = st.fy = 186; st.t = 0;
+    }
+    kp.x0 = 0; kp.dive = null; kp.catchBall = false; kp.sway = 0;
+    M.t = 0;
+  }
+
+  // ------------------------------------------------------------------ keeper
+  function kPose() {
+    var d = kp.dive;
+    if (!d || d.t < d.delay) {
+      return { cx: kp.x0, cy: 0.95, ang: 0, standing: true };
+    }
+    var tt = d.t - d.delay;
+    var p = clamp(tt / d.dur, 0, 1), e = 1 - Math.pow(1 - p, 2.2);
+    var cx = d.c0x + (d.c1x - d.c0x) * e;
+    var cy = d.c0y + (d.c1y - d.c0y) * e + (d.side ? Math.sin(p * Math.PI) * 0.22 : 0);
+    var ang = d.ang1 * e;
+    if (tt > d.dur && d.side) {
+      // fall to the turf after the stretch
+      var f = clamp((tt - d.dur) / 0.35, 0, 1);
+      cy = cy + (0.32 - cy) * f * f;
+      ang = ang + ((d.ang1 > 0 ? 1.5 : -1.5) - ang) * f;
+    } else if (tt > d.dur && !d.side) {
+      var f2 = clamp((tt - d.dur) / 0.3, 0, 1);
+      cy = cy + (0.95 - cy) * f2;
+    }
+    return { cx: cx, cy: cy, ang: ang, standing: false };
+  }
+
+  function startDive(tx, ty, delay, dur, reach) {
+    if (kp.dive) return;
+    var hipX = kp.x0, hipY = 0.85;
+    var dx = tx - hipX, dy = ty - hipY;
+    var d = { t: 0, delay: delay, dur: dur, c0x: kp.x0, c0y: 0.95, tx: tx, ty: ty, side: false };
+    if (Math.abs(dx) < 0.7) {
+      // stay central: little hop toward the ball, arms up
+      d.c1x = kp.x0 + dx * 0.7;
+      d.c1y = clamp(ty - 0.95, 0.85, 1.35);
+      d.ang1 = dx * 0.25;
+    } else {
+      var len = Math.sqrt(dx * dx + dy * dy), r = Math.min(len, reach);
+      var ux = dx / len, uy = dy / len;
+      var hx = hipX + ux * r, hy = hipY + uy * r;
+      d.c1x = hx - ux * 1.15;
+      d.c1y = Math.max(0.42, hy - uy * 1.15);
+      d.ang1 = Math.atan2(ux, Math.max(-0.2, uy));
+      d.side = true;
+    }
+    kp.dive = d;
+  }
+
+  function keeperBlocks(bx, by) {
+    var p = kPose();
+    if (p.standing) {
+      if (segDist(bx, by, p.cx, 0.1, p.cx, 1.85) < KR + BALL_R) return true;
+      return segDist(bx, by, p.cx - 0.62, 0.85, p.cx + 0.62, 0.85) < 0.16 + BALL_R;
+    }
+    var ux = Math.sin(p.ang), uy = Math.cos(p.ang);
+    var fx0 = p.cx - ux * 0.95, fy0 = p.cy - uy * 0.95, hx = p.cx + ux * 1.18, hy = p.cy + uy * 1.18;
+    return segDist(bx, by, fx0, fy0, hx, hy) < KR + BALL_R;
+  }
+
+  function cpuKeeperReact(g, s) {
+    var lv = M.round + (M.pk.length > 5 ? 0.5 : 0);
+    var read = 0.3 + 0.1 * lv + (1 - s.power) * 0.38;
+    var tx, ty;
+    if (g.rand() < read) {
+      tx = s.tx + gauss(g) * (0.5 - 0.1 * lv);
+      ty = s.ty + gauss(g) * 0.35;
+    } else if (g.rand() < 0.18) {
+      tx = kp.x0 + g.rand(-0.4, 0.4);
+      ty = g.rand(0.8, 1.8);
+    } else {
+      var side = Math.abs(s.tx) < 0.6 ? (g.chance(0.5) ? 1 : -1) : -Math.sign(s.tx);
+      tx = side * g.rand(1.6, 3.3);
+      ty = g.rand(0.3, 2.1);
+    }
+    startDive(clamp(tx, -GW - 0.3, GW + 0.3), clamp(ty, 0.2, 2.6), clamp(0.2 - 0.04 * lv + g.rand(0, 0.06), 0.06, 0.3), 0.52 - 0.04 * lv, 3.0);
+  }
+
+  // ------------------------------------------------------------------ shots
+  function lockPlayerShot(g, power) {
+    var sig = 0.12 + 1.5 * Math.pow(Math.max(0, power - 0.68), 2) + (power < 0.3 ? 0.1 : 0);
+    var lift = Math.max(0, power - 0.86) * 4.2;
+    shot = {
+      by: "p", power: power,
+      tx: aim.x + gauss(g) * sig, ty: Math.max(0.12, aim.y + gauss(g) * sig * 0.8 + lift),
+      curve: g.rand(-0.25, 0.25), t: 0,
+    };
+    shot.T = GOAL_Z / (11 + 14 * power);
+    st.state = "run";
+    st.t = 0;
+    st.fx = st.x; st.fy = st.y;
+    st.tx = 141; st.ty = 172;
+    st.dur = 0.42;
+    st.stutter = 0;
+    M.phase = "runup";
+    M.t = 0;
+  }
+
+  function cpuShot(g) {
+    var lv = M.round + (M.ck.length >= 5 ? 0.5 : 0);
+    var committed = kp.dive ? Math.sign(kp.dive.tx - kp.x0) : 0;
+    var side;
+    if (committed && g.rand() < 0.45 + 0.15 * lv) side = -committed;
+    else if (kp.x0 > 0.2) side = g.chance(0.75) ? -1 : 1;
+    else if (kp.x0 < -0.2) side = g.chance(0.75) ? 1 : -1;
+    else side = g.chance(0.5) ? 1 : -1;
+    var tx = side * g.rand(1.5, 3.3), ty = g.rand(0.2, 2.15);
+    if (g.rand() < 0.12) { tx = g.rand(-0.6, 0.6); ty = g.rand(0.4, 1.9); }
+    var power = clamp(g.rand(0.45, 0.78) + 0.07 * lv, 0.3, 1);
+    tx += gauss(g) * 0.22;
+    ty += gauss(g) * 0.18;
+    if (g.rand() < 0.07 - 0.015 * lv) {
+      if (g.chance(0.5)) tx = side * g.rand(3.75, 4.3);
+      else ty = g.rand(2.5, 3.1);
+    }
+    shot = { by: "c", power: power, tx: tx, ty: clamp(ty, 0.12, 3.2), curve: g.rand(-0.2, 0.2), t: 0 };
+    shot.T = GOAL_Z / (11 + 14 * power);
+  }
+
+  function kick(g) {
+    ball.mode = "flight";
+    shot.t = 0;
+    st.state = "kick";
+    st.t = 0;
+    M.phase = "flight";
+    M.t = 0;
+    if (!demo) {
+      sKick(g, shot.power);
+      crowdLevel(0.1);
+    }
+    g.shake(shot.power > 0.8 ? 2 : 1, 0.12);
+    var bp = proj(0, BALL_R, 0);
+    g.burst(bp.x, bp.y + 3, { n: 8, colors: ["#3a7a3a", "#5a9a4a", "#2b5a2b"], speed: 50, life: 0.4, angle: -Math.PI / 2, spread: 2.2, gravity: 140 });
+    if (shot.by === "p") cpuKeeperReact(g, shot);
+  }
+
+  function shotPos(s, tt) {
+    var u = clamp(tt / s.T, 0, 1.4);
+    var arc = 0.25 + (1 - s.power) * 0.9;
+    return {
+      x: s.tx * u + s.curve * Math.sin(Math.PI * Math.min(u, 1)) * 0.7,
+      y: BALL_R + (s.ty - BALL_R) * u + arc * 4 * u * (1 - u),
+      z: GOAL_Z * u,
+    };
+  }
+
+  function arrive(g) {
+    var bx = ball.x, by = ball.y;
+    var ax = Math.abs(bx), R = BALL_R + POST_R;
+    var onFrame = ax < GW + R && by < GH + R;
+    var res;
+    if (onFrame && keeperBlocks(bx, by)) res = "save";
+    else if (by < GH + R && Math.abs(ax - GW) < R) res = "post";
+    else if (ax < GW + R && Math.abs(by - GH) < R) res = "bar";
+    else if (ax > GW || by > GH) res = by > GH && ax < GW + 0.6 ? "over" : "wide";
+    else res = "goal";
+    // velocity at arrival (finite difference)
+    var a = shotPos(shot, shot.T - 0.02), b = shotPos(shot, shot.T);
+    ball.vx = (b.x - a.x) / 0.02;
+    ball.vy = (b.y - a.y) / 0.02;
+    ball.vz = (b.z - a.z) / 0.02;
+    ball.mode = "free";
+    var pose = kPose();
+    var mine = shot.by === "p";
+    var goal = res === "goal";
+    if (res === "save") {
+      if (shot.power < 0.42 && Math.abs(bx - pose.cx) < 1.4) {
+        kp.catchBall = true;
+        ball.mode = "held";
+      } else {
+        ball.vz = -ball.vz * 0.22;
+        ball.vx = Math.sign(bx - pose.cx || 1) * g.rand(2.5, 5) + ball.vx * 0.2;
+        ball.vy = g.rand(1.5, 4);
+        if (ax > 2.6) { ball.vz = 1.2; ball.vx = Math.sign(bx) * 6; }
+      }
+      if (!demo) { g.noise({ dur: 0.07, filter: 4200, vol: 0.45 }); g.tone({ freq: 210, to: 120, dur: 0.1, vol: 0.3, type: "triangle" }); }
+      g.burst(proj(bx, by, GOAL_Z).x, proj(bx, by, GOAL_Z).y, { n: 14, colors: ["#ffffff", C.gold, C.accent], speed: 70, life: 0.45 });
+      g.shake(3, 0.2);
+    } else if (res === "post" || res === "bar") {
+      ball.vz = -ball.vz * 0.35;
+      if (res === "post") ball.vx = -Math.sign(bx) * g.rand(1.5, 3.5) + ball.vx * 0.2;
+      else ball.vy = by < GH ? -2 : 3;
+      if (!demo) {
+        g.tone({ freq: 1046, dur: 0.5, vol: 0.18, type: "triangle" });
+        g.tone({ freq: 1568, dur: 0.38, vol: 0.12, type: "triangle" });
+        g.tone({ freq: 2093, dur: 0.25, vol: 0.08, type: "sine" });
+      }
+      g.shake(4, 0.25);
+      var pp = proj(bx, by, GOAL_Z);
+      g.burst(pp.x, pp.y, { n: 10, colors: ["#ffffff", "#d6dcd8"], speed: 60, life: 0.35 });
+    }
+    // Record + react.
+    var label, color, sub = "";
+    if (mine) {
+      M.pk.push(goal);
+      if (goal) {
+        var top = ax > 2.5 && by > 1.55;
+        label = top ? "GOLAZO!" : "GOAL!";
+        color = top ? C.gold : C.accent;
+        if (!demo) {
+          g.addScore(top ? 150 : 100);
+          scoreTotal++;
+          sub = top ? "TOP BINS  +150" : "+100";
+        }
+      } else {
+        label = res === "save" ? (kp.catchBall ? "CAUGHT!" : "SAVED!") : res === "post" ? "OFF THE POST!" : res === "bar" ? "CROSSBAR!" : res === "over" ? "OVER THE BAR!" : "WIDE!";
+        color = C.red;
+      }
+    } else {
+      M.ck.push(goal);
+      if (goal) { label = "THEY SCORE"; color = "#9fb7ab"; }
+      else {
+        label = res === "save" ? (kp.catchBall ? "WHAT A CATCH!" : "SAVED!") : res === "post" ? "POST! PHEW!" : res === "bar" ? "CROSSBAR!" : "MISSED!";
+        color = C.gold;
+        if (res === "save" && !demo) { g.addScore(150); sub = "+150"; }
+      }
+    }
+    var good = (mine && goal) || (!mine && !goal);
+    banner(label, color, sub, 1.7);
+    if (!demo) {
+      if (good) {
+        swell(goal || res === "save" ? 0.42 : 0.3, 2.4, 900, 1650);
+        fx.cheer = 2.2;
+        g.tone({ freq: 523, dur: 0.1, vol: 0.22, type: "square" });
+        g.tone({ freq: 659, dur: 0.1, vol: 0.22, type: "square", delay: 0.09 });
+        g.tone({ freq: 784, dur: 0.22, vol: 0.22, type: "square", delay: 0.18 });
+        g.flash(goal ? C.accent : C.gold, 0.22, 0.22);
+        for (var i = 0; i < 4; i++) g.burst(g.rand(30, 290), 4, { n: 14, colors: [C.red, C.white, C.gold, C.accent], speed: 40, life: 1.6, gravity: 60, angle: Math.PI / 2, spread: 2.4 });
+      } else {
+        swell(0.2, 1.6, 750, 360);
+        if (!mine && goal) g.tone({ freq: 220, to: 150, dur: 0.4, vol: 0.2, type: "triangle" });
+      }
+    }
+    M.phase = "result";
+    M.t = 0;
+    M.res = res;
+  }
+
+  // ------------------------------------------------------------------ update
+  function updateBall(g, dt) {
+    if (ball.mode === "flight") {
+      shot.t += dt;
+      var p = shotPos(shot, Math.min(shot.t, shot.T));
+      ball.x = p.x; ball.y = p.y; ball.z = p.z;
+      ball.spin += dt * (8 + shot.power * 20);
+      if (shot.t >= shot.T) arrive(g);
+    } else if (ball.mode === "free") {
+      var SUB = 3, h = dt / SUB;
+      for (var s = 0; s < SUB; s++) {
+        ball.vy -= GRAVITY * h;
+        ball.x += ball.vx * h;
+        ball.y += ball.vy * h;
+        ball.z += ball.vz * h;
+        if (M.res === "goal" && ball.z > GOAL_Z) {
+          var back = ball.y > 2.2 ? GOAL_Z + 1.0 : GOAL_Z + 1.0 + 1.2 * (1 - ball.y / 2.2);
+          if (ball.z > back - 0.12 && ball.vz > 0) {
+            if (!fx.net) {
+              fx.net = { x: ball.x, y: ball.y, z: back, t: 0 };
+              if (!demo) g.noise({ dur: 0.4, filter: 3200, to: 600, vol: 0.3 });
+            }
+            ball.z = back - 0.12;
+            ball.vz = 0;
+            ball.vx *= 0.3;
+            ball.vy = Math.min(ball.vy, 0);
+          }
+          if (Math.abs(ball.x) > GW - BALL_R) { ball.x = Math.sign(ball.x) * (GW - BALL_R); ball.vx *= -0.3; }
+          if (ball.y > GH - BALL_R) { ball.y = GH - BALL_R; ball.vy = -Math.abs(ball.vy) * 0.3; }
+        }
+        if (ball.z > 14.3) { ball.z = 14.3; ball.vz = -Math.abs(ball.vz) * 0.3; }
+        if (ball.y < BALL_R) {
+          ball.y = BALL_R;
+          if (ball.vy < 0) {
+            if (ball.vy < -2 && !demo) g.tone({ freq: 140, to: 80, dur: 0.06, vol: 0.12, type: "sine" });
+            ball.vy = -ball.vy * 0.45;
+            ball.vx *= 0.8;
+            ball.vz *= 0.8;
+          }
+        }
+      }
+      ball.vx *= 1 - dt * 0.5;
+      ball.vz *= 1 - dt * 0.5;
+      ball.spin += dt * Math.hypot(ball.vx, ball.vz) * 3;
+    } else if (ball.mode === "held") {
+      var pose = kPose(), ux = Math.sin(pose.ang), uy = Math.cos(pose.ang);
+      ball.x = pose.cx + ux * 1.05;
+      ball.y = pose.cy + uy * 1.05;
+      ball.z = GOAL_Z - 0.2;
+    }
+  }
+
+  function updateStriker(dt) {
+    st.t += dt;
+    if (st.state === "run") {
+      var tt = st.t;
+      if (st.stutter && tt > st.dur * 0.55 && tt < st.dur * 0.55 + st.stutter) tt = st.dur * 0.55;
+      else if (st.stutter && tt >= st.dur * 0.55 + st.stutter) tt -= st.stutter;
+      var k = clamp(tt / st.dur, 0, 1);
+      st.x = st.fx + (st.tx - st.fx) * k;
+      st.y = st.fy + (st.ty - st.fy) * k;
+    }
+  }
+
+  function aiAim(g, dt) {
+    if (!ai.plan) {
+      var side = g.chance(0.5) ? 1 : -1;
+      ai.plan = { wait: g.rand(0.5, 1.0), tx: g.chance(0.2) ? g.rand(-0.5, 0.5) : side * g.rand(1.8, 3.1), ty: g.rand(0.4, 2.1), power: g.rand(0.5, 0.86) };
+    }
+    aim.x += clamp(ai.plan.tx - aim.x, -3 * dt, 3 * dt);
+    aim.y += clamp(ai.plan.ty - aim.y, -2 * dt, 2 * dt);
+    ai.plan.wait -= dt;
+    if (M.phase === "p_aim" && ai.plan.wait <= 0 && Math.abs(ai.plan.tx - aim.x) < 0.05) {
+      charge.on = true; charge.t = 0; charge.src = "ai";
+      M.phase = "p_charge";
+    }
+    if (M.phase === "p_charge" && charge.power >= ai.plan.power) {
+      lockPlayerShot(g, charge.power);
+      ai.plan = null;
+    }
+  }
+
+  function aiKeep(g) {
+    if (kp.dive) return;
+    if (!ai.keep) ai.keep = { at: g.rand(-0.15, 0.2), right: g.chance(0.5) };
+    var trigger = M.phase === "flight" ? M.t >= ai.keep.at : M.phase === "c_runup" && ai.keep.at < 0 && st.t > st.dur + (st.stutter || 0) + ai.keep.at;
+    if (trigger) {
+      var guessX = M.phase === "flight" && shot && g.chance(0.6) ? shot.tx : (ai.keep.right ? 1 : -1) * g.rand(1.4, 3);
+      startDive(guessX, g.rand(0.4, 1.9), 0, 0.42, 3.2);
+      ai.keep = null;
+    }
+  }
+
+  function playerDive(g) {
+    var inp = g.input, p = g.pointer;
+    if (kp.dive) return;
+    var go = false, tx = 0, ty = 1.1;
+    if (inp.pressed("a")) {
+      var dx = inp.x, dy = -inp.y;
+      tx = kp.x0 + (Math.abs(dx) > 0.3 ? Math.sign(dx) * 3.0 : 0);
+      ty = dy > 0.3 ? 2.1 : dy < -0.3 ? 0.35 : Math.abs(dx) > 0.3 ? 1.1 : 1.6;
+      go = true;
+    } else if (p.pressed && g.time > 0.3) {
+      tx = (p.x - CX) / KG;
+      ty = CAM_H - (p.y - HOR) / KG;
+      go = true;
+    }
+    if (go) {
+      startDive(clamp(tx, -GW - 0.4, GW + 0.4), clamp(ty, 0.25, 2.6), 0, 0.42, 3.2);
+      if (!demo) g.noise({ dur: 0.18, filter: 1500, to: 500, vol: 0.15 });
+    }
+  }
+
+  function playerAim(g, dt) {
+    var inp = g.input, p = g.pointer;
+    if (p.moved || p.pressed) ptrAim = true;
+    if (Math.abs(inp.x) > 0.2 || Math.abs(inp.y) > 0.2) ptrAim = false;
+    if (ptrAim) {
+      aim.x = (p.x - CX) / KG;
+      aim.y = CAM_H - (p.y - HOR) / KG;
+    } else {
+      aim.x += inp.x * 3.4 * dt;
+      aim.y -= inp.y * 2.4 * dt;
+    }
+    aim.x = clamp(aim.x, -4.3, 4.3);
+    aim.y = clamp(aim.y, 0.15, 3.0);
+    if (M.phase === "p_aim") {
+      if (inp.pressed("a")) { charge.on = true; charge.t = 0; charge.src = "key"; M.phase = "p_charge"; }
+      else if (p.pressed && g.time > 0.3) { charge.on = true; charge.t = 0; charge.src = "ptr"; M.phase = "p_charge"; }
+    } else if (M.phase === "p_charge") {
+      var rel = charge.src === "key" ? inp.released("a") || !inp.a : p.released || !p.down;
+      if (rel) lockPlayerShot(g, charge.power);
+    }
+  }
+
+  function step(g, dt) {
+    M.t += dt;
+    fx.fade = Math.max(0, fx.fade - dt);
+    fx.cheer = Math.max(0, fx.cheer - dt);
+    for (var i = fx.banners.length - 1; i >= 0; i--) {
+      fx.banners[i].t += dt;
+      if (fx.banners[i].t > fx.banners[i].life) fx.banners.splice(i, 1);
+    }
+    if (fx.net) fx.net.t += dt;
+    var ph = M.phase;
+    if (ph === "intro") {
+      if (M.t > 2.1) nextTurn(g);
+    } else if (ph === "p_aim" || ph === "p_charge") {
+      if (!M.whistled && M.t > 0.45) { M.whistled = true; if (!demo) sWhistle(g); }
+      kp.sway += dt;
+      kp.x0 = Math.sin(kp.sway * 2.3) * 0.28;
+      if (ph === "p_charge") {
+        charge.t += dt;
+        charge.power = Math.min(1, charge.t / 0.95);
+        if (!demo && g.frame % 4 === 0) g.tone({ freq: 300 + charge.power * 600, dur: 0.03, vol: 0.05, type: "triangle" });
+      }
+      if (demo) aiAim(g, dt);
+      else playerAim(g, dt);
+      if (!demo) { fx.drum += dt; if (fx.drum > 0.62) { fx.drum = 0; sDrum(g, 1); } }
+    } else if (ph === "runup") {
+      if (st.t >= st.dur) kick(g);
+    } else if (ph === "c_ready") {
+      if (!demo) kp.x0 = clamp(kp.x0 + g.input.x * 2.2 * dt, -1.3, 1.3);
+      if (M.t > 0.95) {
+        M.phase = "c_runup";
+        M.t = 0;
+        if (!demo) sWhistle(g);
+        st.state = "run"; st.t = 0; st.fx = st.x; st.fy = st.y; st.tx = 141; st.ty = 172;
+        st.dur = 1.05 + g.rand(0, 0.25);
+        st.stutter = g.chance(0.3 + 0.1 * M.round) ? g.rand(0.2, 0.4) : 0;
+        ai.keep = null;
+        if (!demo) crowdLevel(0.08);
+      }
+    } else if (ph === "c_runup") {
+      if (!kp.dive && !demo) kp.x0 = clamp(kp.x0 + g.input.x * 2.2 * dt, -1.3, 1.3);
+      if (demo) aiKeep(g);
+      else playerDive(g);
+      if (!demo) { fx.drum += dt; if (fx.drum > 0.36) { fx.drum = 0; sDrum(g, 1.3); } }
+      if (st.t >= st.dur + st.stutter) {
+        cpuShot(g);
+        kick(g);
+      }
+    } else if (ph === "flight") {
+      if (shot && shot.by === "c") {
+        if (demo) aiKeep(g);
+        else playerDive(g);
+      }
+    } else if (ph === "result") {
+      if (M.t > 2.0) nextTurn(g);
+    } else if (ph === "end") {
+      if (M.t > 2.8) {
+        if (M.winner === "p" && M.round < 2) newMatch(g, M.round + 1);
+        else if (demo) newMatch(g, (M.round + 1) % 3);
+        else {
+          var pg = goalsOf(M.pk), cg = goalsOf(M.ck);
+          if (M.winner === "p") g.gameOver({ win: true, message: "CHAMPIONS!", sub: "3 SHOOTOUTS WON  ·  FINAL " + pg + "-" + cg, silent: true });
+          else g.gameOver({ message: "ELIMINATED", sub: M.team.round + "  ·  " + pg + "-" + cg + " VS " + M.team.name });
+          M.phase = "done";
+        }
+        if (M.phase !== "done") { resetBall(); st.state = "idle"; kp.dive = null; }
+      }
+    }
+    if (kp.dive) kp.dive.t += dt;
+    updateBall(g, dt);
+    updateStriker(dt);
+  }
+
+  // ------------------------------------------------------------------ drawing
+  function drawStriker(ctx, g) {
+    var k = st.kit, x = Math.round(st.x), y0 = Math.round(st.y);
+    var run = st.state === "run";
+    var ph = run ? Math.sin(st.t * 16) : 0;
+    var kicking = st.state === "kick" && st.t < 0.5;
+    var mineKit = k === US;
+    var cele = M.phase === "result" && shot && M.res === "goal" && ((shot.by === "p") === mineKit);
+    var hop = cele ? Math.round(Math.abs(Math.sin(M.t * 7)) * 4) : 0;
+    var y = y0 - hop;
+    ctx.fillStyle = "rgba(0,20,8,0.4)";
+    ctx.fillRect(x - 11, y0 - 1, 23, 3);
+    var skin = k.skin, skinD = mix(k.skin, "#000000", 0.25), boot = "#101410";
+    var sock = k.shirt;
+    function leg(lx, lift, col) {
+      var up = Math.max(0, lift);
+      ctx.fillStyle = col;
+      ctx.fillRect(lx, y - 17 - up, 5, 9);
+      ctx.fillStyle = sock;
+      ctx.fillRect(lx, y - 8 - up, 5, 6);
+      ctx.fillStyle = k.trim;
+      ctx.fillRect(lx, y - 8 - up, 5, 1);
+      ctx.fillStyle = boot;
+      ctx.fillRect(lx - 1, y - 2 - up, 6, 2);
+    }
+    if (kicking) {
+      leg(x - 7, 0, skinD);
+      var sw = clamp(st.t / 0.1, 0, 1), back = st.t < 0.04 ? 1 - st.t / 0.04 : 0;
+      var hx = x + 3, hy = y - 18;
+      var fx1 = x + 6 + sw * 13 - back * 6, fy1 = y - 4 - sw * 11 + back * 2;
+      for (var i = 0; i <= 10; i++) {
+        var kk = i / 10;
+        ctx.fillStyle = kk < 0.55 ? skin : sock;
+        ctx.fillRect(Math.round(hx + (fx1 - hx) * kk), Math.round(hy + (fy1 - hy) * kk), 5, 4);
+      }
+      ctx.fillStyle = boot;
+      ctx.fillRect(Math.round(fx1), Math.round(fy1) + 1, 6, 3);
+    } else {
+      var lA = Math.round(ph * 3);
+      leg(x - 7, lA, skinD);
+      leg(x + 2, -lA, skin);
+    }
+    // shorts
+    ctx.fillStyle = k.shorts;
+    ctx.fillRect(x - 8, y - 24, 16, 8);
+    ctx.fillStyle = mix(k.shorts, "#000000", 0.25);
+    ctx.fillRect(x - 8, y - 17, 16, 1);
+    ctx.fillRect(x - 1, y - 24, 1, 6);
+    // shirt (back view) with number 10
+    ctx.fillStyle = k.shirt;
+    ctx.fillRect(x - 9, y - 42, 18, 19);
+    ctx.fillStyle = mix(k.shirt, "#000000", 0.2);
+    ctx.fillRect(x - 9, y - 42, 2, 19);
+    ctx.fillRect(x - 9, y - 24, 18, 1);
+    ctx.fillStyle = k.trim;
+    ctx.fillRect(x - 4, y - 38, 2, 7);
+    ctx.fillRect(x - 5, y - 37, 1, 1);
+    ctx.fillRect(x, y - 38, 4, 1);
+    ctx.fillRect(x, y - 32, 4, 1);
+    ctx.fillRect(x, y - 38, 1, 7);
+    ctx.fillRect(x + 3, y - 38, 1, 7);
+    ctx.fillRect(x - 4, y - 42, 8, 1);
+    // arms
+    var sl = k.shirt;
+    if (cele) {
+      ctx.fillStyle = sl;
+      ctx.fillRect(x - 12, y - 44, 3, 5);
+      ctx.fillRect(x + 9, y - 44, 3, 5);
+      ctx.fillStyle = skin;
+      ctx.fillRect(x - 13, y - 53, 3, 9);
+      ctx.fillRect(x + 10, y - 53, 3, 9);
+    } else if (kicking) {
+      ctx.fillStyle = sl;
+      ctx.fillRect(x - 13, y - 41, 4, 3);
+      ctx.fillRect(x + 9, y - 42, 4, 3);
+      ctx.fillStyle = skin;
+      ctx.fillRect(x - 19, y - 40, 6, 3);
+      ctx.fillRect(x + 13, y - 44, 5, 3);
+    } else {
+      var arm = Math.round(ph * 2);
+      ctx.fillStyle = sl;
+      ctx.fillRect(x - 12, y - 41 + arm, 3, 5);
+      ctx.fillRect(x + 9, y - 41 - arm, 3, 5);
+      ctx.fillStyle = skin;
+      ctx.fillRect(x - 12, y - 36 + arm, 3, 9);
+      ctx.fillRect(x + 9, y - 36 - arm, 3, 9);
+    }
+    // head (back)
+    ctx.fillStyle = skinD;
+    ctx.fillRect(x - 2, y - 44, 4, 2);
+    ctx.fillStyle = k.hair;
+    ctx.fillRect(x - 5, y - 53, 10, 9);
+    ctx.fillRect(x - 4, y - 54, 8, 1);
+    ctx.fillStyle = mix(k.hair, "#ffffff", 0.18);
+    ctx.fillRect(x - 3, y - 53, 3, 1);
+    ctx.fillStyle = skin;
+    ctx.fillRect(x - 6, y - 50, 1, 3);
+    ctx.fillRect(x + 5, y - 50, 1, 3);
+  }
+
+  function drawKeeper(ctx) {
+    var pose = kPose();
+    var kit = kp.kit;
+    if (pose.standing) {
+      var p = proj(pose.cx, 0, GOAL_Z);
+      var img = keeperImg(kit, 0);
+      var bob = Math.round(Math.sin(kp.sway * 9) * 0.6);
+      ctx.fillStyle = "rgba(0,20,8,0.35)";
+      ctx.fillRect(Math.round(p.x - 8), Math.round(p.y) - 1, 16, 2);
+      ctx.drawImage(img, Math.round(p.x - 12), Math.round(p.y - 35 + bob));
+      return;
+    }
+    var ux = Math.sin(pose.ang), uy = Math.cos(pose.ang);
+    var c = proj(pose.cx + ux * 0.12, pose.cy + uy * 0.12, GOAL_Z);
+    var sh = proj(pose.cx, 0, GOAL_Z);
+    ctx.fillStyle = "rgba(0,20,8,0.35)";
+    var sw = Math.round(10 + Math.abs(ux) * 22);
+    ctx.fillRect(Math.round(sh.x - sw / 2), Math.round(sh.y) - 1, sw, 2);
+    var im = keeperImg(kit, 1);
+    ctx.save();
+    ctx.translate(Math.round(c.x), Math.round(c.y));
+    ctx.rotate(pose.ang);
+    ctx.drawImage(im, -12, -21);
+    ctx.restore();
+  }
+
+  function drawBall(ctx, g) {
+    var p = proj(ball.x, ball.y, ball.z);
+    var d = 2 * BALL_R * p.k;
+    var s = proj(ball.x, 0, ball.z);
+    var hgt = ball.y;
+    ctx.fillStyle = "rgba(0,25,10," + clamp(0.45 - hgt * 0.12, 0.1, 0.45).toFixed(2) + ")";
+    var sw = Math.max(2, Math.round(d * 0.9));
+    ctx.fillRect(Math.round(s.x - sw / 2), Math.round(s.y), sw, Math.max(1, Math.round(d * 0.25)));
+    var img = ballImg(d, Math.floor(ball.spin));
+    ctx.drawImage(img, Math.round(p.x - img.width / 2), Math.round(p.y - img.height / 2));
+    if (ball.mode === "flight" && shot) {
+      for (var i = 1; i <= 4; i++) {
+        var q = shotPos(shot, Math.max(0, shot.t - i * 0.025)), pq = proj(q.x, q.y, q.z);
+        ctx.fillStyle = "rgba(255,255,255," + (0.42 - i * 0.09).toFixed(2) + ")";
+        var sz = Math.max(1, Math.round(d * 0.45));
+        ctx.fillRect(Math.round(pq.x - sz / 2), Math.round(pq.y - sz / 2), sz, sz);
+      }
+    }
+  }
+
+  function drawNetBulge(ctx) {
+    var n = fx.net;
+    if (!n || n.t > 1.3) return;
+    var p = proj(n.x, n.y, n.z);
+    var wob = Math.max(0, 1 - n.t / 1.3);
+    var s = 1 + 0.5 * wob * (0.75 + 0.25 * Math.sin(n.t * 34));
+    var sw = 26, sh = 20;
+    var sx = Math.round(p.x - sw / 2), sy = Math.round(p.y - sh / 2);
+    ctx.fillStyle = "rgba(2,10,5," + (0.35 * wob).toFixed(2) + ")";
+    ctx.fillRect(Math.round(p.x - (sw * s) / 2), Math.round(p.y - (sh * s) / 2), Math.round(sw * s), Math.round(sh * s));
+    for (var k = 0; k < 2; k++) ctx.drawImage(netLayer, sx, sy, sw, sh, Math.round(p.x - (sw * s) / 2), Math.round(p.y - (sh * s) / 2), Math.round(sw * s), Math.round(sh * s));
+    addGlow(ctx, glowFlash, p.x, p.y, 0.5 * wob);
+  }
+
+  function drawBoards(ctx, g) {
+    var txt = "  GOLAZO  ·  NIGHT CUP  ·  PENALTY SHOOTOUT  ·  ";
+    var w = g.textWidth(txt);
+    var off = (g.clock * 30) % w;
+    ctx.save();
+    ctx.beginPath();
+    ctx.rect(0, BOARD_Y + 1, W, 15);
+    ctx.clip();
+    var col = Math.floor(g.clock / 4) % 2 ? C.gold : C.accent;
+    if (fx.cheer > 0) col = Math.floor(g.clock * 8) % 2 ? C.gold : C.red;
+    for (var x = -off; x < W; x += w) g.text(txt, Math.round(x), BOARD_Y + 5, { color: col, alpha: 0.7 });
+    ctx.globalCompositeOperation = "lighter";
+    ctx.fillStyle = rgba(col, 0.06);
+    ctx.fillRect(0, BOARD_Y + 1, W, 15);
+    ctx.globalCompositeOperation = "source-over";
+    ctx.restore();
+  }
+
+  function drawLights(ctx, g) {
+    var fl = 0.85 + 0.15 * Math.sin(g.clock * 13.1) * Math.sin(g.clock * 7.3);
+    for (var li = 0; li < LAMPS.length; li++) {
+      var lx = LAMPS[li][0] + 13;
+      addGlow(ctx, glowLamp, lx, 5, fl);
+      ctx.globalCompositeOperation = "lighter";
+      ctx.fillStyle = "rgba(255,250,220," + (0.16 * fl).toFixed(3) + ")";
+      ctx.fillRect(lx - 34, 5, 68, 1);
+      ctx.fillRect(lx, 0, 1, 16);
+      ctx.fillStyle = "rgba(255,250,220,0.05)";
+      ctx.fillRect(lx - 50, 4, 100, 3);
+      ctx.globalCompositeOperation = "source-over";
+    }
+    ctx.globalCompositeOperation = "lighter";
+    ctx.globalCompositeOperation = "source-over";
+    // camera flashes in the crowd
+    var n = fx.cheer > 0 ? 5 : 1;
+    for (var i = 0; i < n; i++) {
+      var seed = Math.floor(g.clock * 12) * 7 + i * 131;
+      var rx = (seed * 9301 + 49297) % 233280 / 233280, ry = (seed * 4111 + 7) % 1000 / 1000;
+      if (fx.cheer > 0 || rx < 0.08) {
+        var fxp = Math.round(rx * W), fyp = Math.round(14 + ry * 54);
+        ctx.fillStyle = "#ffffff";
+        ctx.fillRect(fxp, fyp, 1, 1);
+        addGlow(ctx, glowFlash, fxp, fyp, 0.7);
+      }
+    }
+  }
+
+  function drawAim(ctx, g) {
+    if (!(M.phase === "p_aim" || M.phase === "p_charge")) return;
+    var p = proj(aim.x, aim.y, GOAL_Z);
+    var b = proj(0, BALL_R, 0);
+    // dotted guide
+    for (var i = 1; i < 9; i++) {
+      var u = i / 9, dx = b.x + (p.x - b.x) * u, dy = b.y + (p.y - b.y) * u - Math.sin(u * Math.PI) * 10;
+      if ((i + Math.floor(g.clock * 8)) % 2 === 0) {
+        ctx.fillStyle = "rgba(255,255,255,0.45)";
+        ctx.fillRect(Math.round(dx), Math.round(dy), 1, 1);
+      }
+    }
+    var pulse = Math.floor(g.clock * 4) % 2;
+    var r = M.phase === "p_charge" ? 4 : 5 + pulse;
+    var col = M.phase === "p_charge" ? C.gold : C.white;
+    ctx.fillStyle = C.ink;
+    ctx.fillRect(Math.round(p.x) - r, Math.round(p.y) + 1, r * 2 + 1, 1);
+    ctx.fillStyle = col;
+    for (var a = 0; a < 16; a++) {
+      var an = (a / 16) * Math.PI * 2;
+      if (a % 4 === 0) continue;
+      ctx.fillRect(Math.round(p.x + Math.cos(an) * r), Math.round(p.y + Math.sin(an) * r), 1, 1);
+    }
+    ctx.fillRect(Math.round(p.x) - r - 2, Math.round(p.y), 3, 1);
+    ctx.fillRect(Math.round(p.x) + r, Math.round(p.y), 3, 1);
+    ctx.fillRect(Math.round(p.x), Math.round(p.y) - r - 2, 1, 3);
+    ctx.fillRect(Math.round(p.x), Math.round(p.y) + r, 1, 3);
+    ctx.fillRect(Math.round(p.x), Math.round(p.y), 1, 1);
+  }
+
+  function drawMeter(ctx, g) {
+    var y = 166, x0 = 120, w = 80;
+    if (M.phase === "p_charge") {
+      ctx.fillStyle = C.ink;
+      ctx.fillRect(x0 - 2, y - 2, w + 4, 10);
+      var zones = [[0, 0.3, "#3a5446"], [0.3, 0.78, C.grass], [0.78, 0.88, C.gold], [0.88, 1, C.red]];
+      for (var i = 0; i < zones.length; i++) {
+        ctx.fillStyle = zones[i][2];
+        ctx.fillRect(x0 + Math.round(zones[i][0] * w), y, Math.round((zones[i][1] - zones[i][0]) * w), 6);
+      }
+      var fw = Math.round(charge.power * w);
+      ctx.fillStyle = "rgba(255,255,255,0.55)";
+      ctx.fillRect(x0, y + 1, fw, 4);
+      ctx.fillStyle = "#ffffff";
+      ctx.fillRect(x0 + fw - 1, y - 3, 2, 12);
+      g.text("POWER", x0 - 6, y - 1, { color: C.white, align: "right" });
+      if (charge.power >= 1 && Math.floor(g.clock * 8) % 2) g.text("MAX!", x0 + w + 6, y - 1, { color: C.red });
+    }
+  }
+
+  function prompt(g) {
+    if (demo) return "";
+    var pad = g.gamepad, touch = g.isTouch;
+    if (M.phase === "p_aim") return touch ? "TOUCH THE GOAL · HOLD TO POWER" : pad ? "STICK AIM · HOLD A TO SHOOT" : "ARROWS AIM · HOLD SPACE TO SHOOT";
+    if (M.phase === "c_ready") return touch ? "WAIT FOR THE WHISTLE..." : "←→ SHUFFLE · WAIT FOR THE WHISTLE";
+    if ((M.phase === "c_runup" || (M.phase === "flight" && shot && shot.by === "c")) && !kp.dive) return touch ? "TAP WHERE TO DIVE!" : pad ? "STICK + A TO DIVE!" : "ARROW + SPACE TO DIVE!";
+    return "";
+  }
+
+  function drawHUD(ctx, g) {
+    // Scoreboard.
+    ctx.fillStyle = "rgba(2,10,5,0.86)";
+    ctx.fillRect(3, 3, 96, 23);
+    ctx.fillStyle = C.accent;
+    ctx.fillRect(3, 3, 96, 1);
+    var rows = [[US, M.pk], [M.team, M.ck]];
+    for (var r = 0; r < 2; r++) {
+      var kit = rows[r][0], arr = rows[r][1], y = 7 + r * 10;
+      ctx.fillStyle = kit.shirt;
+      ctx.fillRect(7, y, 5, 6);
+      ctx.fillStyle = kit.trim;
+      ctx.fillRect(7, y + 5, 5, 1);
+      g.text(kit.code, 15, y, { color: C.white });
+      for (var i = 0; i < 5; i++) {
+        var idx = arr.length > 5 ? arr.length - 5 + i : i;
+        var dx = 37 + i * 7;
+        var v = arr[idx];
+        if (v === true) { ctx.fillStyle = C.accent; ctx.fillRect(dx, y + 1, 5, 5); ctx.fillStyle = "#b9ffd6"; ctx.fillRect(dx + 1, y + 2, 2, 1); }
+        else if (v === false) { ctx.fillStyle = C.red; ctx.fillRect(dx, y + 1, 1, 1); ctx.fillRect(dx + 4, y + 1, 1, 1); ctx.fillRect(dx + 1, y + 2, 1, 1); ctx.fillRect(dx + 3, y + 2, 1, 1); ctx.fillRect(dx + 2, y + 3, 1, 1); ctx.fillRect(dx + 1, y + 4, 1, 1); ctx.fillRect(dx + 3, y + 4, 1, 1); ctx.fillRect(dx, y + 5, 1, 1); ctx.fillRect(dx + 4, y + 5, 1, 1); }
+        else { ctx.fillStyle = "#1d3a28"; ctx.fillRect(dx, y + 1, 5, 5); ctx.fillStyle = C.ink; ctx.fillRect(dx + 1, y + 2, 3, 3); }
+      }
+      g.text(String(goalsOf(arr)), 92, y, { color: r === 0 ? C.gold : C.white, align: "center" });
+    }
+    var sd = M.pk.length > 5 || (M.pk.length === 5 && M.ck.length === 5 && goalsOf(M.pk) === goalsOf(M.ck) && M.phase !== "end");
+    // Round + score.
+    g.text(M.team.round, W - 5, 5, { color: C.gold, align: "right" });
+    if (sd && Math.floor(g.clock * 3) % 2) g.text("SUDDEN DEATH", W - 5, 15, { color: C.red, align: "right" });
+    else g.text(demo ? "VS " + M.team.name : "PTS " + g.score, W - 5, 15, { color: C.white, align: "right" });
+    var pr = prompt(g);
+    if (pr && fx.fade <= 0) {
+      ctx.fillStyle = "rgba(2,10,5,0.7)";
+      var tw = g.textWidth(pr) + 10;
+      ctx.fillRect(Math.round(W / 2 - tw / 2), 169, tw, 11);
+      g.text(pr, W / 2, 171, { color: Math.floor(g.clock * 2) % 2 && pr.indexOf("DIVE") >= 0 ? C.gold : C.white, align: "center" });
+    }
+  }
+
+  function drawBanners(ctx, g) {
+    if (!fx.banners.length || g.state === "over") return;
+    var b = fx.banners[fx.banners.length - 1], t = b.t;
+    var inT = Math.min(1, t / 0.18), outT = t > b.life - 0.25 ? (b.life - t) / 0.25 : 1;
+    var a = Math.max(0, Math.min(inT, outT));
+    var sc = b.text.length > 10 ? 3 : 4;
+    var y = 108;
+    ctx.globalAlpha = a * 0.75;
+    ctx.fillStyle = C.ink;
+    ctx.fillRect(0, y - 6, W, 7 * sc + 12 + (b.sub ? 10 : 0));
+    ctx.fillStyle = b.color;
+    ctx.fillRect(0, y - 6, W, 1);
+    ctx.fillRect(0, y + 6 + 7 * sc + (b.sub ? 10 : 0), W, 1);
+    ctx.globalAlpha = 1;
+    var pop = t < 0.18 ? 1 + (1 - t / 0.18) * 0.5 : 1;
+    g.text(b.text, W / 2, y, { scale: Math.round(sc * pop) || sc, color: b.color, align: "center", shadow: C.ink, alpha: a });
+    if (b.sub) g.text(b.sub, W / 2, y + 7 * sc + 4, { color: C.white, align: "center", alpha: a });
+  }
+
+  // ------------------------------------------------------------------ run
+  Arcade.run({
+    id: "golazo",
+    title: "Golazo",
+    tagline: "Five kicks. One hero.",
+    accent: "#3ddc84",
+    width: W,
+    height: H,
+    bg: "#05140b",
+    touch: "pointer",
+    controls: [["ARROWS", "AIM / DIVE"], ["HOLD SPACE", "POWER"], ["SPACE", "SHOOT / DIVE"], ["MOUSE", "AIM + CLICK"]],
+
+    init: function (g) {
+      var r = mulberry(99);
+      bgFrames = [makeStadium(0, r), makeStadium(1, r), makeStadium(2, r)];
+      netLayer = makeNet();
+      frameLayer = makeFrame();
+      glowLamp = glowSprite("#fffbe3", 40, 0.55);
+      glowFlash = glowSprite("#ffffff", 5, 0.8);
+      glowGold = glowSprite(C.gold, 20, 0.5);
+      glowGreen = glowSprite(C.accent, 30, 0.35);
+      reset(g, true);
+    },
+    start: function (g) {
+      reset(g, false);
+      audioStart(g);
+      crowdLevel(0.06);
+    },
+    onPause: function () { crowdLevel(0); },
+    onResume: function () { crowdLevel(0.06); },
+    attract: function (g, dt) { step(g, dt); },
+    update: function (g, dt) {
+      if (M.phase === "done") return;
+      step(g, dt);
+      if (M.phase === "result" || M.phase === "intro" || M.phase === "p_aim") crowdLevel(0.06);
+    },
+    draw: function (g, ctx) {
+      if (g.state === "over") crowdLevel(0.03);
+      var cheer = fx.cheer > 0;
+      var fi = cheer ? 1 + (Math.floor(g.clock * 9) % 2) : Math.floor(g.clock * 1.7) % 4 === 0 ? 1 : 0;
+      ctx.drawImage(bgFrames[fi], 0, 0);
+      drawBoards(ctx, g);
+      ctx.drawImage(netLayer, 0, 0);
+      drawNetBulge(ctx);
+      if (ball.z > GOAL_Z + 0.05) drawBall(ctx, g);
+      ctx.drawImage(frameLayer, 0, 0);
+      drawKeeper(ctx);
+      if (ball.z <= GOAL_Z + 0.05) drawBall(ctx, g);
+      drawStriker(ctx, g);
+      drawLights(ctx, g);
+      drawAim(ctx, g);
+      drawMeter(ctx, g);
+      drawBanners(ctx, g);
+      drawHUD(ctx, g);
+      if (fx.fade > 0) {
+        var a = fx.fade > 0.3 ? 1 - (fx.fade - 0.3) / 0.2 : fx.fade / 0.3;
+        ctx.fillStyle = "rgba(2,10,5," + (clamp(a, 0, 1) * 0.85).toFixed(3) + ")";
+        ctx.fillRect(0, 0, W, H);
+        if (fx.fadeLabel) g.text(fx.fadeLabel, W / 2, 84, { color: C.white, align: "center", scale: 2, alpha: clamp(a * 1.5, 0, 1) });
+      }
+    },
+  });
+})();
+</script>
+</body>
+</html>

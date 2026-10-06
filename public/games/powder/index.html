@@ -1,0 +1,713 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover,user-scalable=no">
+<title>Powder</title>
+</head>
+<body>
+<script src="../_shared/arcade.js"></script>
+<script src="art.js"></script>
+<script>
+(function () {
+  "use strict";
+
+  var A = window.PowderArt;
+  var W = A.W, H = A.H, C = A.C;
+  var SKIER_Y = 54;        // skier row while playing (lower on the title screen)
+  var TURN = 3.4, MAX_A = 1.38;
+  var GRAV = 165, V_MAX = 168, V_TUCK = 218;
+  var PX_PER_M = 8;
+  var BEAST_AT = 1100;      // metres
+  var GATE_DY = 150;
+
+  function clamp(v, a, b) { return v < a ? a : v > b ? b : v; }
+  function approach(v, t, d) { return v < t ? Math.min(t, v + d) : Math.max(t, v - d); }
+
+  // ------------------------------------------------------------ state
+  var S = {};
+  var objs = [];
+  for (var oi = 0; oi < 140; oi++) objs.push({ on: false });
+  var tracks = { x: new Float32Array(220), y: new Float32Array(220), a: new Float32Array(220), n: 0, head: 0 };
+  var parts = [];
+  for (var pi = 0; pi < 120; pi++) parts.push({ on: false });
+  var partNext = 0;
+  var pops = [];
+  var banner = null;
+  var sortBuf = [];
+
+  function rnd() { return Math.random(); }
+
+  function reset(g, demo) {
+    S.demo = demo;
+    S.sy = demo ? 100 : SKIER_Y;
+    S.x = 160;
+    S.y = 0;
+    S.a = 0;
+    S.v = demo ? 120 : 30;
+    S.tuck = false;
+    S.brake = false;
+    S.crashT = 0;
+    S.inv = 0;
+    S.airT = 0;
+    S.airMax = 0;
+    S.hearts = 3;
+    S.combo = 0;
+    S.gates = 0;
+    S.missed = 0;
+    S.dist = 0;
+    S.distAcc = 0;
+    S.lastTrackY = -999;
+    S.beast = false;
+    S.beastT = 0;
+    S.gap = 260;
+    S.caught = 0;
+    S.over = false;
+    S.heartT = 0;
+    S.swish = 0;
+    S.gateN = 0;
+    S.nextGateY = 180;
+    S.genY = 60;
+    S.phase = 0;
+    S.lastGateX = 160;
+    for (var i = 0; i < objs.length; i++) objs[i].on = false;
+    tracks.n = 0;
+    tracks.head = 0;
+    for (i = 0; i < parts.length; i++) parts[i].on = false;
+    pops.length = 0;
+    banner = null;
+    generate();
+  }
+
+  // ------------------------------------------------------------ world generation
+  function alloc() {
+    for (var i = 0; i < objs.length; i++) if (!objs[i].on) return objs[i];
+    return null;
+  }
+  function add(type, x, y, extra) {
+    var o = alloc();
+    if (!o) return null;
+    o.on = true; o.type = type; o.x = x; o.y = y;
+    o.hit = false; o.passed = false; o.missed = false; o.wob = 0; o.v = rnd();
+    if (extra) for (var k in extra) o[k] = extra[k];
+    return o;
+  }
+  function difficulty() { return clamp(S.dist / 1400, 0, 1); }
+  function gateX(n) {
+    var d = difficulty();
+    var amp = 40 + d * 80;
+    return clamp(160 + Math.sin(n * 0.95 + S.phase) * amp + (rnd() - 0.5) * 50, 50, 270);
+  }
+  function corridorX(y) {
+    // interpolated slalom line, used to keep trees off the racing path
+    return S.lastGateX;
+  }
+  function generate() {
+    var camY = S.y - S.sy;
+    while (S.genY < camY + H + 90) {
+      var y0 = S.genY, y1 = y0 + 30;
+      var d = difficulty();
+      // gates
+      while (S.nextGateY < y1) {
+        var gx = gateX(S.gateN);
+        var half = Math.round(30 - d * 11);
+        add("gate", gx, S.nextGateY, { half: half, red: S.gateN % 2 === 0 });
+        S.gateN++;
+        S.lastGateX = gx;
+        S.nextGateY += GATE_DY - d * 30;
+        if (S.gateN % 7 === 3 && d > 0.15) add("ramp", gx + (rnd() - 0.5) * 10, S.nextGateY - (GATE_DY - d * 30) / 2);
+      }
+      // edge forest
+      add("tree", 6 + rnd() * 10, y0 + rnd() * 30, { big: rnd() < 0.5 });
+      add("tree", 304 + rnd() * 10, y0 + rnd() * 30, { big: rnd() < 0.5 });
+      // scattered obstacles away from the slalom line
+      var n = (rnd() < 0.55 + d * 0.6 ? 1 : 0) + (rnd() < d * 0.5 ? 1 : 0);
+      for (var i = 0; i < n; i++) {
+        for (var tries = 0; tries < 6; tries++) {
+          var x = 24 + rnd() * 272, y = y0 + rnd() * 30;
+          if (Math.abs(x - corridorX(y)) < 44 - d * 10) continue;
+          add(rnd() < 0.75 ? "tree" : "rock", x, y, { big: rnd() < 0.4 });
+          break;
+        }
+      }
+      if (rnd() < 0.08 + d * 0.06) {
+        var mx = 40 + rnd() * 240, my = y0;
+        for (var m = 0; m < 6; m++) add("mogul", mx + (m % 3) * 16 + (Math.floor(m / 3) % 2) * 8, my + Math.floor(m / 3) * 14);
+      }
+      S.genY = y1;
+    }
+    // recycle anything well above the screen
+    for (var j = 0; j < objs.length; j++) if (objs[j].on && objs[j].y < camY - 40) objs[j].on = false;
+  }
+
+  // ------------------------------------------------------------ fx
+  function emit(x, y, vx, vy, life, s, col) {
+    var p = parts[partNext];
+    partNext = (partNext + 1) % parts.length;
+    p.on = true; p.x = x; p.y = y; p.vx = vx; p.vy = vy; p.life = p.max = life; p.s = s; p.col = col;
+  }
+  function popup(text, color, x, y) {
+    if (pops.length >= 5) pops.shift();
+    pops.push({ text: text, color: color, x: x, y: y, t: 0 });
+  }
+  function showBanner(text, sub, color, dur) {
+    banner = { text: text, sub: sub || "", color: color || C.white, t: 0, dur: dur || 1.6 };
+  }
+
+  // ------------------------------------------------------------ sound
+  var snd = null;
+  function soundInit(g) {
+    if (snd) return;
+    var au = g.audio;
+    if (!au) return;
+    try {
+      var ac = au.ctx;
+      var len = ac.sampleRate, buf = ac.createBuffer(1, len, ac.sampleRate), d = buf.getChannelData(0);
+      for (var i = 0; i < len; i++) d[i] = Math.random() * 2 - 1;
+      var ns = ac.createBufferSource();
+      ns.buffer = buf; ns.loop = true;
+      var bp = ac.createBiquadFilter();
+      bp.type = "bandpass"; bp.frequency.value = 900; bp.Q.value = 0.9;
+      var gn = ac.createGain();
+      gn.gain.value = 0;
+      ns.connect(bp); bp.connect(gn); gn.connect(au.out);
+      ns.start();
+      snd = { ac: ac, bp: bp, g: gn, k: 0 };
+    } catch (e) {
+      snd = null;
+    }
+  }
+  function soundTick(g) {
+    if (!snd) return;
+    if ((snd.k++ & 1) === 1) return;
+    var t = snd.ac.currentTime;
+    var active = g.state === "play" && S.crashT <= 0 && S.airT <= 0;
+    var sp = S.v / V_TUCK;
+    var carve = Math.abs(S.turn || 0);
+    try {
+      snd.g.gain.setTargetAtTime(active ? 0.03 + sp * 0.07 + carve * 0.05 : 0, t, 0.06);
+      snd.bp.frequency.setTargetAtTime(500 + sp * 900 + carve * 1400, t, 0.08);
+    } catch (e) { /* ignore */ }
+  }
+
+  // ------------------------------------------------------------ AI
+  function aiControl() {
+    var target = null, best = 1e9;
+    for (var i = 0; i < objs.length; i++) {
+      var o = objs[i];
+      if (!o.on || o.type !== "gate" || o.passed || o.missed) continue;
+      if (o.y > S.y && o.y - S.y < best) { best = o.y - S.y; target = o; }
+    }
+    var tx = target ? target.x : 160;
+    var ty = target ? Math.max(30, target.y - S.y) : 120;
+    // dodge obstacles on the way
+    for (i = 0; i < objs.length; i++) {
+      var b = objs[i];
+      if (!b.on || (b.type !== "tree" && b.type !== "rock")) continue;
+      var dy = b.y - S.y;
+      if (dy < 4 || dy > 70) continue;
+      var px = S.x + Math.sin(S.a) / Math.max(0.2, Math.cos(S.a)) * dy;
+      if (Math.abs(px - b.x) < 12) tx += px < b.x ? -22 : 22;
+    }
+    var want = clamp(Math.atan2(tx - S.x, ty), -1.1, 1.1);
+    var diff = want - S.a;
+    return { left: diff < -0.06, right: diff > 0.06, tuck: Math.abs(diff) < 0.15 && ty > 60, brake: false };
+  }
+
+  // ------------------------------------------------------------ step
+  function step(g, dt, demo) {
+    var i;
+    for (i = 0; i < parts.length; i++) {
+      var p = parts[i];
+      if (!p.on) continue;
+      p.life -= dt;
+      if (p.life <= 0) { p.on = false; continue; }
+      p.vx *= 1 - dt * 2.5; p.vy *= 1 - dt * 2.5;
+      p.x += p.vx * dt; p.y += p.vy * dt;
+    }
+    for (i = pops.length - 1; i >= 0; i--) if ((pops[i].t += dt) > 1) pops.splice(i, 1);
+    if (banner && (banner.t += dt) > banner.dur) banner = null;
+    if (S.over) return;
+
+    var inp = g.input;
+    var c = demo ? aiControl() : { left: inp.left || inp.x < -0.35, right: inp.right || inp.x > 0.35, tuck: inp.down || inp.a, brake: inp.up || inp.b };
+    var prevA = S.a;
+    if (S.caught > 0) {
+      S.caught += dt;
+      if (S.caught > 1.6 && !demo) {
+        S.over = true;
+        g.gameOver({ message: "CAUGHT!", sub: Math.floor(S.dist) + " M  ·  " + S.gates + " GATES" });
+      }
+      return;
+    }
+    if (S.crashT > 0) {
+      S.crashT -= dt;
+      S.v = approach(S.v, 0, 400 * dt);
+      if (S.crashT <= 0) {
+        if (S.hearts <= 0 && !demo) {
+          S.over = true;
+          g.gameOver({ message: "WIPED OUT", sub: Math.floor(S.dist) + " M  ·  " + S.gates + " GATES" });
+          return;
+        }
+        S.a = 0;
+        S.inv = 1.3;
+        S.v = 40;
+        // get back up clear of the edge forest
+        S.x = clamp(S.x, 34, 286);
+      }
+    } else {
+      S.tuck = !!c.tuck && S.airT <= 0;
+      S.brake = !!c.brake;
+      var tr = TURN * (S.tuck ? 0.55 : 1) * dt;
+      if (S.airT <= 0) {
+        if (c.left) S.a -= tr;
+        if (c.right) S.a += tr;
+      }
+      S.a = clamp(S.a, -MAX_A, MAX_A);
+      var ca = Math.cos(S.a), sa = Math.abs(Math.sin(S.a));
+      var acc = GRAV * ca * (S.tuck ? 1.35 : 1) - 0.18 * S.v - 1.7 * sa * sa * S.v - (S.brake ? 2.4 * S.v : 0);
+      if (S.airT > 0) acc = 0;
+      S.v = clamp(S.v + acc * dt, 0, S.tuck ? V_TUCK : V_MAX);
+    }
+    S.turn = (S.a - prevA) / dt / TURN;
+    if (S.inv > 0) S.inv -= dt;
+    if (S.airT > 0) S.airT -= dt;
+
+    var vx = Math.sin(S.a) * S.v, vy = Math.cos(S.a) * S.v;
+    S.x += vx * dt;
+    S.y += vy * dt;
+    // edge trees
+    if (S.x < 14 || S.x > 306) {
+      S.x = clamp(S.x, 14, 306);
+      if (S.crashT <= 0 && S.inv <= 0 && S.airT <= 0) crash(g, demo, "TREE!");
+    }
+    var md = vy * dt / PX_PER_M;
+    S.dist += md;
+    if (!demo && S.crashT <= 0) {
+      S.distAcc += md;
+      if (S.distAcc >= 1) {
+        var add1 = Math.floor(S.distAcc);
+        S.distAcc -= add1;
+        g.addScore(add1);
+      }
+    }
+
+    // tracks
+    if (S.y - S.lastTrackY > 2.5 && S.airT <= 0 && S.crashT <= 0) {
+      S.lastTrackY = S.y;
+      tracks.x[tracks.head] = S.x;
+      tracks.y[tracks.head] = S.y;
+      tracks.a[tracks.head] = S.a;
+      tracks.head = (tracks.head + 1) % tracks.x.length;
+      if (tracks.n < tracks.x.length) tracks.n++;
+    }
+    // spray when carving hard
+    if (S.crashT <= 0 && S.airT <= 0 && S.v > 60 && (Math.abs(S.turn) > 0.5 || S.brake)) {
+      for (i = 0; i < 2; i++) {
+        var side = S.turn > 0 ? 1 : -1;
+        emit(S.x + side * 4, S.y + 4, -vx * 0.3 + side * (20 + rnd() * 40), -vy * 0.4 + (rnd() - 0.5) * 30, 0.4 + rnd() * 0.2, rnd() < 0.5 ? 2 : 1, rnd() < 0.6 ? C.white : C.ice);
+      }
+    }
+
+    collide(g, demo);
+    generate();
+    if (!demo) beastStep(g, dt, vy);
+  }
+
+  function collide(g, demo) {
+    for (var i = 0; i < objs.length; i++) {
+      var o = objs[i];
+      if (!o.on) continue;
+      if (o.wob > 0) o.wob -= 1 / 60;
+      var dx = S.x - o.x, dy = S.y - o.y;
+      if (o.type === "gate") {
+        if (!o.passed && !o.missed && S.y >= o.y) {
+          if (Math.abs(dx) <= o.half) {
+            o.passed = true;
+            S.gates++;
+            var before = S.combo;
+            S.combo = Math.min(10, S.combo + 1);
+            S.v = Math.min(S.tuck ? V_TUCK : V_MAX, S.v + 8);
+            if (!demo) {
+              var pts = 50 * S.combo;
+              g.addScore(pts);
+              popup("+" + pts, o.red ? C.red : C.ice, o.x, o.y - 14);
+              g.tone({ freq: 660 * Math.pow(1.06, S.combo), dur: 0.08, vol: 0.28, type: "triangle" });
+              g.tone({ freq: 990 * Math.pow(1.06, S.combo), dur: 0.1, vol: 0.2, type: "triangle", delay: 0.05 });
+              if (S.combo !== before && (S.combo === 5 || S.combo === 10)) {
+                showBanner(S.combo === 10 ? "PERFECT RUN!" : "GATE STREAK!", "×" + S.combo, C.red, 1.2);
+                g.sfx("power");
+              }
+            }
+            for (var k = 0; k < 6; k++) emit(o.x + (k < 3 ? -o.half : o.half), o.y - 6, (rnd() - 0.5) * 60, -rnd() * 50, 0.5, 1, o.red ? C.red : C.blue);
+          } else {
+            o.missed = true;
+            if (!demo) {
+              if (S.combo > 1) popup("MISSED", C.navy, S.x, S.y - 18);
+              else popup("MISSED", C.navy, S.x, S.y - 18);
+              S.missed++;
+              g.tone({ freq: 220, to: 160, dur: 0.18, type: "square", vol: 0.22 });
+            }
+            S.combo = 0;
+          }
+        }
+        // brushing a flag pole just wobbles it
+        if (Math.abs(dy) < 4 && (Math.abs(dx - o.half) < 3 || Math.abs(dx + o.half) < 3) && o.wob <= 0) o.wob = 0.5;
+        continue;
+      }
+      if (S.crashT > 0 || S.airT > 0) continue;
+      if (o.type === "mogul") {
+        if (Math.abs(dx) < 7 && Math.abs(dy) < 4 && S.v > 70 && !o.hit) {
+          o.hit = true;
+          S.airT = 0.22;
+          S.airMax = 0.22;
+          S.v *= 0.93;
+        }
+        continue;
+      }
+      if (o.type === "ramp") {
+        if (Math.abs(dx) < 9 && Math.abs(dy) < 4 && !o.hit) {
+          o.hit = true;
+          S.airT = 0.55 + S.v / 400;
+          S.airMax = S.airT;
+          if (!demo) {
+            g.addScore(150);
+            popup("AIR +150", C.blue, S.x, S.y - 20);
+            g.tone({ freq: 400, to: 900, dur: 0.25, type: "triangle", vol: 0.25 });
+          }
+        }
+        continue;
+      }
+      if (S.inv > 0) continue;
+      var r = o.type === "rock" ? 6 : o.big ? 6 : 5;
+      if (dx * dx + (dy + 1) * (dy + 1) < r * r) crash(g, demo, o.type === "rock" ? "ROCK!" : "TREE!", o);
+    }
+  }
+
+  function crash(g, demo, label, o) {
+    S.crashT = 1.0;
+    S.combo = 0;
+    if (!demo) S.hearts--;
+    if (o) o.wob = 0.6;
+    g.shake(demo ? 2 : 5, 0.35);
+    for (var i = 0; i < 18; i++) emit(S.x, S.y, (rnd() - 0.5) * 140, (rnd() - 0.8) * 100, 0.7, rnd() < 0.5 ? 2 : 1, rnd() < 0.7 ? C.white : C.ice);
+    if (!demo) {
+      g.noise({ dur: 0.25, vol: 0.6, filter: 1500, to: 200 });
+      g.tone({ freq: 180, to: 70, dur: 0.25, type: "square", vol: 0.3 });
+      g.flash("#ffffff", 0.15, 0.4);
+      popup(label, C.red, S.x, S.y - 20);
+      if (S.hearts > 0) showBanner("OOF!", S.hearts + (S.hearts === 1 ? " HEART LEFT" : " HEARTS LEFT"), C.red, 1.1);
+    }
+  }
+
+  function beastStep(g, dt, vy) {
+    if (!S.beast) {
+      if (S.dist >= BEAST_AT) {
+        S.beast = true;
+        S.beastT = 0;
+        S.gap = 200;
+        showBanner("THE BEAST WAKES!", "SKI FOR YOUR LIFE", C.red, 2.2);
+        g.shake(6, 0.6);
+        g.noise({ dur: 0.9, vol: 0.7, filter: 500, to: 80 });
+        g.tone({ freq: 90, to: 45, dur: 0.9, type: "sawtooth", vol: 0.4 });
+      }
+      return;
+    }
+    S.beastT += dt;
+    var bs = Math.min(238, 150 + S.beastT * 2.6);
+    S.gap += (vy - bs) * dt;
+    S.gap = Math.min(S.gap, 230);
+    if (S.gap < 90) {
+      S.heartT -= dt;
+      if (S.heartT <= 0) {
+        S.heartT = 0.25 + S.gap / 160;
+        g.tone({ freq: 60, dur: 0.1, vol: 0.4, type: "sine" });
+      }
+    }
+    if (S.gap <= 4 && S.caught <= 0) {
+      S.caught = 0.001;
+      S.gap = 0;
+      g.shake(8, 0.8);
+      g.noise({ dur: 0.7, vol: 0.8, filter: 700, to: 90 });
+      g.tone({ freq: 140, to: 50, dur: 0.7, type: "sawtooth", vol: 0.4 });
+      g.flash(C.red, 0.3, 0.4);
+    }
+  }
+
+  // ------------------------------------------------------------ draw
+  function drawWorld(g, ctx) {
+    var t = g.clock;
+    var camY = Math.round(S.y - S.sy);
+    A.drawSnow(ctx, camY);
+    // ski tracks
+    ctx.fillStyle = "rgba(159,208,255,0.7)";
+    var len = tracks.x.length;
+    for (var i = 0; i < tracks.n; i++) {
+      var k = (tracks.head - 1 - i + len) % len;
+      var ty = tracks.y[k] - camY;
+      if (ty < -4) break;
+      if (ty > H) continue;
+      var ca = Math.cos(tracks.a[k]);
+      var off = 2 * ca;
+      ctx.fillRect(Math.round(tracks.x[k] - off), Math.round(ty + 3), 1, 2);
+      ctx.fillRect(Math.round(tracks.x[k] + off), Math.round(ty + 3), 1, 2);
+    }
+    // flat things first
+    for (i = 0; i < objs.length; i++) {
+      var o = objs[i];
+      if (!o.on || (o.type !== "mogul" && o.type !== "ramp")) continue;
+      var sy = Math.round(o.y - camY);
+      if (sy < -20 || sy > H + 20) continue;
+      if (o.type === "mogul") ctx.drawImage(A.mogul, Math.round(o.x) - 7, sy - 4);
+      else ctx.drawImage(A.ramp, Math.round(o.x) - 9, sy - 6);
+    }
+    // depth-sorted upright things + skier
+    sortBuf.length = 0;
+    for (i = 0; i < objs.length; i++) {
+      o = objs[i];
+      if (!o.on || o.type === "mogul" || o.type === "ramp") continue;
+      sy = o.y - camY;
+      if (sy < -30 || sy > H + 30) continue;
+      sortBuf.push(o);
+    }
+    sortBuf.push(null);
+    sortBuf.sort(function (a, b) { return (a ? a.y : S.y) - (b ? b.y : S.y); });
+    for (i = 0; i < sortBuf.length; i++) {
+      o = sortBuf[i];
+      if (!o) { drawSkier(g, ctx, camY); continue; }
+      sy = Math.round(o.y - camY);
+      var wob = o.wob > 0 ? Math.round(Math.sin(o.wob * 40) * 1.5) : 0;
+      if (o.type === "tree") {
+        var img = o.big ? A.treeBig : A.tree;
+        ctx.drawImage(img, Math.round(o.x - img.width / 2) + wob, sy - img.height + 3);
+      } else if (o.type === "rock") {
+        ctx.drawImage(A.rock, Math.round(o.x) - 6, sy - 6);
+      } else if (o.type === "gate") {
+        var f = o.red ? A.flagRed : A.flagBlue;
+        var fade = o.passed || o.missed ? 0.75 : 1;
+        ctx.globalAlpha = fade;
+        ctx.drawImage(f, Math.round(o.x - o.half) - 1 + wob, sy - 11);
+        ctx.drawImage(f, Math.round(o.x + o.half) - 1 + wob, sy - 11);
+        if (!o.passed && !o.missed && S.y < o.y && o.y - S.y < 110) {
+          // faint guide line between the poles for the next gate
+          ctx.fillStyle = o.red ? "rgba(255,79,107,0.25)" : "rgba(58,111,168,0.25)";
+          for (var gx = Math.round(o.x - o.half) + 3; gx < o.x + o.half - 2; gx += 4) ctx.fillRect(gx, sy, 2, 1);
+        }
+        ctx.globalAlpha = 1;
+      }
+    }
+    // particles
+    for (i = 0; i < parts.length; i++) {
+      var p = parts[i];
+      if (!p.on) continue;
+      ctx.globalAlpha = Math.min(1, (p.life / p.max) * 1.8);
+      ctx.fillStyle = p.col;
+      ctx.fillRect(Math.round(p.x), Math.round(p.y - camY), p.s, p.s);
+    }
+    ctx.globalAlpha = 1;
+    drawBeast(g, ctx);
+  }
+
+  function drawSkier(g, ctx, camY) {
+    var t = g.clock;
+    var x = Math.round(S.x), y = Math.round(S.y - camY);
+    if (S.caught > 0) return;
+    if (S.inv > 0 && Math.floor(t * 12) % 2 === 0) return;
+    if (S.crashT > 0) {
+      ctx.drawImage(A.fallen[Math.floor(t * 8) % 2], x - 8, y - 6);
+      return;
+    }
+    var lift = 0;
+    if (S.airT > 0) {
+      var k = 1 - S.airT / Math.max(0.01, S.airMax);
+      lift = Math.round(Math.sin(k * Math.PI) * (S.airMax > 0.4 ? 10 : 4));
+      ctx.fillStyle = "rgba(29,43,74,0.22)";
+      ctx.fillRect(x - 5, y + 4, 10, 2);
+    } else {
+      ctx.fillStyle = "rgba(29,43,74,0.18)";
+      ctx.fillRect(x - 4, y + 5, 9, 2);
+    }
+    var idx = Math.round(((S.a + MAX_A) / (2 * MAX_A)) * (A.SKIER_STEPS - 1));
+    var img = (S.tuck ? A.skierTuck : A.skier)[idx];
+    ctx.drawImage(img, x - 8, y - 10 - lift);
+  }
+
+  function drawBeast(g, ctx) {
+    if (!S.beast || S.demo) return;
+    var t = g.clock;
+    var sx = Math.round(S.x);
+    if (S.caught > 0) {
+      var by = S.sy - 22 + Math.round(Math.sin(t * 20) * 2);
+      ctx.drawImage(A.beast[Math.floor(t * 10) % 2], sx - 14, by);
+      return;
+    }
+    var y = S.sy - S.gap;
+    if (y > -26) {
+      var bx = sx + Math.round(Math.sin(t * 2.3) * 10);
+      ctx.drawImage(A.beast[Math.floor(t * 8) % 2], bx - 14, Math.round(y) - 26);
+    }
+    if (y < 0) {
+      // off-screen warning
+      var a = Math.floor(t * 4) % 2 ? 1 : 0.5;
+      bigText(g, "BEAST " + Math.round(S.gap / PX_PER_M) + "M", sx, 24, 1, C.red, a);
+      ctx.fillStyle = C.red;
+      ctx.globalAlpha = a;
+      ctx.fillRect(sx - 3, 19, 7, 1);
+      ctx.fillRect(sx - 2, 18, 5, 1);
+      ctx.fillRect(sx - 1, 17, 3, 1);
+      ctx.fillRect(sx, 16, 1, 1);
+      ctx.globalAlpha = 1;
+    }
+  }
+
+  // cached outlined text (the pixel font paints one rect per pixel)
+  var textCache = new Map();
+  function textSprite(str, sc, color) {
+    var key = str + "|" + sc + "|" + color;
+    var c = textCache.get(key);
+    if (c) return c;
+    if (textCache.size > 180) textCache.clear();
+    c = document.createElement("canvas");
+    c.width = Arcade.textWidth(str, sc) + 4;
+    c.height = 7 * sc + 5;
+    var x = c.getContext("2d");
+    var o = { scale: sc, color: C.navy };
+    Arcade.text(x, str, 2, 3, o);
+    Arcade.text(x, str, 0, 1, o);
+    Arcade.text(x, str, 2, 1, o);
+    Arcade.text(x, str, 1, 0, o);
+    Arcade.text(x, str, 1, 2, o);
+    o.color = color;
+    Arcade.text(x, str, 1, 1, o);
+    textCache.set(key, c);
+    return c;
+  }
+  function bigText(g, str, x, y, sc, color, alpha, align) {
+    var c = textSprite(String(str), sc, color);
+    var w = c.width - 4;
+    var dx = align === "left" ? x : align === "right" ? x - w : x - w / 2;
+    if (alpha != null && alpha < 1) g.ctx.globalAlpha = Math.max(0, alpha);
+    g.ctx.drawImage(c, Math.round(dx) - 1, Math.round(y) - 1);
+    g.ctx.globalAlpha = 1;
+  }
+
+  function drawHUD(g, ctx) {
+    var t = g.clock;
+    ctx.fillStyle = "rgba(29,43,74,0.55)";
+    ctx.fillRect(0, 0, W, 13);
+    bigText(g, Math.floor(S.dist) + " M", 5, 3, 1, C.white, 1, "left");
+    var hs = "";
+    for (var i = 0; i < 3; i++) hs += i < S.hearts ? "@" : " ";
+    bigText(g, "@@@".slice(0, Math.max(0, S.hearts)), 64, 3, 1, C.red, 1, "left");
+    var sc = String(g.score);
+    while (sc.length < 6) sc = "0" + sc;
+    bigText(g, sc, W - 5, 3, 1, C.white, 1, "right");
+    bigText(g, "GATES " + S.gates, W / 2 + 14, 3, 1, C.ice, 1, "center");
+    if (S.combo > 1) bigText(g, "×" + S.combo, W - 5, 15, 2, S.combo >= 5 ? C.red : C.blue, 1, "right");
+    if (S.tuck && S.airT <= 0 && S.crashT <= 0) bigText(g, "TUCK", 5, 16, 1, C.blue, 0.8, "left");
+    var kmh = Math.round(S.v * 0.45);
+    bigText(g, kmh + " KM/H", 5, H - 11, 1, C.navy, 0.8, "left");
+    // beast proximity bar
+    if (S.beast && !S.demo) {
+      var k = clamp(1 - S.gap / 230, 0, 1);
+      ctx.fillStyle = C.navy;
+      ctx.fillRect(W - 66, H - 10, 62, 6);
+      ctx.fillStyle = Math.floor(t * (2 + k * 8)) % 2 && k > 0.6 ? "#ffffff" : C.red;
+      ctx.fillRect(W - 65, H - 9, Math.round(60 * k), 4);
+      bigText(g, "BEAST", W - 68, H - 11, 1, C.red, 1, "right");
+    } else if (!S.demo) {
+      var togo = Math.max(0, BEAST_AT - Math.floor(S.dist));
+      if (togo < 300) bigText(g, "SOMETHING STIRS...", W - 5, H - 11, 1, C.navy, Math.floor(t * 2) % 2 ? 0.9 : 0.5, "right");
+    }
+  }
+
+  function drawPops(g) {
+    var camY = S.y - S.sy;
+    for (var i = 0; i < pops.length; i++) {
+      var p = pops[i];
+      var a = p.t < 0.7 ? 1 : 1 - (p.t - 0.7) / 0.3;
+      bigText(g, p.text, p.x, p.y - camY - p.t * 14, 1, p.color, Math.max(0, a));
+    }
+    if (banner) {
+      var b = banner;
+      var fade = b.t > b.dur - 0.3 ? (b.dur - b.t) / 0.3 : 1;
+      // banners live in the already-skied strip above the skier
+      bigText(g, b.text, W / 2, 16, 2, b.color, Math.max(0, fade));
+      if (b.sub) bigText(g, b.sub, W / 2, 33, 1, C.navy, Math.max(0, fade));
+    }
+  }
+
+  function promptText(g) {
+    if (g.gamepad) return "PRESS A TO START";
+    if (g.isTouch) return "TAP TO START";
+    return "PRESS ENTER TO START";
+  }
+
+  function drawTitle(g, ctx) {
+    var t = g.clock;
+    ctx.fillStyle = "rgba(232,244,255,0.55)";
+    ctx.fillRect(0, 0, W, 70);
+    var logo = A.logo;
+    var bob = Math.round(Math.sin(t * 2) * 1.5);
+    ctx.drawImage(logo, Math.round(W / 2 - logo.width / 2), 10 + bob);
+    bigText(g, "FRESH SNOW. BAD IDEAS.", W / 2, 54, 1, C.red, 1);
+    if (Math.floor(t * 2.2) % 2 === 0) bigText(g, promptText(g), W / 2, 110, 1, C.blue, 1);
+    if (g.best > 0) bigText(g, "BEST " + g.best, W / 2, 122, 1, C.navy, 1);
+    ctx.fillStyle = "rgba(232,244,255,0.6)";
+    ctx.fillRect(0, H - 18, W, 18);
+    bigText(g, "←→ CARVE   ↓ TUCK   ↑ BRAKE", W / 2, H - 12, 1, C.navy, 1);
+  }
+
+  Arcade.run({
+    id: "powder",
+    title: "Powder",
+    tagline: "Fresh snow. Bad ideas.",
+    accent: "#dff3ff",
+    width: W,
+    height: H,
+    bg: "#e8f4ff",
+    touch: "dpad",
+    touchButtons: [{ id: "a", label: "TUCK" }],
+    controls: [["←→", "CARVE"], ["↓", "TUCK"], ["↑", "BRAKE"]],
+    customTitle: true,
+
+    init: function (g) {
+      A.build();
+      S.phase = Math.random() * 6;
+      reset(g, true);
+    },
+    start: function (g) {
+      soundInit(g);
+      reset(g, false);
+      S.phase = Math.random() * 6;
+      showBanner("GO!", "", C.red, 0.9);
+    },
+    attract: function (g, dt) {
+      step(g, dt, true);
+      if (S.crashT <= 0 && S.v < 5 && S.y > 200) S.v = 60;
+    },
+    update: function (g, dt) {
+      step(g, dt, false);
+    },
+    overUpdate: function (g, dt) {
+      for (var i = 0; i < parts.length; i++) {
+        var p = parts[i];
+        if (!p.on) continue;
+        p.life -= dt;
+        if (p.life <= 0) p.on = false;
+      }
+    },
+    draw: function (g, ctx) {
+      drawWorld(g, ctx);
+      if (g.state === "title") drawTitle(g, ctx);
+      else if (g.state !== "over") {
+        drawHUD(g, ctx);
+        if (g.state === "play") drawPops(g);
+      }
+      soundTick(g);
+    },
+  });
+})();
+</script>
+</body>
+</html>

@@ -1,0 +1,1474 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover,user-scalable=no">
+<title>Steel Treads</title>
+</head>
+<body>
+<script src="../_shared/arcade.js"></script>
+<script>
+(function () {
+  "use strict";
+
+  // ------------------------------------------------------------------ setup
+  var W = 384, H = 216;
+  var AX = 6, AY = 4, AW = 288, AH = 208; // arena on screen
+  var CELL = 4, COLS = AW / CELL, ROWS = AH / CELL; // 72 x 52 destructible cells
+  var PX = 300; // HUD panel x
+  var COL = {
+    ink: "#1a1608", dark: "#3d3618", olive: "#6e7f3a", tan: "#c8a45a", orange: "#ff6b3d", cream: "#e8e2c8",
+    oliveL: "#8fa04a", oliveD: "#4a5628", tanL: "#e0c47a", tanD: "#9a7c3a", sand: "#8c7640", sandL: "#9e8750", sandD: "#7a6636",
+    brick: "#b0553a", brickL: "#d8774a", mortar: "#5a2e1e", steel: "#9a9884", steelL: "#d6d2bc", steelD: "#5a5848",
+    yellow: "#ffd25a", dim: "#8a8064",
+  };
+  var DX = [0, 1, 0, -1], DY = [-1, 0, 1, 0];
+  var TAU = Math.PI * 2;
+  var BAYER = [0, 8, 2, 10, 12, 4, 14, 6, 3, 11, 1, 9, 15, 7, 13, 5];
+  var BASE = { x: 136, y: 192, w: 16, h: 16 };
+  var SPAWNS = [[0, 0], [136, 0], [272, 0]];
+  var P_SPAWN = [96, 192];
+
+  function clamp(v, a, b) { return v < a ? a : v > b ? b : v; }
+  function rnd(a, b) { return a + Math.random() * (b - a); }
+  function hexA(hex, a) {
+    var n = parseInt(hex.slice(1), 16);
+    return "rgba(" + (n >> 16) + "," + ((n >> 8) & 255) + "," + (n & 255) + "," + a + ")";
+  }
+  function mk(w, h) {
+    var c = document.createElement("canvas");
+    c.width = w;
+    c.height = h;
+    return c;
+  }
+  function paint(w, h, fn) {
+    var c = mk(w, h);
+    var x = c.getContext("2d");
+    fn(function (px, py, pw, ph, col) { x.fillStyle = col; x.fillRect(px, py, pw, ph); }, x);
+    return c;
+  }
+  function glowTex(color, r, a) {
+    var c = mk(r * 2, r * 2);
+    var x = c.getContext("2d");
+    var gr = x.createRadialGradient(r, r, 0, r, r, r);
+    gr.addColorStop(0, hexA(color, a == null ? 0.6 : a));
+    gr.addColorStop(1, hexA(color, 0));
+    x.fillStyle = gr;
+    x.fillRect(0, 0, r * 2, r * 2);
+    return c;
+  }
+  function hash2(x, y, s) {
+    var h = Math.imul(x, 374761393) + Math.imul(y, 668265263) + Math.imul(s, 1442695041);
+    h = Math.imul(h ^ (h >>> 13), 1274126177);
+    return ((h ^ (h >>> 16)) >>> 0) / 4294967296;
+  }
+  function overlap(ax, ay, aw, ah, bx, by, bw, bh) {
+    return ax < bx + bw && ax + aw > bx && ay < by + bh && ay + ah > by;
+  }
+
+  // ------------------------------------------------------------------ art
+  var SPR = {}, GLOW = {}, TEX = {};
+
+  // Top-down tank, barrel pointing up. kind styles the hull + turret.
+  function makeTank(c, kind, frame) {
+    return paint(16, 16, function (R) {
+      var k = COL.ink;
+      // treads
+      R(0, 1, 4, 15, k);
+      R(12, 1, 4, 15, k);
+      R(1, 2, 2, 13, COL.dark);
+      R(13, 2, 2, 13, COL.dark);
+      for (var y = 2 + frame; y < 15; y += 2) {
+        R(1, y, 2, 1, "#6e6a50");
+        R(13, y, 2, 1, "#6e6a50");
+      }
+      // hull
+      R(3, 3, 10, 12, k);
+      R(4, 4, 8, 10, c.base);
+      R(4, 4, 8, 1, c.hi);
+      R(4, 4, 1, 10, c.hi);
+      R(11, 5, 1, 9, c.lo);
+      R(5, 13, 6, 1, c.lo);
+      if (kind === "heavy") {
+        R(4, 6, 8, 1, c.lo);
+        R(4, 11, 8, 1, c.lo);
+      }
+      if (kind === "scout") R(7, 9, 2, 5, c.hi);
+      // turret
+      var tw = kind === "heavy" ? 8 : kind === "scout" ? 4 : 6;
+      var tx = 8 - tw / 2;
+      R(tx - 1, 5, tw + 2, tw + 1, k);
+      R(tx, 6, tw, tw - 1, c.tur);
+      R(tx, 6, tw, 1, c.hi);
+      // barrel
+      var bw = kind === "heavy" ? 3 : 2, bl = kind === "gunner" ? 0 : 1;
+      R(8 - Math.ceil(bw / 2) - 1, bl - 1 < 0 ? 0 : bl - 1, bw + 2, 7 - bl + 1, k);
+      R(8 - Math.ceil(bw / 2), bl, bw, 7 - bl, c.tur);
+      if (kind === "gunner") {
+        R(5, 1, 1, 5, k);
+        R(10, 1, 1, 5, k);
+      }
+      R(7, 9, 2, 1, c.lo);
+    });
+  }
+
+  function buildArt(g) {
+    var SKINS = {
+      player: { base: COL.olive, hi: COL.oliveL, lo: COL.oliveD, tur: "#7d9040" },
+      grunt: { base: COL.tan, hi: COL.tanL, lo: COL.tanD, tur: "#b8944c" },
+      scout: { base: "#d8b870", hi: "#f0d898", lo: COL.tanD, tur: "#c8a45a" },
+      gunner: { base: "#b89048", hi: COL.tanL, lo: "#7a5c2a", tur: "#a07c38" },
+      heavy: { base: "#a08850", hi: "#c8b078", lo: "#5c4a26", tur: "#8a7444" },
+      bonus: { base: COL.orange, hi: "#ffa070", lo: "#b8402a", tur: "#e85a30" },
+      hurt: { base: "#8a7a58", hi: "#a89878", lo: "#4a4030", tur: "#786848" },
+      white: { base: "#ffffff", hi: "#ffffff", lo: "#ffffff", tur: "#ffffff" },
+    };
+    ["player", "grunt", "scout", "gunner", "heavy"].forEach(function (k) {
+      SPR[k] = [makeTank(SKINS[k], k, 0), makeTank(SKINS[k], k, 1)];
+      SPR[k + "B"] = [makeTank(SKINS.bonus, k, 0), makeTank(SKINS.bonus, k, 1)];
+      SPR[k + "W"] = makeTank(SKINS.white, k, 0);
+      SPR[k + "H"] = [makeTank(SKINS.hurt, k, 0), makeTank(SKINS.hurt, k, 1)];
+    });
+    SPR.icon = g.sprite(["..k..", ".kck.", "kcccc", "kcccc", "k.k.k"], { k: COL.ink, c: COL.tan });
+    SPR.life = g.sprite(["..o..", ".ooo.", "ooooo", "ooooo", "o.o.o"], { o: COL.olive });
+
+    // ground, brick + steel textures (absolute arena coordinates)
+    TEX.brick = paint(AW, AH, function (R) {
+      for (var y = 0; y < AH; y += 4) {
+        var off = (y / 4) % 2 ? 4 : 0;
+        for (var x = -off; x < AW; x += 8) {
+          R(x, y, 8, 4, COL.mortar);
+          R(x, y, 7, 3, COL.brick);
+          R(x, y, 7, 1, COL.brickL);
+          R(x + 6, y + 1, 1, 2, "#8a3e28");
+        }
+      }
+    });
+    TEX.steel = paint(AW, AH, function (R) {
+      for (var y = 0; y < AH; y += 8) {
+        for (var x = 0; x < AW; x += 8) {
+          R(x, y, 8, 8, COL.steelD);
+          R(x, y, 7, 7, COL.steel);
+          R(x, y, 7, 1, COL.steelL);
+          R(x, y, 1, 7, COL.steelL);
+          R(x + 2, y + 2, 3, 3, "#b4b09a");
+          R(x + 3, y + 3, 1, 1, COL.steelL);
+        }
+      }
+    });
+    SPR.base = paint(16, 16, function (R) {
+      // sandbag bunker with radio mast and pennant
+      R(0, 4, 16, 12, COL.ink);
+      for (var i = 0; i < 4; i++) {
+        R(1 + i * 4 - (i ? 0 : 0), 5, 3, 3, i % 2 ? COL.tanL : COL.tan);
+        R(1 + i * 4, 12, 3, 3, i % 2 ? COL.tan : COL.tanL);
+      }
+      R(1, 8, 3, 4, COL.tan);
+      R(12, 8, 3, 4, COL.tanL);
+      R(4, 8, 8, 4, COL.dark);
+      R(5, 9, 6, 2, COL.olive);
+      R(7, 0, 1, 9, COL.cream);
+      R(8, 0, 4, 3, COL.orange);
+      R(8, 1, 3, 1, "#ffa070");
+    });
+    SPR.baseDead = paint(16, 16, function (R) {
+      R(0, 6, 16, 10, COL.ink);
+      R(1, 7, 4, 3, COL.tanD);
+      R(6, 9, 5, 3, COL.dark);
+      R(11, 7, 4, 4, COL.tanD);
+      R(2, 11, 12, 4, "#4a4030");
+      R(3, 4, 9, 1, COL.cream);
+      R(11, 3, 3, 2, "#8a3e28");
+    });
+
+    GLOW.orange = glowTex(COL.orange, 16, 0.6);
+    GLOW.yellow = glowTex(COL.yellow, 12, 0.6);
+    GLOW.white = glowTex("#ffffff", 12, 0.85);
+    GLOW.cream = glowTex(COL.cream, 10, 0.5);
+    GLOW.big = glowTex(COL.orange, 32, 0.5);
+  }
+
+  function makeGround(seed) {
+    return paint(AW, AH, function (R, x) {
+      var img = x.createImageData(AW, AH);
+      var d = img.data;
+      var pal = [[118, 98, 52], [132, 111, 60], [146, 124, 70], [160, 138, 84]];
+      function sn(x, y, cell, s2) {
+        var fx = x / cell, fy = y / cell, ix = Math.floor(fx), iy = Math.floor(fy), tx = fx - ix, ty = fy - iy;
+        tx = tx * tx * (3 - 2 * tx);
+        ty = ty * ty * (3 - 2 * ty);
+        var a = hash2(ix, iy, s2), b = hash2(ix + 1, iy, s2), c = hash2(ix, iy + 1, s2), d2 = hash2(ix + 1, iy + 1, s2);
+        return (a + (b - a) * tx) * (1 - ty) + (c + (d2 - c) * tx) * ty;
+      }
+      for (var py = 0; py < AH; py++) {
+        for (var px = 0; px < AW; px++) {
+          var n = sn(px, py, 40, seed) * 0.6 + sn(px, py, 14, seed + 1) * 0.3 + sn(px, py, 5, seed + 2) * 0.1;
+          var ripple = Math.sin((px + Math.sin(py * 0.05 + seed) * 18) * 0.12 + py * 0.05) * 0.5 + 0.5;
+          var v = n * 0.75 + ripple * 0.22 + (BAYER[(py & 3) * 4 + (px & 3)] / 16 - 0.5) * 0.14;
+          var k = v < 0.4 ? 0 : v < 0.55 ? 1 : v < 0.7 ? 2 : 3;
+          var o = (py * AW + px) * 4;
+          d[o] = pal[k][0];
+          d[o + 1] = pal[k][1];
+          d[o + 2] = pal[k][2];
+          d[o + 3] = 255;
+        }
+      }
+      x.putImageData(img, 0, 0);
+      // pebbles and dry scrub
+      for (var i = 0; i < 70; i++) {
+        var rx = Math.floor(hash2(i, seed, 3) * AW), ry = Math.floor(hash2(i, seed, 4) * AH);
+        if (i % 5 === 0) {
+          R(rx, ry, 1, 3, COL.oliveD);
+          R(rx - 1, ry + 1, 3, 1, COL.oliveD);
+          R(rx + 1, ry, 1, 1, COL.olive);
+        } else {
+          R(rx, ry, 2, 1, COL.sandD);
+          R(rx, ry - 1, 1, 1, COL.cream);
+        }
+      }
+    });
+  }
+
+  // ------------------------------------------------------------------ map
+  var cells = new Uint8Array(COLS * ROWS); // 0 empty, 1 brick, 2 steel
+  var LAYER = { ground: null, walls: null, shadow: null, decal: null };
+
+  function setTile(tx, ty, v) {
+    // 8px tile = 2x2 cells
+    for (var j = 0; j < 2; j++) for (var i = 0; i < 2; i++) {
+      var cx = tx * 2 + i, cy = ty * 2 + j;
+      if (cx >= 0 && cy >= 0 && cx < COLS && cy < ROWS) cells[cy * COLS + cx] = v;
+    }
+  }
+
+  function buildMap(wave, seed) {
+    cells.fill(0);
+    var TC = COLS / 2, TR = ROWS / 2; // 36 x 26 tiles
+    var r = seed * 9973 + 17;
+    function R() {
+      r = (r * 1103515245 + 12345) & 0x7fffffff;
+      return r / 0x7fffffff;
+    }
+    var shapes = 15 + Math.min(10, wave * 2);
+    for (var s = 0; s < shapes; s++) {
+      var w = 1 + Math.floor(R() * 4), h = 1 + Math.floor(R() * 4);
+      if (R() < 0.35) { w = 1 + Math.floor(R() * 2); h = 3 + Math.floor(R() * 4); }
+      var tx = Math.floor(R() * (TC / 2 - w)), ty = 3 + Math.floor(R() * (TR - 9 - h));
+      var steel = R() < 0.12 + Math.min(0.12, wave * 0.02);
+      for (var yy = 0; yy < h; yy++) for (var xx = 0; xx < w; xx++) {
+        setTile(tx + xx, ty + yy, steel ? 2 : 1);
+        setTile(TC - 1 - (tx + xx), ty + yy, steel ? 2 : 1);
+      }
+    }
+    // a few low brick lines near the base approach
+    for (var k = 0; k < 3; k++) {
+      var lx = 4 + Math.floor(R() * 8);
+      for (var q = 0; q < 3; q++) {
+        setTile(lx + q, TR - 6, 1);
+        setTile(TC - 1 - (lx + q), TR - 6, 1);
+      }
+    }
+    // a steel bulkhead shields the base's firing lane from the top-centre spawn
+    setTile(TC / 2 - 1, 12, 2);
+    setTile(TC / 2, 12, 2);
+    setTile(TC / 2 - 2, 12, 1);
+    setTile(TC / 2 + 1, 12, 1);
+    setTile(TC / 2 - 1, 13, 1);
+    setTile(TC / 2, 13, 1);
+    // keep spawn lanes and the player's start clear
+    for (var c = 0; c < 3; c++) {
+      var sx = SPAWNS[c][0] / 8, sy = 0;
+      for (var a = -1; a < 3; a++) for (var b2 = 0; b2 < 3; b2++) setTile(sx + a, sy + b2, 0);
+    }
+    for (var a2 = -1; a2 < 3; a2++) for (var b3 = -1; b3 < 2; b3++) setTile(P_SPAWN[0] / 8 + a2, P_SPAWN[1] / 8 + b3, 0);
+    fortify(1);
+    if (!LAYER.ground) LAYER.ground = makeGround(7);
+    LAYER.decal = mk(AW, AH);
+    redrawWalls();
+  }
+
+  function fortify(v) {
+    var bx = BASE.x / 8, by = BASE.y / 8; // tile 17, 24
+    for (var i = -1; i < 3; i++) setTile(bx + i, by - 1, v);
+    setTile(bx - 1, by, v);
+    setTile(bx - 1, by + 1, v);
+    setTile(bx + 2, by, v);
+    setTile(bx + 2, by + 1, v);
+    // a second, outer ring of bricks in the early waves of a fresh map
+    if (v === 1) {
+      for (var j = -2; j < 4; j++) if (!cellsAtTile(bx + j, by - 2)) setTile(bx + j, by - 2, 1);
+    }
+  }
+  function cellsAtTile(tx, ty) {
+    if (tx < 0 || ty < 0 || tx * 2 >= COLS || ty * 2 >= ROWS) return 1;
+    return cells[ty * 2 * COLS + tx * 2];
+  }
+
+  // Build the wall layers from run-length masks composited with the textures.
+  function maskOf(kind, col) {
+    var c = mk(AW, AH), x = c.getContext("2d");
+    x.fillStyle = col;
+    for (var y = 0; y < ROWS; y++) {
+      var run = -1;
+      for (var cx = 0; cx <= COLS; cx++) {
+        var on = cx < COLS && (kind ? cells[y * COLS + cx] === kind : cells[y * COLS + cx] > 0);
+        if (on && run < 0) run = cx;
+        else if (!on && run >= 0) {
+          x.fillRect(run * CELL, y * CELL, (cx - run) * CELL, CELL);
+          run = -1;
+        }
+      }
+    }
+    return c;
+  }
+  function redrawWalls() {
+    var bricks = maskOf(1, "#000"), steel = maskOf(2, "#000");
+    var bx = bricks.getContext("2d"), sx = steel.getContext("2d");
+    bx.globalCompositeOperation = "source-in";
+    bx.drawImage(TEX.brick, 0, 0);
+    sx.globalCompositeOperation = "source-in";
+    sx.drawImage(TEX.steel, 0, 0);
+    LAYER.walls = mk(AW, AH);
+    var w = LAYER.walls.getContext("2d");
+    w.drawImage(bricks, 0, 0);
+    w.drawImage(steel, 0, 0);
+    LAYER.shadow = maskOf(0, COL.ink);
+  }
+
+  function clearCell(cx, cy) {
+    if (cx < 0 || cy < 0 || cx >= COLS || cy >= ROWS) return;
+    cells[cy * COLS + cx] = 0;
+    LAYER.walls.getContext("2d").clearRect(cx * CELL, cy * CELL, CELL, CELL);
+    LAYER.shadow.getContext("2d").clearRect(cx * CELL, cy * CELL, CELL, CELL);
+  }
+
+  function solidAt(px, py) {
+    var cx = Math.floor(px / CELL), cy = Math.floor(py / CELL);
+    if (cx < 0 || cy < 0 || cx >= COLS || cy >= ROWS) return 3;
+    return cells[cy * COLS + cx];
+  }
+
+  // ------------------------------------------------------------------ state
+  var S = null;
+  var music = { next: 0, step: 0 };
+
+  var TYPES = {
+    grunt: { speed: 34, hp: 1, score: 100, shell: 150, fire: 1.4 },
+    scout: { speed: 56, hp: 1, score: 200, shell: 160, fire: 1.6 },
+    gunner: { speed: 38, hp: 1, score: 300, shell: 230, fire: 1.0 },
+    heavy: { speed: 26, hp: 4, score: 400, shell: 160, fire: 1.3 },
+  };
+
+  function newGame(g, demo) {
+    S = {
+      demo: demo, t: 0, wave: 0, phase: "intro", phaseT: 0, tanks: [], shells: [], parts: [], fx: [], pops: [],
+      pickups: [], queue: [], spawned: 0, spawnT: 0, spawnI: 0, freezeT: 0, fortT: 0, baseHp: 3, baseDead: false,
+      player: null, lives: 3, level: 0, armor: 0, kills: { grunt: 0, scout: 0, gunner: 0, heavy: 0 }, shakeQ: 0,
+      hitstop: 0, over: false, overT: 0, banner: null, decalT: 0,
+    };
+    startWave(g, 1);
+  }
+
+  function startWave(g, n) {
+    S.wave = n;
+    S.phase = "intro";
+    S.phaseT = 0;
+    S.tanks = [];
+    S.shells = [];
+    S.pickups = [];
+    S.freezeT = 0;
+    S.fortT = 0;
+    S.baseHp = 3;
+    S.baseDead = false;
+    S.kills = { grunt: 0, scout: 0, gunner: 0, heavy: 0 };
+    buildMap(n, n * 31 + (S.demo ? 5 : 0));
+    // enemy roster for the wave
+    var count = Math.min(20, 10 + n * 2);
+    S.queue = [];
+    for (var i = 0; i < count; i++) {
+      var r = Math.random(), k;
+      var heavyP = Math.min(0.35, 0.02 + n * 0.06), gunP = Math.min(0.3, 0.05 + n * 0.05), scoutP = 0.25;
+      if (r < heavyP) k = "heavy";
+      else if (r < heavyP + gunP) k = "gunner";
+      else if (r < heavyP + gunP + scoutP) k = "scout";
+      else k = "grunt";
+      S.queue.push({ kind: k, bonus: i === 3 || i === 10 || i === 17 });
+    }
+    S.spawned = 0;
+    S.spawnT = 1.0;
+    S.spawnI = 1;
+    S.maxOn = Math.min(6, 3 + Math.floor(n / 2));
+    spawnPlayer(true);
+    banner("WAVE " + n, n === 1 ? "HOLD THE BASE" : "THEY'RE COMING", 2.2);
+  }
+
+  function banner(text, sub, dur, color) {
+    S.banner = { text: text, sub: sub || "", t: 0, dur: dur || 2, color: color || COL.cream };
+  }
+
+  function spawnPlayer(first) {
+    S.player = {
+      team: 0, kind: "player", x: P_SPAWN[0], y: P_SPAWN[1], dir: 0, hp: 1, speed: 52, moving: false, anim: 0, flash: 0,
+      cool: 0, spawn: first ? 0.6 : 0.9, shield: first ? 2 : 3.2, recoil: 0, dist: 0, dead: false, alive: true,
+    };
+    S.tanks.push(S.player);
+  }
+
+  function spawnEnemy() {
+    if (!S.queue.length) return false;
+    for (var tries = 0; tries < 3; tries++) {
+      var sp = SPAWNS[S.spawnI % 3];
+      S.spawnI++;
+      if (tankBlocked(null, sp[0], sp[1])) continue;
+      var q = S.queue.shift();
+      var T = TYPES[q.kind];
+      var hpBonus = q.kind === "heavy" ? Math.min(2, Math.floor(S.wave / 4)) : 0;
+      S.tanks.push({
+        team: 1, kind: q.kind, x: sp[0], y: sp[1], dir: 2, hp: T.hp + hpBonus, maxhp: T.hp + hpBonus, speed: T.speed * (1 + Math.min(0.3, S.wave * 0.03)),
+        moving: true, anim: 0, flash: 0, cool: 0, spawn: 0.9, shield: 0, recoil: 0, dist: 0, bonus: q.bonus, dead: false, alive: true,
+        turnT: rnd(1, 3), fireT: rnd(0.6, 1.6), stuck: 0, shellSpd: T.shell,
+      });
+      S.spawned++;
+      return true;
+    }
+    return false;
+  }
+
+  // ------------------------------------------------------------------ physics
+  function tankBlocked(self, nx, ny) {
+    if (nx < 0 || ny < 0 || nx > AW - 16 || ny > AH - 16) return true;
+    var c0 = Math.floor(nx / CELL), c1 = Math.floor((nx + 15.999) / CELL);
+    var r0 = Math.floor(ny / CELL), r1 = Math.floor((ny + 15.999) / CELL);
+    for (var r = r0; r <= r1; r++) for (var c = c0; c <= c1; c++) if (cells[r * COLS + c]) return true;
+    if (overlap(nx, ny, 16, 16, BASE.x, BASE.y, 16, 16)) return true;
+    for (var i = 0; i < S.tanks.length; i++) {
+      var o = S.tanks[i];
+      if (o === self || o.dead) continue;
+      if (overlap(nx, ny, 16, 16, o.x, o.y, 16, 16)) {
+        if (self && overlap(self.x, self.y, 16, 16, o.x, o.y, 16, 16)) continue; // allow separating
+        return true;
+      }
+    }
+    return false;
+  }
+
+  function moveTank(t, dist) {
+    var dx = DX[t.dir], dy = DY[t.dir];
+    var left = dist, moved = 0;
+    while (left > 0) {
+      var s = Math.min(1, left);
+      if (tankBlocked(t, t.x + dx * s, t.y + dy * s)) return moved;
+      t.x += dx * s;
+      t.y += dy * s;
+      left -= s;
+      moved += s;
+    }
+    return moved;
+  }
+
+  function turn(t, d) {
+    if (t.dir === d) return;
+    var perp = (t.dir + d) % 2 === 1;
+    if (perp) {
+      // snap to the 8px lane so corridors are easy to enter
+      if (d % 2 === 0) {
+        var sx = Math.round(t.x / 8) * 8;
+        if (!tankBlocked(t, sx, t.y)) t.x = sx;
+      } else {
+        var sy = Math.round(t.y / 8) * 8;
+        if (!tankBlocked(t, t.x, sy)) t.y = sy;
+      }
+    }
+    t.dir = d;
+  }
+
+  function fire(g, t) {
+    var mine = 0;
+    for (var i = 0; i < S.shells.length; i++) if (S.shells[i].owner === t) mine++;
+    var max = t.team === 0 && S.level >= 2 ? 2 : 1;
+    if (mine >= max || t.cool > 0) return false;
+    var cx = t.x + 8 + DX[t.dir] * 9, cy = t.y + 8 + DY[t.dir] * 9;
+    var spd = t.team === 0 ? (S.level >= 1 ? 300 : 210) : t.shellSpd * (1 + Math.min(0.4, S.wave * 0.04));
+    S.shells.push({ x: cx, y: cy, dir: t.dir, spd: spd, team: t.team, owner: t, power: t.team === 0 ? S.level : 0, trail: [] });
+    t.cool = t.team === 0 ? 0.22 : 0.4;
+    t.recoil = 1;
+    S.fx.push({ kind: "muzzle", x: cx, y: cy, t: 0, dur: 0.07 });
+    if (!S.demo) {
+      if (t.team === 0) {
+        g.noise({ dur: 0.12, vol: 0.32, filter: 1800, to: 300 });
+        g.tone({ freq: 140, to: 60, dur: 0.1, vol: 0.25, type: "square" });
+      } else if (onScreen(t)) g.noise({ dur: 0.08, vol: 0.12, filter: 1400, to: 300 });
+    }
+    return true;
+  }
+  function onScreen() {
+    return true;
+  }
+
+  function hurtTank(g, t, by) {
+    if (t.dead || t.spawn > 0) return;
+    if (t.team === 0) {
+      if (t.shield > 0 || S.demo) {
+        spark(t.x + 8, t.y + 8, COL.cream);
+        return;
+      }
+      if (S.armor > 0) {
+        S.armor--;
+        t.flash = 0.15;
+        S.shakeQ = Math.max(S.shakeQ, 3);
+        for (var i = 0; i < 8; i++) part(t.x + 8, t.y + 8, rnd(-60, 60), rnd(-60, 60), 0.4, 3, 2);
+        pop(t.x + 8, t.y - 2, "ARMOR!", COL.cream);
+        if (!S.demo) g.tone({ freq: 900, to: 300, dur: 0.2, vol: 0.3, type: "square" });
+        return;
+      }
+      killTank(g, t);
+      return;
+    }
+    if (t.bonus) {
+      t.bonus = false;
+      dropPickup();
+    }
+    t.hp -= by;
+    t.flash = 0.1;
+    if (t.hp > 0) {
+      spark(t.x + 8, t.y + 8, COL.yellow);
+      if (!S.demo) g.tone({ freq: 700, to: 400, dur: 0.06, vol: 0.18, type: "square" });
+      return;
+    }
+    killTank(g, t);
+  }
+
+  function killTank(g, t) {
+    t.dead = true;
+    boom(t.x + 8, t.y + 8, 2);
+    scorch(t.x + 8, t.y + 8, 9);
+    S.shakeQ = Math.max(S.shakeQ, t.team === 0 ? 7 : t.kind === "heavy" ? 5 : 3);
+    if (t.team === 1) {
+      S.kills[t.kind]++;
+      if (!S.demo) {
+        var sc = TYPES[t.kind].score;
+        g.addScore(sc);
+        pop(t.x + 8, t.y, "" + sc, COL.cream);
+        if (t.kind === "heavy") S.hitstop = 0.05;
+      }
+    } else {
+      S.hitstop = 0.12;
+      if (!S.demo) {
+        g.flash(COL.orange, 0.25, 0.4);
+        g.tone({ freq: 600, to: 60, dur: 0.6, vol: 0.3, type: "sawtooth" });
+      }
+      S.lives--;
+      S.level = Math.max(0, S.level - 1);
+      S.armor = 0;
+      S.respawnT = 1.6;
+    }
+    if (!S.demo) {
+      g.noise({ dur: 0.5, vol: 0.55, filter: 1400, to: 80 });
+      g.tone({ freq: 120, to: 35, dur: 0.4, vol: 0.35, type: "triangle" });
+    }
+  }
+
+  function hitBase(g) {
+    if (S.baseDead || S.demo) return;
+    S.baseHp--;
+    S.shakeQ = Math.max(S.shakeQ, 5);
+    g.flash(COL.orange, 0.2, 0.35);
+    g.tone({ freq: 880, to: 440, dur: 0.15, vol: 0.3, type: "square" });
+    g.tone({ freq: 880, to: 440, dur: 0.15, vol: 0.3, type: "square", delay: 0.2 });
+    for (var i = 0; i < 10; i++) part(BASE.x + 8, BASE.y + 8, rnd(-60, 60), rnd(-80, 10), 0.5, 3, 2);
+    if (S.baseHp <= 0) {
+      S.baseDead = true;
+      boom(BASE.x + 8, BASE.y + 8, 3);
+      scorch(BASE.x + 8, BASE.y + 8, 14);
+      S.hitstop = 0.2;
+      S.shakeQ = 9;
+      g.flash("#ffffff", 0.4, 0.8);
+      g.noise({ dur: 1.2, vol: 0.7, filter: 1200, to: 50 });
+      S.overT = 2.2;
+    } else {
+      pop(BASE.x + 8, BASE.y - 6, "BASE HIT!", COL.orange);
+    }
+  }
+
+  function updateShells(g, dt) {
+    var j = 0;
+    for (var i = 0; i < S.shells.length; i++) {
+      var s = S.shells[i];
+      if (s.dead) continue;
+      var dist = s.spd * dt, alive = true;
+      while (dist > 0 && alive) {
+        var st = Math.min(2, dist);
+        dist -= st;
+        s.x += DX[s.dir] * st;
+        s.y += DY[s.dir] * st;
+        alive = shellStep(g, s);
+      }
+      if (!alive) continue;
+      s.trail.push(s.x, s.y);
+      if (s.trail.length > 12) s.trail.splice(0, 2);
+      S.shells[j++] = s;
+    }
+    S.shells.length = j;
+  }
+
+  function shellStep(g, s) {
+    if (s.x < 0 || s.y < 0 || s.x >= AW || s.y >= AH) {
+      spark(clamp(s.x, 1, AW - 1), clamp(s.y, 1, AH - 1), COL.cream);
+      if (!S.demo && s.team === 0) g.tone({ freq: 300, dur: 0.04, vol: 0.1, type: "square" });
+      return false;
+    }
+    // walls: test the leading edge across the shell's width
+    var v = solidAt(s.x, s.y);
+    if (v) {
+      breakWalls(g, s);
+      return false;
+    }
+    // base
+    if (overlap(s.x - 1, s.y - 1, 3, 3, BASE.x, BASE.y, 16, 16) && !S.baseDead) {
+      if (s.team === 1) hitBase(g);
+      else spark(s.x, s.y, COL.cream);
+      return false;
+    }
+    // tanks
+    for (var i = 0; i < S.tanks.length; i++) {
+      var t = S.tanks[i];
+      if (t.dead || t.team === s.team || t.spawn > 0) continue;
+      if (overlap(s.x - 1, s.y - 1, 3, 3, t.x + 1, t.y + 1, 14, 14)) {
+        hurtTank(g, t, 1);
+        boom(s.x, s.y, 0);
+        return false;
+      }
+    }
+    // shell vs shell
+    for (var k = 0; k < S.shells.length; k++) {
+      var o = S.shells[k];
+      if (o === s || o.dead || o.team === s.team) continue;
+      if (Math.abs(o.x - s.x) < 4 && Math.abs(o.y - s.y) < 4) {
+        o.dead = true;
+        boom(s.x, s.y, 0);
+        return false;
+      }
+    }
+    return true;
+  }
+
+  function breakWalls(g, s) {
+    // chew a tank-wide, 8px deep bite out of brick (steel needs a level-3 cannon)
+    var horiz = s.dir % 2 === 1;
+    var cx = Math.floor(s.x / CELL), cy = Math.floor(s.y / CELL);
+    var hitSteel = false, broke = 0;
+    for (var depth = 0; depth < 2; depth++) {
+      for (var w = -2; w < 2; w++) {
+        var x = horiz ? cx + DX[s.dir] * depth : cx + w;
+        var y = horiz ? cy + w : cy + DY[s.dir] * depth;
+        if (x < 0 || y < 0 || x >= COLS || y >= ROWS) continue;
+        var v = cells[y * COLS + x];
+        if (v === 1 || (v === 2 && s.power >= 3)) {
+          clearCell(x, y);
+          broke++;
+          if (Math.random() < 0.5) part(x * CELL + 2, y * CELL + 2, rnd(-50, 50) - DX[s.dir] * 30, rnd(-50, 50) - DY[s.dir] * 30, rnd(0.3, 0.6), 3, 1);
+        } else if (v === 2) hitSteel = true;
+      }
+    }
+    if (broke) {
+      boom(s.x - DX[s.dir] * 2, s.y - DY[s.dir] * 2, 0);
+      if (!S.demo) g.noise({ dur: 0.12, vol: s.team === 0 ? 0.3 : 0.15, filter: 1600, to: 400 });
+    } else if (hitSteel) {
+      spark(s.x - DX[s.dir] * 2, s.y - DY[s.dir] * 2, COL.cream);
+      if (!S.demo && s.team === 0) g.tone({ freq: 1600, to: 1200, dur: 0.05, vol: 0.15, type: "square" });
+    } else spark(s.x, s.y, COL.cream);
+  }
+
+  // ------------------------------------------------------------------ pickups
+  var PICK = ["star", "armor", "fort", "bomb", "freeze", "life"];
+  function dropPickup() {
+    for (var tries = 0; tries < 40; tries++) {
+      var x = 8 + Math.floor(Math.random() * ((AW - 32) / 8)) * 8, y = 16 + Math.floor(Math.random() * ((AH - 56) / 8)) * 8;
+      var free = true;
+      for (var j = 0; j < 16 && free; j += 4) for (var i = 0; i < 16; i += 4) if (solidAt(x + i, y + j) === 2) free = false;
+      if (!free) continue;
+      var k = PICK[(Math.random() * PICK.length) | 0];
+      if (k === "life" && Math.random() < 0.5) k = "star";
+      S.pickups.length = 0;
+      S.pickups.push({ kind: k, x: x, y: y, t: 0 });
+      return;
+    }
+  }
+
+  function collect(g, k) {
+    var label = "";
+    if (k.kind === "star") {
+      if (S.level < 3) S.level++;
+      label = ["", "FAST SHELLS", "TWIN SHOT", "STEEL BREAKER"][S.level];
+      if (S.level === 3 && label === "") label = "MAX CANNON";
+    } else if (k.kind === "armor") {
+      S.armor = Math.min(2, S.armor + 1);
+      label = "ARMOR +1";
+    } else if (k.kind === "fort") {
+      S.fortT = 16;
+      fortify(2);
+      redrawWalls();
+      label = "STEEL WALLS";
+    } else if (k.kind === "bomb") {
+      label = "BOMB!";
+      for (var i = 0; i < S.tanks.length; i++) {
+        var t = S.tanks[i];
+        if (t.team === 1 && !t.dead && t.spawn <= 0) {
+          t.hp = 1;
+          killTank(g, t);
+        }
+      }
+      g.flash("#ffffff", 0.3, 0.6);
+    } else if (k.kind === "freeze") {
+      S.freezeT = 9;
+      label = "FREEZE";
+    } else {
+      S.lives = Math.min(9, S.lives + 1);
+      label = "1UP";
+    }
+    if (!S.demo) {
+      g.addScore(500);
+      g.sfx(k.kind === "life" ? "win" : "power");
+    }
+    pop(k.x + 8, k.y - 4, label, COL.yellow);
+    S.fx.push({ kind: "ring", x: k.x + 8, y: k.y + 8, t: 0, dur: 0.35, r: 18 });
+  }
+
+  // ------------------------------------------------------------------ fx
+  function part(x, y, vx, vy, life, kind, size) {
+    if (S.parts.length >= 600) return;
+    S.parts.push({ x: x, y: y, vx: vx, vy: vy, life: life, max: life, kind: kind, size: size || 1 });
+  }
+  // kinds: 0 fire, 1 spark, 2 smoke, 3 debris
+  function boom(x, y, s) {
+    var i, a, sp;
+    if (s === 0) {
+      for (i = 0; i < 6; i++) {
+        a = Math.random() * TAU;
+        part(x, y, Math.cos(a) * rnd(10, 40), Math.sin(a) * rnd(10, 40), rnd(0.15, 0.3), i < 3 ? 0 : 2, 2);
+      }
+      S.fx.push({ kind: "puff", x: x, y: y, t: 0, dur: 0.18, r: 5 });
+      return;
+    }
+    for (i = 0; i < 8 + s * 8; i++) {
+      a = Math.random() * TAU;
+      sp = rnd(10, 40) * s;
+      part(x, y, Math.cos(a) * sp, Math.sin(a) * sp, rnd(0.3, 0.6), 0, s > 1 ? 3 : 2);
+    }
+    for (i = 0; i < 6 * s; i++) {
+      a = Math.random() * TAU;
+      part(x, y, Math.cos(a) * rnd(60, 140), Math.sin(a) * rnd(60, 140), rnd(0.2, 0.5), 1, 1);
+    }
+    for (i = 0; i < 4 * s; i++) part(x + rnd(-5, 5), y + rnd(-5, 5), rnd(-10, 10), rnd(-20, -5), rnd(0.7, 1.3), 2, 3);
+    for (i = 0; i < 3 * s; i++) part(x, y, rnd(-70, 70), rnd(-70, 70), rnd(0.4, 0.8), 3, 2);
+    S.fx.push({ kind: "flash", x: x, y: y, t: 0, dur: 0.12 + s * 0.05, r: 8 + s * 6 });
+    S.fx.push({ kind: "ring", x: x, y: y, t: 0, dur: 0.3, r: 10 + s * 6, c: COL.orange });
+    if (S.fx.length > 60) S.fx.splice(0, S.fx.length - 60);
+  }
+  function spark(x, y, c) {
+    for (var i = 0; i < 5; i++) part(x, y, rnd(-60, 60), rnd(-60, 60), rnd(0.08, 0.2), 1, 1);
+    S.fx.push({ kind: "puff", x: x, y: y, t: 0, dur: 0.1, r: 3 });
+  }
+  function scorch(x, y, r) {
+    var d = LAYER.decal.getContext("2d");
+    d.fillStyle = "rgba(26,22,8,0.45)";
+    for (var i = 0; i < 26; i++) {
+      var a = Math.random() * TAU, rr = Math.random() * r;
+      var s = 2 + Math.floor(Math.random() * 3);
+      d.fillRect(Math.round(x + Math.cos(a) * rr - s / 2), Math.round(y + Math.sin(a) * rr - s / 2), s, s);
+    }
+  }
+  function treadMark(t) {
+    var d = LAYER.decal.getContext("2d");
+    d.fillStyle = "rgba(61,54,24,0.35)";
+    if (t.dir % 2 === 0) {
+      d.fillRect(Math.round(t.x + 1), Math.round(t.y + 7), 2, 2);
+      d.fillRect(Math.round(t.x + 13), Math.round(t.y + 7), 2, 2);
+    } else {
+      d.fillRect(Math.round(t.x + 7), Math.round(t.y + 1), 2, 2);
+      d.fillRect(Math.round(t.x + 7), Math.round(t.y + 13), 2, 2);
+    }
+  }
+  function pop(x, y, text, color) {
+    if (S.pops.length > 10) S.pops.shift();
+    S.pops.push({ x: x, y: y, text: text, color: color, t: 0 });
+  }
+
+  // ------------------------------------------------------------------ AI
+  function enemyThink(g, t, dt) {
+    t.turnT -= dt;
+    t.fireT -= dt;
+    var p = S.player;
+    var cx = t.x + 8, cy = t.y + 8;
+    // fire when lined up with the player or the base, or to dig through bricks
+    var aligned = -1;
+    if (p && !p.dead && p.spawn <= 0) {
+      if (Math.abs(p.x + 8 - cx) < 6) aligned = p.y < t.y ? 0 : 2;
+      else if (Math.abs(p.y + 8 - cy) < 6) aligned = p.x < t.x ? 3 : 1;
+    }
+    var baseLine = Math.abs(BASE.x + 8 - cx) < 6 && t.y < BASE.y;
+    if (aligned < 0 && baseLine && Math.random() < 0.1 + S.wave * 0.08) aligned = 2;
+    if (aligned >= 0 && Math.random() < 0.03 + S.wave * 0.006) turn(t, aligned);
+    if (t.fireT <= 0) {
+      t.fireT = rnd(0.7, 1.7) * TYPES[t.kind].fire / (1 + Math.min(0.6, S.wave * 0.06));
+      if (aligned === t.dir || Math.random() < Math.min(0.55, 0.25 + S.wave * 0.05)) fire(g, t);
+    }
+    if (t.turnT <= 0 || t.stuck > 0.25) {
+      t.turnT = rnd(1.2, 3.5);
+      t.stuck = 0;
+      var w = [0.6, 1, 1, 1];
+      // bias toward the base / player
+      var tx = BASE.x, ty = BASE.y;
+      if (p && !p.dead && Math.random() < Math.max(0.3, 0.6 - S.wave * 0.05)) { tx = p.x; ty = p.y; }
+      if (ty > t.y) w[2] += 0.8 + Math.min(1.4, S.wave * 0.15); else w[0] += 0.8;
+      if (tx > t.x + 4) w[1] += 1.4; else if (tx < t.x - 4) w[3] += 1.4;
+      w[(t.dir + 2) % 4] *= 0.4;
+      var sum = w[0] + w[1] + w[2] + w[3], r = Math.random() * sum, d = 0;
+      while (d < 3 && r > w[d]) { r -= w[d]; d++; }
+      turn(t, d);
+    }
+  }
+
+  function demoPlayer(g, p) {
+    // drive toward the nearest enemy's lane and shoot along it
+    var best = null, bd = 1e9;
+    for (var i = 0; i < S.tanks.length; i++) {
+      var e = S.tanks[i];
+      if (e.team !== 1 || e.dead || e.spawn > 0) continue;
+      var d = Math.abs(e.x - p.x) + Math.abs(e.y - p.y);
+      var threat = Math.abs(e.x - BASE.x) + Math.abs(e.y - BASE.y);
+      if (threat < 90) d -= 200;
+      if (d < bd) { bd = d; best = e; }
+    }
+    p.ai = p.ai || { t: 0, d: 0 };
+    p.ai.t -= 1 / 60;
+    var want = -1;
+    if (best) {
+      var dx = best.x - p.x, dy = best.y - p.y;
+      if (Math.abs(dx) < 6) want = dy < 0 ? 0 : 2;
+      else if (Math.abs(dy) < 6) want = dx < 0 ? 3 : 1;
+      if (want >= 0) {
+        turn(p, want);
+        fire(g, p);
+        return false;
+      }
+      if (p.ai.t <= 0) {
+        p.ai.t = rnd(0.5, 1.4);
+        p.ai.d = Math.abs(dx) > Math.abs(dy) ? (dx < 0 ? 3 : 1) : dy < 0 ? 0 : 2;
+        if (Math.random() < 0.3) p.ai.d = (Math.random() * 4) | 0;
+      }
+    }
+    turn(p, p.ai.d);
+    if (Math.random() < 0.05) fire(g, p);
+    return true;
+  }
+
+  // ------------------------------------------------------------------ update
+  function updateTanks(g, dt) {
+    var frozen = S.freezeT > 0;
+    for (var i = 0; i < S.tanks.length; i++) {
+      var t = S.tanks[i];
+      if (t.dead) continue;
+      if (t.flash > 0) t.flash -= dt;
+      if (t.cool > 0) t.cool -= dt;
+      if (t.recoil > 0) t.recoil -= dt * 10;
+      if (t.spawn > 0) {
+        t.spawn -= dt;
+        continue;
+      }
+      if (t.shield > 0) t.shield -= dt;
+      var go = false;
+      if (t.team === 0) {
+        if (S.demo || S.bot) go = demoPlayer(g, t);
+        else {
+          var inp = g.input, d = -1;
+          // prefer the most recently pressed axis
+          if (inp.up) d = 0;
+          else if (inp.down) d = 2;
+          else if (inp.left) d = 3;
+          else if (inp.right) d = 1;
+          if (inp.pressed("up")) d = 0;
+          if (inp.pressed("down")) d = 2;
+          if (inp.pressed("left")) d = 3;
+          if (inp.pressed("right")) d = 1;
+          if (d >= 0) {
+            turn(t, d);
+            go = true;
+          }
+          if (inp.a || inp.pressed("a") || g.pointer.down) fire(g, t);
+        }
+      } else if (!frozen) {
+        enemyThink(g, t, dt);
+        go = true;
+      }
+      t.moving = go;
+      if (go) {
+        var m = moveTank(t, t.speed * dt);
+        if (m < t.speed * dt * 0.5) t.stuck = (t.stuck || 0) + dt;
+        t.dist += m;
+        if (t.dist > 3) {
+          t.dist -= 3;
+          t.anim ^= 1;
+          treadMark(t);
+          if (Math.random() < 0.3) part(t.x + 8 - DX[t.dir] * 8, t.y + 8 - DY[t.dir] * 8, rnd(-8, 8), rnd(-8, 8), 0.5, 2, 2);
+        }
+      }
+    }
+    // sweep the dead
+    var j = 0;
+    for (i = 0; i < S.tanks.length; i++) if (!S.tanks[i].dead) S.tanks[j++] = S.tanks[i];
+    S.tanks.length = j;
+    if (S.player && S.player.dead) {
+      S.respawnT -= dt;
+      if (S.respawnT <= 0) {
+        if (S.lives > 0 || S.demo) spawnPlayer(false);
+        else if (!S.overT) S.overT = 0.8;
+        if (S.lives > 0) S.player = S.tanks[S.tanks.length - 1];
+      }
+    }
+  }
+
+  function updateWave(g, dt) {
+    S.phaseT += dt;
+    if (S.phase === "intro") {
+      if (S.phaseT > 1.6) {
+        S.phase = "play";
+        S.phaseT = 0;
+      }
+      return;
+    }
+    if (S.phase === "play") {
+      var on = 0;
+      for (var i = 0; i < S.tanks.length; i++) if (S.tanks[i].team === 1) on++;
+      S.spawnT -= dt;
+      if (S.spawnT <= 0 && on < S.maxOn && S.queue.length) {
+        if (spawnEnemy()) S.spawnT = Math.max(1.0, 2.8 - S.wave * 0.2);
+        else S.spawnT = 0.5;
+      }
+      if (!S.queue.length && on === 0 && !S.baseDead) {
+        S.phase = "clear";
+        S.phaseT = 0;
+        var bonus = 1000 + S.wave * 500 + S.baseHp * 500;
+        if (!S.demo) {
+          g.addScore(bonus);
+          [523, 659, 784, 1047].forEach(function (f, k) { g.tone({ freq: f, dur: 0.12, vol: 0.25, type: "square", delay: k * 0.1 }); });
+        }
+        S.clearBonus = bonus;
+        banner("WAVE CLEAR", "BONUS " + bonus, 3.2, COL.yellow);
+      }
+    } else if (S.phase === "clear") {
+      if (S.phaseT > 3.4) startWave(g, S.wave + 1);
+    }
+    if (S.freezeT > 0) S.freezeT -= dt;
+    if (S.baseDead && Math.random() < 0.5) part(BASE.x + rnd(3, 13), BASE.y + rnd(4, 10), rnd(-5, 5), rnd(-20, -8), rnd(0.6, 1), 2, 2);
+    if (S.fortT > 0) {
+      S.fortT -= dt;
+      if (S.fortT <= 0) {
+        fortify(1);
+        redrawWalls();
+      }
+    }
+    // pickups
+    var p = S.player;
+    for (var k = S.pickups.length - 1; k >= 0; k--) {
+      var pk = S.pickups[k];
+      pk.t += dt;
+      if (pk.t > 14) {
+        S.pickups.splice(k, 1);
+        continue;
+      }
+      if (p && !p.dead && p.spawn <= 0 && overlap(p.x, p.y, 16, 16, pk.x, pk.y, 16, 16)) {
+        S.pickups.splice(k, 1);
+        collect(g, pk);
+      }
+    }
+  }
+
+  function updateFx(dt) {
+    var i, j = 0;
+    for (i = 0; i < S.parts.length; i++) {
+      var q = S.parts[i];
+      q.life -= dt;
+      if (q.life <= 0) continue;
+      var f = Math.pow(q.kind === 2 ? 0.3 : 0.08, dt);
+      q.vx *= f;
+      q.vy *= f;
+      q.x += q.vx * dt;
+      q.y += q.vy * dt;
+      S.parts[j++] = q;
+    }
+    S.parts.length = j;
+    j = 0;
+    for (i = 0; i < S.fx.length; i++) {
+      S.fx[i].t += dt;
+      if (S.fx[i].t < S.fx[i].dur) S.fx[j++] = S.fx[i];
+    }
+    S.fx.length = j;
+    j = 0;
+    for (i = 0; i < S.pops.length; i++) {
+      S.pops[i].t += dt;
+      if (S.pops[i].t < 1) S.pops[j++] = S.pops[i];
+    }
+    S.pops.length = j;
+    if (S.banner) {
+      S.banner.t += dt;
+      if (S.banner.t > S.banner.dur) S.banner = null;
+    }
+    // slowly fade tread marks and scorches back into the sand
+    S.decalT += dt;
+    if (S.decalT > 0.5) {
+      S.decalT = 0;
+      var d = LAYER.decal.getContext("2d");
+      d.globalCompositeOperation = "destination-out";
+      d.fillStyle = "rgba(0,0,0,0.05)";
+      d.fillRect(0, 0, AW, AH);
+      d.globalCompositeOperation = "source-over";
+    }
+  }
+
+  function step(g, dt) {
+    if (S.hitstop > 0) {
+      S.hitstop -= dt;
+      return;
+    }
+    S.t += dt;
+    if (S.shakeQ > 0) {
+      g.shake(S.shakeQ, 0.25);
+      S.shakeQ = 0;
+    }
+    updateWave(g, dt);
+    updateTanks(g, dt);
+    updateShells(g, dt);
+    updateFx(dt);
+    if (S.overT > 0) {
+      S.overT -= dt;
+      if (S.overT <= 0) {
+        if (S.demo) newGame(g, true);
+        else if (!S.over) {
+          S.over = true;
+          g.gameOver({ message: S.baseDead ? "BASE LOST" : "OUT OF TANKS", sub: "HELD OUT TO WAVE " + S.wave });
+        }
+      }
+    }
+  }
+
+  // ------------------------------------------------------------------ music: a quiet field-drum march
+  function musicTick(g) {
+    var au = g.audio;
+    if (!au) return;
+    var now = au.ctx.currentTime;
+    if (music.next < now - 0.2 || music.next > now + 1) music.next = now + 0.06;
+    var stepDur = 0.125;
+    var bass = [65.4, 0, 65.4, 0, 98, 0, 65.4, 0, 73.4, 0, 73.4, 0, 98, 0, 87.3, 82.4];
+    while (music.next < now + 0.2) {
+      var st = music.step, d = music.next - now;
+      if (S.phase === "play") {
+        if (bass[st % 16]) g.tone({ freq: bass[st % 16], dur: 0.11, vol: 0.09, type: "triangle", delay: d });
+        if (st % 4 === 0) g.tone({ freq: 90, to: 45, dur: 0.1, vol: 0.12, type: "sine", delay: d });
+        if (st % 8 === 4 || st % 16 === 14) g.noise({ dur: 0.06, vol: 0.08, filter: 3000, to: 1200, delay: d });
+        if (st % 2 === 1) g.noise({ dur: 0.015, vol: 0.025, filter: 8000, delay: d });
+      }
+      music.next += stepDur;
+      music.step++;
+    }
+  }
+
+  // ------------------------------------------------------------------ draw
+  function drawArena(ctx, g) {
+    ctx.save();
+    ctx.translate(AX, AY);
+    ctx.drawImage(LAYER.ground, 0, 0);
+    ctx.drawImage(LAYER.decal, 0, 0);
+    // wall shadows, then walls
+    ctx.globalAlpha = 0.35;
+    ctx.drawImage(LAYER.shadow, 2, 2);
+    ctx.globalAlpha = 1;
+    ctx.drawImage(LAYER.walls, 0, 0);
+    // base
+    ctx.drawImage(S.baseDead ? SPR.baseDead : SPR.base, BASE.x, BASE.y);
+    if (!S.baseDead && Math.floor(g.clock * 3) % 2) {
+      ctx.fillStyle = COL.yellow;
+      ctx.fillRect(BASE.x + 11, BASE.y + 1, 1, 1);
+    }
+    // pickups
+    for (var i = 0; i < S.pickups.length; i++) drawPickup(ctx, g, S.pickups[i]);
+    // spawn sparkles + tanks
+    for (i = 0; i < S.tanks.length; i++) {
+      var t = S.tanks[i];
+      if (t.spawn > 0) {
+        var k = Math.floor(g.clock * 16) % 4;
+        var r = [3, 5, 7, 5][k];
+        ctx.fillStyle = k % 2 ? COL.cream : COL.yellow;
+        ctx.fillRect(t.x + 8 - r, t.y + 7, r * 2, 2);
+        ctx.fillRect(t.x + 7, t.y + 8 - r, 2, r * 2);
+        ctx.fillRect(t.x + 6, t.y + 6, 4, 4);
+        continue;
+      }
+      drawTank(ctx, g, t);
+    }
+    // shells with tracers
+    for (i = 0; i < S.shells.length; i++) {
+      var s = S.shells[i];
+      var tr = s.trail;
+      for (var q = 0; q < tr.length; q += 2) {
+        ctx.globalAlpha = (q / tr.length) * 0.8;
+        ctx.fillStyle = s.team === 0 ? COL.yellow : COL.orange;
+        ctx.fillRect(Math.round(tr[q]) - (s.dir % 2 ? 0 : 0), Math.round(tr[q + 1]), 1, 1);
+      }
+      ctx.globalAlpha = 1;
+      ctx.globalCompositeOperation = "lighter";
+      ctx.drawImage(s.team === 0 ? GLOW.yellow : GLOW.orange, Math.round(s.x) - 6, Math.round(s.y) - 6, 12, 12);
+      ctx.globalCompositeOperation = "source-over";
+      ctx.fillStyle = COL.ink;
+      ctx.fillRect(Math.round(s.x) - 2, Math.round(s.y) - 2, 4, 4);
+      ctx.fillStyle = s.team === 0 ? COL.cream : COL.orange;
+      ctx.fillRect(Math.round(s.x) - 1, Math.round(s.y) - 1, 2, 2);
+    }
+    drawParts(ctx);
+    drawFx(ctx);
+    for (i = 0; i < S.pops.length; i++) {
+      var p = S.pops[i];
+      g.text(p.text, p.x, p.y - p.t * 14, { align: "center", color: p.color, outline: COL.ink, alpha: p.t < 0.7 ? 1 : 1 - (p.t - 0.7) / 0.3 });
+    }
+    ctx.restore();
+    if (S.freezeT > 0) {
+      ctx.fillStyle = "rgba(200,230,255," + (0.06 + 0.03 * Math.sin(g.clock * 6)) + ")";
+      ctx.fillRect(AX, AY, AW, AH);
+    }
+    // arena frame
+    ctx.fillStyle = COL.ink;
+    ctx.fillRect(AX - 2, AY - 2, AW + 4, 2);
+    ctx.fillRect(AX - 2, AY + AH, AW + 4, 2);
+    ctx.fillRect(AX - 2, AY, 2, AH);
+    ctx.fillRect(AX + AW, AY, 2, AH);
+  }
+
+  function drawTank(ctx, g, t) {
+    var sk = t.kind;
+    var img;
+    if (t.flash > 0) img = SPR[sk + "W"];
+    else if (t.team === 1 && t.bonus && Math.floor(g.clock * 7) % 2) img = SPR[sk + "B"][t.anim];
+    else if (t.team === 1 && t.kind === "heavy" && t.hp < t.maxhp && t.hp <= 2) img = SPR[sk + "H"][t.anim];
+    else img = SPR[sk][t.anim];
+    var rx = t.recoil > 0 ? -DX[t.dir] : 0, ry = t.recoil > 0 ? -DY[t.dir] : 0;
+    // shadow
+    ctx.fillStyle = "rgba(26,22,8,0.35)";
+    ctx.fillRect(Math.round(t.x) + 2, Math.round(t.y) + 3, 15, 14);
+    g.drawSprite(img, Math.round(t.x) + rx, Math.round(t.y) + ry, { rotate: t.dir * Math.PI / 2 });
+    if (t.team === 0 && t.shield > 0) {
+      var n = 20, rr = 12 + Math.sin(g.clock * 12);
+      ctx.fillStyle = Math.floor(g.clock * 12) % 2 ? COL.cream : COL.yellow;
+      for (var i = 0; i < n; i++) {
+        var a = (i / n) * TAU + g.clock * 4;
+        if (i % 4 === 3) continue;
+        ctx.fillRect(Math.round(t.x + 8 + Math.cos(a) * rr), Math.round(t.y + 8 + Math.sin(a) * rr), 1, 1);
+      }
+    }
+    if (t.team === 0 && S.armor > 0) {
+      ctx.fillStyle = COL.steelL;
+      for (var k2 = 0; k2 < S.armor; k2++) ctx.fillRect(Math.round(t.x) + 3 + k2 * 4, Math.round(t.y) - 3, 3, 2);
+    }
+    if (t.team === 1 && t.kind === "heavy" && t.hp <= 2 && Math.random() < 0.15) part(t.x + 8, t.y + 8, rnd(-6, 6), rnd(-18, -6), 0.8, 2, 2);
+  }
+
+  function drawPickup(ctx, g, k) {
+    if (k.t > 10 && Math.floor(g.clock * 8) % 2) return;
+    var x = k.x, y = k.y;
+    ctx.globalCompositeOperation = "lighter";
+    ctx.drawImage(GLOW.yellow, x - 4, y - 4, 24, 24);
+    ctx.globalCompositeOperation = "source-over";
+    ctx.fillStyle = COL.ink;
+    ctx.fillRect(x, y, 16, 16);
+    ctx.fillStyle = Math.floor(g.clock * 4) % 2 ? COL.yellow : COL.cream;
+    ctx.fillRect(x + 1, y + 1, 14, 14);
+    ctx.fillStyle = COL.ink;
+    ctx.fillRect(x + 2, y + 2, 12, 12);
+    var c = COL.yellow;
+    ctx.fillStyle = c;
+    if (k.kind === "star") {
+      ctx.fillRect(x + 7, y + 3, 2, 10);
+      ctx.fillRect(x + 3, y + 6, 10, 2);
+      ctx.fillRect(x + 5, y + 5, 6, 6);
+      ctx.fillStyle = COL.ink;
+      ctx.fillRect(x + 7, y + 10, 2, 1);
+    } else if (k.kind === "armor") {
+      ctx.fillStyle = COL.steelL;
+      ctx.fillRect(x + 4, y + 4, 8, 6);
+      ctx.fillRect(x + 5, y + 10, 6, 2);
+      ctx.fillRect(x + 7, y + 12, 2, 1);
+      ctx.fillStyle = COL.steelD;
+      ctx.fillRect(x + 7, y + 5, 2, 6);
+    } else if (k.kind === "fort") {
+      ctx.fillStyle = COL.brick;
+      ctx.fillRect(x + 3, y + 8, 10, 5);
+      ctx.fillStyle = COL.brickL;
+      ctx.fillRect(x + 3, y + 8, 4, 2);
+      ctx.fillRect(x + 8, y + 11, 4, 2);
+      ctx.fillStyle = COL.steelL;
+      ctx.fillRect(x + 6, y + 3, 4, 5);
+    } else if (k.kind === "bomb") {
+      ctx.fillStyle = COL.dim;
+      ctx.fillRect(x + 4, y + 6, 8, 7);
+      ctx.fillRect(x + 5, y + 5, 6, 9);
+      ctx.fillStyle = COL.orange;
+      ctx.fillRect(x + 8, y + 3, 1, 3);
+      ctx.fillStyle = COL.yellow;
+      ctx.fillRect(x + 9, y + 2, 2, 2);
+    } else if (k.kind === "freeze") {
+      ctx.fillStyle = COL.cream;
+      ctx.fillRect(x + 4, y + 4, 8, 8);
+      ctx.fillStyle = COL.ink;
+      ctx.fillRect(x + 5, y + 5, 6, 6);
+      ctx.fillStyle = COL.cream;
+      ctx.fillRect(x + 7, y + 5, 1, 3);
+      ctx.fillRect(x + 8, y + 8, 2, 1);
+    } else {
+      ctx.fillStyle = COL.olive;
+      ctx.fillRect(x + 3, y + 5, 10, 8);
+      ctx.fillStyle = COL.oliveL;
+      ctx.fillRect(x + 6, y + 6, 4, 4);
+      ctx.fillRect(x + 7, y + 2, 2, 5);
+    }
+  }
+
+  function drawParts(ctx) {
+    var i, q, k;
+    for (i = 0; i < S.parts.length; i++) {
+      q = S.parts[i];
+      if (q.kind !== 2 && q.kind !== 3) continue;
+      k = q.life / q.max;
+      if (q.kind === 2) {
+        ctx.globalAlpha = k * 0.55;
+        ctx.fillStyle = k > 0.6 ? "#6a6048" : "#4a4232";
+        var sz = Math.round(q.size + (1 - k) * 4);
+        ctx.fillRect(Math.round(q.x - sz / 2), Math.round(q.y - sz / 2), sz, sz);
+      } else {
+        ctx.globalAlpha = 1;
+        ctx.fillStyle = k > 0.5 ? COL.brick : COL.dark;
+        ctx.fillRect(Math.round(q.x), Math.round(q.y), q.size, q.size);
+      }
+    }
+    ctx.globalAlpha = 1;
+    ctx.globalCompositeOperation = "lighter";
+    for (i = 0; i < S.parts.length; i++) {
+      q = S.parts[i];
+      if (q.kind > 1) continue;
+      k = q.life / q.max;
+      ctx.fillStyle = q.kind === 0 ? (k > 0.75 ? "#ffffff" : k > 0.5 ? COL.yellow : k > 0.25 ? COL.orange : "#a03a1a") : k > 0.5 ? COL.yellow : COL.orange;
+      var s = q.kind === 0 ? Math.max(1, Math.round(q.size * (0.4 + k))) : 1;
+      ctx.fillRect(Math.round(q.x - s / 2), Math.round(q.y - s / 2), s, s);
+    }
+    ctx.globalCompositeOperation = "source-over";
+  }
+
+  function drawFx(ctx) {
+    for (var i = 0; i < S.fx.length; i++) {
+      var f = S.fx[i];
+      var k = f.t / f.dur;
+      if (f.kind === "flash") {
+        var r = f.r * (0.6 + k * 0.6);
+        ctx.globalAlpha = 1 - k;
+        ctx.globalCompositeOperation = "lighter";
+        ctx.drawImage(GLOW.white, Math.round(f.x - r), Math.round(f.y - r), Math.round(r * 2), Math.round(r * 2));
+        ctx.drawImage(GLOW.big, Math.round(f.x - r * 1.8), Math.round(f.y - r * 1.8), Math.round(r * 3.6), Math.round(r * 3.6));
+        ctx.globalCompositeOperation = "source-over";
+        ctx.globalAlpha = 1;
+      } else if (f.kind === "puff") {
+        var pr = Math.max(1, Math.round(f.r * (0.5 + k)));
+        ctx.globalAlpha = 1 - k;
+        ctx.fillStyle = k < 0.4 ? COL.yellow : COL.cream;
+        ctx.fillRect(Math.round(f.x - pr), Math.round(f.y - 1), pr * 2, 2);
+        ctx.fillRect(Math.round(f.x - 1), Math.round(f.y - pr), 2, pr * 2);
+        ctx.globalAlpha = 1;
+      } else if (f.kind === "muzzle") {
+        ctx.globalCompositeOperation = "lighter";
+        ctx.drawImage(GLOW.yellow, Math.round(f.x) - 7, Math.round(f.y) - 7, 14, 14);
+        ctx.globalCompositeOperation = "source-over";
+      } else if (f.kind === "ring") {
+        var rr = (f.r || 12) * (0.3 + k * 0.7);
+        ctx.globalAlpha = 1 - k;
+        ctx.fillStyle = f.c || COL.yellow;
+        var n = Math.max(12, Math.ceil(rr * 5));
+        for (var q = 0; q < n; q++) {
+          var a = (q / n) * TAU;
+          ctx.fillRect(Math.round(f.x + Math.cos(a) * rr), Math.round(f.y + Math.sin(a) * rr), 1, 1);
+        }
+        ctx.globalAlpha = 1;
+      }
+    }
+  }
+
+  function pad(n, d) {
+    var s = String(Math.max(0, Math.floor(n)));
+    while (s.length < d) s = "0" + s;
+    return s;
+  }
+
+  function drawPanel(ctx, g) {
+    var x0 = PX, w = W - PX - 4;
+    ctx.fillStyle = COL.ink;
+    ctx.fillRect(PX - 4, 0, W - PX + 4, H);
+    ctx.fillStyle = COL.dark;
+    ctx.fillRect(x0, 4, 1, H - 8);
+    ctx.fillRect(x0 + w - 1, 4, 1, H - 8);
+    ctx.fillRect(x0, 4, w, 1);
+    ctx.fillRect(x0, H - 5, w, 1);
+    var cx = x0 + w / 2;
+    var title = g.state === "title";
+    g.text("WAVE", cx, 10, { align: "center", color: COL.tan });
+    g.text(pad(S.wave, 2), cx, 20, { scale: 2, align: "center", color: COL.cream, shadow: COL.dark });
+    // enemy reserve
+    g.text("ENEMY", cx, 40, { align: "center", color: COL.tan });
+    var n = S.queue.length;
+    for (var i = 0; i < 20; i++) {
+      var ix = x0 + 10 + (i % 5) * 12, iy = 51 + Math.floor(i / 5) * 9;
+      if (i < n) ctx.drawImage(SPR.icon, ix, iy);
+      else {
+        ctx.fillStyle = COL.dark;
+        ctx.fillRect(ix + 1, iy + 2, 3, 2);
+      }
+    }
+    // lives / armor / cannon
+    g.text("TANKS", x0 + 8, 92, { color: COL.tan });
+    ctx.drawImage(SPR.life, x0 + 46, 93);
+    g.text("×" + Math.max(0, S.lives), x0 + 54, 92, { color: COL.cream });
+    g.text("ARMOR", x0 + 8, 106, { color: COL.tan });
+    for (i = 0; i < 2; i++) {
+      ctx.fillStyle = i < S.armor ? COL.steelL : COL.dark;
+      ctx.fillRect(x0 + 46 + i * 9, 107, 7, 5);
+    }
+    g.text("CANNON", x0 + 8, 120, { color: COL.tan });
+    for (i = 0; i < 3; i++) {
+      ctx.fillStyle = i < S.level ? COL.yellow : COL.dark;
+      ctx.fillRect(x0 + 49 + i * 7, 128, 5, 5);
+    }
+    g.text("BASE", x0 + 8, 136, { color: COL.tan });
+    for (i = 0; i < 3; i++) {
+      ctx.fillStyle = i < S.baseHp ? (S.baseHp === 1 && Math.floor(g.clock * 4) % 2 ? COL.orange : COL.olive) : COL.dark;
+      ctx.fillRect(x0 + 8 + i * 22, 146, 20, 5);
+    }
+    // timed effects
+    var ty = 158;
+    if (S.freezeT > 0) {
+      g.text("FREEZE " + Math.ceil(S.freezeT), cx, ty, { align: "center", color: COL.cream });
+      ty += 10;
+    }
+    if (S.fortT > 0) g.text("STEEL " + Math.ceil(S.fortT), cx, ty, { align: "center", color: COL.steelL });
+    g.text("SCORE", cx, 178, { align: "center", color: COL.tan });
+    g.text(title ? "DEMO" : pad(g.score, 7), cx, 188, { align: "center", color: COL.cream });
+    g.text("HI " + pad(Math.max(g.best, title ? 0 : g.score), 7), cx, 200, { align: "center", color: COL.dim });
+  }
+
+  function drawBanner(ctx, g) {
+    var bn = S.banner;
+    if (!bn) return;
+    var k = bn.t / bn.dur;
+    var a = k < 0.1 ? k / 0.1 : k > 0.85 ? (1 - k) / 0.15 : 1;
+    var cx = AX + AW / 2, y = 84;
+    ctx.globalAlpha = a * 0.8;
+    ctx.fillStyle = COL.ink;
+    ctx.fillRect(AX, y - 8, AW, 43);
+    ctx.globalAlpha = a;
+    ctx.fillStyle = COL.tan;
+    ctx.fillRect(AX, y - 9, AW, 1);
+    ctx.fillRect(AX, y + 35, AW, 1);
+    // hazard stripes
+    for (var sx = 0; sx < AW; sx += 10) {
+      ctx.fillStyle = COL.yellow;
+      ctx.fillRect(AX + sx, y - 13, 5, 3);
+      ctx.fillRect(AX + sx + 5, y + 37, 5, 3);
+    }
+    g.text(bn.text, cx, y - 2, { scale: 3, align: "center", color: bn.color, shadow: COL.dark, alpha: a });
+    if (bn.sub) g.text(bn.sub, cx, y + 24, { align: "center", color: COL.tan, alpha: a });
+    ctx.globalAlpha = 1;
+  }
+
+  function promptText(g) {
+    if (g.gamepad) return "PRESS A TO START";
+    if (g.isTouch) return "TAP TO START";
+    return "PRESS ENTER TO START";
+  }
+
+  function drawTitle(ctx, g) {
+    var t = g.clock;
+    ctx.fillStyle = "rgba(26,22,8,0.55)";
+    ctx.fillRect(AX, AY, AW, AH);
+    var cx = AX + AW / 2;
+    var y0 = 34 + Math.round(Math.sin(t * 1.5));
+    // stencil plate
+    ctx.fillStyle = COL.ink;
+    ctx.fillRect(cx - 118, y0 - 10, 236, 76);
+    ctx.fillStyle = COL.tan;
+    ctx.fillRect(cx - 118, y0 - 10, 236, 2);
+    ctx.fillRect(cx - 118, y0 + 64, 236, 2);
+    for (var s = 0; s < 236; s += 12) {
+      ctx.fillStyle = COL.yellow;
+      ctx.fillRect(cx - 118 + s, y0 - 14, 6, 3);
+      ctx.fillRect(cx - 112 + s, y0 + 67, 6, 3);
+    }
+    g.text("STEEL", cx, y0, { scale: 4, align: "center", color: COL.cream, shadow: COL.olive });
+    g.text("TREADS", cx, y0 + 32, { scale: 4, align: "center", color: COL.tan, shadow: COL.dark });
+    g.text("HOLD THE BASE. HOLD YOUR NERVE.", cx, y0 + 84, { align: "center", color: COL.cream, outline: COL.ink });
+    if (Math.floor(t * 2.2) % 2 === 0) g.text(promptText(g), cx, y0 + 104, { align: "center", color: COL.yellow, outline: COL.ink });
+    if (g.best > 0) g.text("BEST " + g.best, cx, y0 + 116, { align: "center", color: COL.tan, outline: COL.ink });
+    var ctl = g.isTouch ? "PAD DRIVE   FIRE SHOOT" : "ARROWS DRIVE   SPACE FIRE";
+    g.text(ctl, cx, AY + AH - 14, { align: "center", color: COL.cream, outline: COL.ink });
+  }
+
+  // ------------------------------------------------------------------ run
+  Arcade.run({
+    id: "steel-treads",
+    title: "Steel Treads",
+    tagline: "Hold the base. Hold your nerve.",
+    accent: "#c8a45a",
+    width: W,
+    height: H,
+    bg: "#1a1608",
+    touch: "dpad",
+    dpad4: true,
+    touchButtons: [{ id: "a", label: "FIRE" }],
+    controls: [["ARROWS", "DRIVE"], ["SPACE", "FIRE"]],
+    customTitle: true,
+
+    init: function (g) {
+      buildArt(g);
+      newGame(g, true);
+      window.__st = {
+        state: function () { return S; },
+        wave: function (n) { startWave(g, n); },
+        god: function () { if (S.player) S.player.shield = 9999; },
+        level: function (n) { S.level = n; },
+        bot: function () { S.bot = true; },
+      };
+    },
+    start: function (g) {
+      newGame(g, false);
+      music.next = 0;
+      music.step = 0;
+    },
+    attract: function (g, dt) {
+      step(g, dt);
+      if (S.t > 90) newGame(g, true);
+    },
+    update: function (g, dt) {
+      step(g, dt);
+      if (!S.over) musicTick(g);
+    },
+    overUpdate: function (g, dt) {
+      S.t += dt;
+      updateShells(g, dt);
+      updateFx(dt);
+    },
+    draw: function (g, ctx) {
+      ctx.fillStyle = COL.ink;
+      ctx.fillRect(0, 0, W, H);
+      drawArena(ctx, g);
+      drawPanel(ctx, g);
+      if (g.state === "title") drawTitle(ctx, g);
+      else drawBanner(ctx, g);
+    },
+  });
+})();
+</script>
+</body>
+</html>

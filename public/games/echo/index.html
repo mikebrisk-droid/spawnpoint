@@ -1,0 +1,606 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover,user-scalable=no">
+<title>Echo</title>
+</head>
+<body>
+<script src="../_shared/arcade.js"></script>
+<script>
+(function () {
+  "use strict";
+
+  var W = 384, H = 216;
+  var CX = 192, CY = 108, R = 98, RIN = 36, GAPW = 2.6;
+  // pads clockwise from the top: up, right, down, left
+  var PADS = [
+    { name: "up", color: "#ffe14d", freq: 659.25, key: "↑", num: "1" },
+    { name: "right", color: "#ff4f6b", freq: 554.37, key: "→", num: "2" },
+    { name: "down", color: "#4fd1ff", freq: 440.0, key: "↓", num: "3" },
+    { name: "left", color: "#5aff7a", freq: 329.63, key: "←", num: "4" },
+  ];
+  var MODES = [
+    { name: "NORMAL", lives: 3, mult: 1, desc: "3 LIVES · REPLAY ON A MISS" },
+    { name: "STRICT", lives: 1, mult: 2, desc: "ONE MISTAKE ENDS IT · ×2 SCORE" },
+  ];
+  var C = { bg: "#0a0a12", panel: "#1c1c2e", text: "#f0f0ff", label: "#8a8ab0", dim: "#4a4a6a", gold: "#ffe14d", red: "#ff4f6b" };
+
+  // ------------------------------------------------------------------ helpers
+  var G = null;
+  function rgbOf(hex) { var n = parseInt(hex.slice(1), 16); return [(n >> 16) & 255, (n >> 8) & 255, n & 255]; }
+  function rgba(hex, a) { var c = rgbOf(hex); return "rgba(" + c[0] + "," + c[1] + "," + c[2] + "," + a + ")"; }
+  function canvas(w, h) { var c = document.createElement("canvas"); c.width = w; c.height = h; return c; }
+  function clamp01(t) { return t < 0 ? 0 : t > 1 ? 1 : t; }
+  function easeOut(t) { t = clamp01(t); return 1 - (1 - t) * (1 - t); }
+  function inBox(p, b) { return p.x >= b.x && p.x < b.x + b.w && p.y >= b.y && p.y < b.y + b.h; }
+
+  function padOf(px, py) {
+    var dx = px - CX, dy = py - CY, d = Math.sqrt(dx * dx + dy * dy);
+    if (d > R + 6 || d < RIN - 2) return -1;
+    if (Math.abs(dy) >= Math.abs(dx)) return dy < 0 ? 0 : 2;
+    return dx > 0 ? 1 : 3;
+  }
+
+  // ------------------------------------------------------------------ art
+  var PAD_DIM = [], PAD_LIT = [], GLOW = [], BG = null, DIAL = null;
+  function makePad(i, lit) {
+    var size = R * 2 + 2;
+    var c = canvas(size, size), x = c.getContext("2d");
+    var img = x.createImageData(size, size), data = img.data;
+    var base = rgbOf(PADS[i].color);
+    for (var py = 0; py < size; py++) {
+      for (var px = 0; px < size; px++) {
+        var dx = px - R - 0.5, dy = py - R - 0.5;
+        var d = Math.sqrt(dx * dx + dy * dy);
+        if (d > R || d < RIN) continue;
+        if (Math.abs(dx - dy) / Math.SQRT2 < GAPW || Math.abs(dx + dy) / Math.SQRT2 < GAPW) continue;
+        var pi = Math.abs(dy) >= Math.abs(dx) ? (dy < 0 ? 0 : 2) : dx > 0 ? 1 : 3;
+        if (pi !== i) continue;
+        var radial = (d - RIN) / (R - RIN); // 0 inner → 1 outer
+        var k, r, g, b;
+        if (lit) {
+          k = 0.85 + 0.35 * (1 - Math.abs(radial - 0.55) * 1.6);
+          r = base[0] * k + 70 * (1 - radial);
+          g = base[1] * k + 70 * (1 - radial);
+          b = base[2] * k + 70 * (1 - radial);
+        } else {
+          k = 0.4 + 0.14 * radial;
+          r = base[0] * k;
+          g = base[1] * k;
+          b = base[2] * k;
+        }
+        // rim highlight and inner shadow
+        if (R - d < 2) { r += lit ? 60 : 40; g += lit ? 60 : 40; b += lit ? 60 : 40; }
+        else if (d - RIN < 2) { r *= 0.6; g *= 0.6; b *= 0.6; }
+        // gloss on the upper-left of each pad
+        if ((dx + dy) < -40 && radial > 0.45 && radial < 0.8) { r += 18; g += 18; b += 18; }
+        // pixel ordered dither for a retro sheen
+        if (((px + py) & 1) === 0 && radial > 0.2 && radial < 0.9) { r += 6; g += 6; b += 6; }
+        var o = (py * size + px) * 4;
+        data[o] = Math.min(255, r);
+        data[o + 1] = Math.min(255, g);
+        data[o + 2] = Math.min(255, b);
+        data[o + 3] = 255;
+      }
+    }
+    x.putImageData(img, 0, 0);
+    // key label near the rim
+    var ang = [-Math.PI / 2, 0, Math.PI / 2, Math.PI][i];
+    var lx = R + 1 + Math.cos(ang) * (R - 16), ly = R + 1 + Math.sin(ang) * (R - 16);
+    Arcade.text(x, PADS[i].key, Math.round(lx), Math.round(ly - 6), { align: "center", color: lit ? "rgba(255,255,255,0.95)" : "rgba(255,255,255,0.35)" });
+    Arcade.text(x, PADS[i].num, Math.round(lx), Math.round(ly + 3), { align: "center", color: lit ? "rgba(10,10,18,0.6)" : "rgba(255,255,255,0.22)" });
+    return c;
+  }
+  function makeGlow(color, r, a) {
+    var c = canvas(r * 2, r * 2), x = c.getContext("2d");
+    var gr = x.createRadialGradient(r, r, 0, r, r, r);
+    gr.addColorStop(0, rgba(color, a));
+    gr.addColorStop(1, rgba(color, 0));
+    x.fillStyle = gr;
+    x.fillRect(0, 0, r * 2, r * 2);
+    return c;
+  }
+  function makeBackground() {
+    var c = canvas(W, H), x = c.getContext("2d");
+    var gr = x.createRadialGradient(CX, CY, 20, CX, CY, 260);
+    gr.addColorStop(0, "#1c1c2e");
+    gr.addColorStop(1, "#06060c");
+    x.fillStyle = gr;
+    x.fillRect(0, 0, W, H);
+    // faint concentric grooves
+    x.strokeStyle = "rgba(140,140,200,0.06)";
+    for (var rr = R + 10; rr < 260; rr += 9) {
+      x.beginPath();
+      x.arc(CX, CY, rr, 0, Math.PI * 2);
+      x.stroke();
+    }
+    // dot grid
+    x.fillStyle = "rgba(160,160,220,0.07)";
+    for (var yy = 4; yy < H; yy += 8) for (var xx = 4; xx < W; xx += 8) x.fillRect(xx, yy, 1, 1);
+    // housing ring
+    x.fillStyle = "#14141f";
+    x.beginPath();
+    x.arc(CX, CY, R + 6, 0, Math.PI * 2);
+    x.fill();
+    x.strokeStyle = "#2c2c44";
+    x.lineWidth = 2;
+    x.beginPath();
+    x.arc(CX, CY, R + 5, 0, Math.PI * 2);
+    x.stroke();
+    return c;
+  }
+  function makeDial() {
+    var size = RIN * 2 + 2;
+    var c = canvas(size, size), x = c.getContext("2d");
+    var img = x.createImageData(size, size), data = img.data;
+    for (var py = 0; py < size; py++) {
+      for (var px = 0; px < size; px++) {
+        var dx = px - RIN - 0.5, dy = py - RIN - 0.5, d = Math.sqrt(dx * dx + dy * dy);
+        if (d > RIN - 3) continue;
+        var v = 14 + (d > RIN - 6 ? 26 : 0) + ((dx + dy) < 0 && d > RIN - 6 ? 18 : 0);
+        var o = (py * size + px) * 4;
+        data[o] = v; data[o + 1] = v; data[o + 2] = v + 12; data[o + 3] = 255;
+      }
+    }
+    x.putImageData(img, 0, 0);
+    return c;
+  }
+
+  // ------------------------------------------------------------------ sound
+  var tonesOn = true;
+  function padTone(i, dur) {
+    if (!tonesOn) return;
+    var f = PADS[i].freq;
+    G.tone({ freq: f, dur: dur, vol: 0.26, type: "triangle", attack: 0.01 });
+    G.tone({ freq: f * 2, dur: dur * 0.7, vol: 0.06, type: "sine", attack: 0.01 });
+    G.tone({ freq: f / 2, dur: dur, vol: 0.08, type: "square", attack: 0.01 });
+  }
+  var SFX = {
+    error: function () { if (!tonesOn) return; G.tone({ freq: 110, to: 70, dur: 0.5, vol: 0.35, type: "sawtooth" }); G.noise({ dur: 0.3, vol: 0.2, filter: 600 }); },
+    success: function (n) {
+      if (!tonesOn) return;
+      [523, 659, 784].forEach(function (f, i) { G.tone({ freq: f * (n % 5 === 0 ? 1.5 : 1), dur: 0.12, vol: 0.16, type: "square", delay: i * 0.06 }); });
+    },
+    milestone: function () { if (!tonesOn) return; [523, 659, 784, 1047, 1319, 1568].forEach(function (f, i) { G.tone({ freq: f, dur: 0.14, vol: 0.18, type: "triangle", delay: 0.25 + i * 0.07 }); }); },
+    tick: function () { if (!tonesOn) return; G.tone({ freq: 1200, dur: 0.02, vol: 0.06, type: "square" }); },
+    move: function () { if (!tonesOn) return; G.tone({ freq: 900, dur: 0.02, vol: 0.08, type: "square" }); },
+  };
+
+  // ------------------------------------------------------------------ state
+  var S = null, ptrLock = false, lastMode = 0;
+
+  function newState(demo) {
+    return {
+      demo: demo, phase: "menu", menuSel: lastMode, menuT: 0, clock: 0,
+      seq: [], step: 0, lit: [0, 0, 0, 0], litHold: [false, false, false, false],
+      waves: [], status: "", statusT: 0, wait: 0, lives: 3, mode: 0, round: 0,
+      idle: 0, timeout: 4, flashT: 0, wrongPad: -1, demoErr: 0, digitWas: {},
+    };
+  }
+  function playbackTiming(n) {
+    return { on: Math.max(0.16, 0.44 - n * 0.019), off: Math.max(0.05, 0.16 - n * 0.006) };
+  }
+  function beginGame(mode) {
+    S.mode = mode;
+    S.lives = MODES[mode].lives;
+    S.seq = [];
+    S.round = 0;
+    S.score = 0;
+    nextRound();
+  }
+  function nextRound() {
+    S.seq.push(Math.floor(Math.random() * 4));
+    S.round = S.seq.length;
+    startPlayback(0.7);
+  }
+  function startPlayback(delay) {
+    S.phase = "watch";
+    S.pb = { i: 0, t: -delay, on: false };
+    S.step = 0;
+    S.status = "WATCH";
+    S.statusT = 0;
+  }
+  function light(i, dur, sound) {
+    S.lit[i] = Math.max(S.lit[i], dur);
+    S.waves.push({ pad: i, t: 0 });
+    if (S.waves.length > 12) S.waves.shift();
+    if (sound) padTone(i, Math.max(0.18, dur + 0.05));
+    var a = [-Math.PI / 2, 0, Math.PI / 2, Math.PI][i];
+    var bx = CX + Math.cos(a) * (R * 0.68), by = CY + Math.sin(a) * (R * 0.68);
+    G.burst(bx, by, { n: S.demo ? 5 : 10, colors: [PADS[i].color, "#ffffff"], speed: 70, life: 0.45, size: 2 });
+  }
+
+  function press(i) {
+    if (S.phase !== "input") return;
+    light(i, 0.22, true);
+    S.idle = 0;
+    if (S.seq[S.step] === i) {
+      S.step++;
+      if (S.step >= S.seq.length) {
+        // round complete
+        var pts = S.round * 10 * MODES[S.mode].mult;
+        if (S.demo) S.score += pts;
+        else G.addScore(pts);
+        S.phase = "success";
+        S.wait = 0.75;
+        S.status = "✓";
+        S.statusT = 0;
+        S.popup = { text: "+" + pts, t: 0 };
+        SFX.success(S.round);
+        G.burst(CX, CY, { n: S.demo ? 10 : 24, colors: ["#ffffff", C.gold, "#5aff7a", "#4fd1ff"], speed: 110, life: 0.6, size: 2 });
+        if (S.round % 5 === 0) {
+          SFX.milestone();
+          S.status = "SPEED UP!";
+          if (!S.demo) G.flash("#ffffff", 0.2, 0.25);
+        }
+      }
+    } else {
+      mistake(i);
+    }
+  }
+  function mistake(i) {
+    S.wrongPad = i;
+    S.flashT = 0.45;
+    SFX.error();
+    G.shake(S.demo ? 2 : 5, 0.35);
+    if (!S.demo) G.flash("#ff4f6b", 0.25, 0.35);
+    S.lives--;
+    S.status = "✗";
+    S.statusT = 0;
+    if (S.lives <= 0) {
+      S.phase = "dead";
+      S.wait = 1.4;
+      // show the pad that was expected
+      S.expect = S.seq[S.step];
+    } else {
+      S.phase = "retry";
+      S.wait = 1.1;
+      S.expect = S.seq[S.step];
+    }
+  }
+
+  // ------------------------------------------------------------------ update
+  function tickCommon(dt) {
+    S.clock += dt;
+    for (var i = 0; i < 4; i++) if (S.lit[i] > 0) S.lit[i] = Math.max(0, S.lit[i] - dt);
+    for (i = S.waves.length - 1; i >= 0; i--) {
+      S.waves[i].t += dt;
+      if (S.waves[i].t > 1.2) S.waves.splice(i, 1);
+    }
+    S.statusT += dt;
+    if (S.flashT > 0) S.flashT -= dt;
+    if (S.popup) {
+      S.popup.t += dt;
+      if (S.popup.t > 0.9) S.popup = null;
+    }
+  }
+
+  function tickGame(dt) {
+    if (S.phase === "watch") {
+      var pb = S.pb, tm = playbackTiming(S.seq.length);
+      pb.t += dt;
+      if (pb.t >= 0) {
+        if (!pb.on) {
+          if (pb.i >= S.seq.length) {
+            S.phase = "input";
+            S.step = 0;
+            S.idle = 0;
+            S.timeout = Math.max(2.4, 4.2 - S.seq.length * 0.06);
+            S.status = "GO";
+            S.statusT = 0;
+            return;
+          }
+          light(S.seq[pb.i], tm.on, true);
+          pb.on = true;
+          pb.t = -tm.on;
+        } else {
+          pb.on = false;
+          pb.i++;
+          pb.t = -tm.off;
+        }
+      }
+    } else if (S.phase === "input") {
+      S.idle += dt;
+      if (S.idle > S.timeout) {
+        S.idle = 0;
+        mistake(-1);
+      } else if (S.idle > S.timeout - 1.5) {
+        var before = S.idle - dt;
+        if (Math.floor(before * 4) !== Math.floor(S.idle * 4)) SFX.tick();
+      }
+    } else if (S.phase === "success") {
+      S.wait -= dt;
+      if (S.wait <= 0) nextRound();
+    } else if (S.phase === "retry") {
+      S.wait -= dt;
+      if (S.wait <= 0) startPlayback(0.3);
+    } else if (S.phase === "dead") {
+      S.wait -= dt;
+      if (S.expect != null && S.wait > 0.5 && Math.floor(S.wait * 8) % 2 === 0) S.lit[S.expect] = Math.max(S.lit[S.expect], 0.06);
+      if (S.wait <= 0) {
+        if (S.demo) {
+          S.seq = [];
+          S.lives = 1;
+          nextRound();
+        } else if (!S.over) {
+          S.over = true;
+          var best = G.load("bestRound" + S.mode, 0);
+          var reached = Math.max(0, S.round - 1);
+          var nb = reached > best;
+          if (nb) G.save("bestRound" + S.mode, reached);
+          G.gameOver({ message: "GAME OVER", sub: MODES[S.mode].name + "  ·  " + reached + " ROUNDS CLEARED" + (nb ? "  ·  RECORD!" : "  ·  BEST " + best) });
+        }
+      }
+    }
+  }
+
+  function readInput() {
+    var inp = G.input, pt = G.pointer;
+    var dirs = ["up", "right", "down", "left"];
+    for (var i = 0; i < 4; i++) if (inp.pressed(dirs[i])) press(i);
+    var digits = ["Digit1", "Digit2", "Digit3", "Digit4"], np = ["Numpad1", "Numpad2", "Numpad3", "Numpad4"];
+    for (i = 0; i < 4; i++) {
+      var down = !!(inp.keys[digits[i]] || inp.keys[np[i]]);
+      if (down && !S.digitWas[i]) press(i);
+      S.digitWas[i] = down;
+    }
+    if (ptrLock) return;
+    if (pt.pressed) {
+      var p = padOf(pt.x, pt.y);
+      if (p >= 0) press(p);
+    }
+    // keep a pad lit while the pointer holds it
+    if (pt.down && S.phase === "input") {
+      var h = padOf(pt.x, pt.y);
+      if (h >= 0 && S.lit[h] > 0) S.lit[h] = Math.max(S.lit[h], 0.05);
+    }
+  }
+
+  // demo "player" repeats the sequence, occasionally slipping
+  function demoTick(dt) {
+    if (S.phase !== "input") return;
+    S.demoT = (S.demoT || 0) + dt;
+    if (S.demoT > 0.42) {
+      S.demoT = 0;
+      var want = S.seq[S.step];
+      if (S.seq.length > 6 && Math.random() < 0.08) want = (want + 1 + Math.floor(Math.random() * 3)) % 4;
+      press(want);
+    }
+  }
+
+  function modeButtons() {
+    return MODES.map(function (m, i) { return { x: 96 + i * 100, y: 92, w: 92, h: 44 }; });
+  }
+  function updateMenu(dt) {
+    var inp = G.input, pt = G.pointer;
+    S.menuT += dt;
+    if (inp.pressed("left") || inp.pressed("up")) { S.menuSel = 0; SFX.move(); }
+    if (inp.pressed("right") || inp.pressed("down")) { S.menuSel = 1; SFX.move(); }
+    var bs = modeButtons(), pick = -1, i;
+    if (!ptrLock && pt.moved && pt.type === "mouse") for (i = 0; i < 2; i++) if (inBox(pt, bs[i]) && S.menuSel !== i) { S.menuSel = i; SFX.move(); }
+    if (S.menuT > 0.15 && (inp.pressed("a") || inp.pressed("start"))) pick = S.menuSel;
+    if (!ptrLock && pt.tap) for (i = 0; i < 2; i++) if (inBox(pt, bs[i])) pick = i;
+    if (pick >= 0) {
+      lastMode = pick;
+      G.save("mode", pick);
+      G.sfx("select");
+      beginGame(pick);
+      G.time = 0;
+    }
+  }
+
+  // ------------------------------------------------------------------ drawing
+  function drawPads(ctx) {
+    var t = S.clock;
+    // ambient tint from lit pads
+    for (var i = 0; i < 4; i++) {
+      if (S.lit[i] <= 0) continue;
+      ctx.globalCompositeOperation = "lighter";
+      ctx.globalAlpha = Math.min(1, S.lit[i] * 6) * 0.5;
+      ctx.drawImage(GLOW.big[i], CX - GLOW.big[i].width / 2, CY - GLOW.big[i].height / 2);
+      ctx.globalAlpha = 1;
+      ctx.globalCompositeOperation = "source-over";
+    }
+    // echo waves: rings travelling outward from the board
+    for (i = 0; i < S.waves.length; i++) {
+      var w = S.waves[i];
+      var rr = R + 6 + w.t * 120, a = (1 - w.t / 1.2) * 0.45;
+      ctx.strokeStyle = rgba(PADS[w.pad].color, a);
+      ctx.lineWidth = 2;
+      ctx.beginPath();
+      ctx.arc(CX, CY, rr, 0, Math.PI * 2);
+      ctx.stroke();
+    }
+    for (i = 0; i < 4; i++) {
+      var on = S.lit[i] > 0;
+      var press = on ? 1 : 0;
+      ctx.drawImage(on ? PAD_LIT[i] : PAD_DIM[i], CX - R - 1 + ([0, 1, 0, -1][i] * press), CY - R - 1 + ([-1, 0, 1, 0][i] * press));
+      if (on) {
+        var a2 = [-Math.PI / 2, 0, Math.PI / 2, Math.PI][i];
+        var gx = CX + Math.cos(a2) * R * 0.66, gy = CY + Math.sin(a2) * R * 0.66;
+        ctx.globalCompositeOperation = "lighter";
+        ctx.globalAlpha = Math.min(1, S.lit[i] * 8);
+        ctx.drawImage(GLOW.pad[i], Math.round(gx - GLOW.pad[i].width / 2), Math.round(gy - GLOW.pad[i].height / 2));
+        ctx.globalAlpha = 1;
+        ctx.globalCompositeOperation = "source-over";
+      }
+    }
+    // wrong pad flash
+    if (S.flashT > 0 && S.wrongPad >= 0) {
+      var wa = [-Math.PI / 2, 0, Math.PI / 2, Math.PI][S.wrongPad];
+      G.text("×", Math.round(CX + Math.cos(wa) * R * 0.66), Math.round(CY + Math.sin(wa) * R * 0.66 - 10), { scale: 3, align: "center", color: Math.floor(t * 16) % 2 ? "#ffffff" : C.red });
+    }
+    // centre dial
+    ctx.drawImage(DIAL, CX - RIN - 1, CY - RIN - 1);
+    // progress LEDs
+    var n = S.seq.length;
+    if (n) {
+      var shown = Math.min(n, 32);
+      for (var k = 0; k < shown; k++) {
+        var ang = -Math.PI / 2 + (k / shown) * Math.PI * 2;
+        var lx = Math.round(CX + Math.cos(ang) * (RIN - 7)), ly = Math.round(CY + Math.sin(ang) * (RIN - 7));
+        var done = S.phase === "input" ? k < S.step : S.phase === "watch" ? k < S.pb.i + (S.pb.on ? 1 : 0) : S.phase === "success";
+        ctx.fillStyle = done ? (S.phase === "watch" ? "#8a8ab0" : "#ffffff") : "#2c2c44";
+        ctx.fillRect(lx - 1, ly - 1, 2, 2);
+      }
+    }
+    // timeout ring
+    if (S.phase === "input" && S.idle > S.timeout - 1.6) {
+      var frac = clamp01((S.timeout - S.idle) / 1.6);
+      ctx.fillStyle = C.red;
+      var steps = 40;
+      for (k = 0; k < steps * frac; k++) {
+        var aa = -Math.PI / 2 + (k / steps) * Math.PI * 2;
+        ctx.fillRect(Math.round(CX + Math.cos(aa) * (RIN - 2)) - 1, Math.round(CY + Math.sin(aa) * (RIN - 2)) - 1, 2, 2);
+      }
+    }
+    // dial text
+    var st = S.status, label = st;
+    var big = String(S.round || 0);
+    if (st === "WATCH" || st === "GO" || st === "") {
+      G.text(big, CX, CY - 12, { scale: 3, align: "center", color: "#ffffff" });
+      var col = st === "GO" ? "#5aff7a" : C.label;
+      if (st === "GO" && S.statusT < 0.6 && Math.floor(t * 10) % 2) col = "#ffffff";
+      G.text(label === "GO" ? "YOUR TURN" : label, CX, CY + 14, { align: "center", color: col });
+    } else if (st === "✓") {
+      G.text("OK!", CX, CY - 10, { scale: 3, align: "center", color: "#5aff7a" });
+    } else if (st === "SPEED UP!") {
+      G.text(big, CX, CY - 14, { scale: 3, align: "center", color: C.gold });
+      G.text("SPEED UP!", CX, CY + 12, { align: "center", color: Math.floor(t * 10) % 2 ? C.gold : "#ffffff" });
+    } else if (st === "✗") {
+      G.text("MISS", CX, CY - 10, { scale: 2, align: "center", color: C.red });
+      G.text(S.lives > 0 ? "AGAIN" : "", CX, CY + 10, { align: "center", color: C.label });
+    }
+  }
+
+  function drawHud(g, ctx) {
+    var lx = 14, rx = W - 14;
+    G.text("ECHO", lx, 12, { scale: 3, color: "#ffffff", shadow: C.gold });
+    G.text("ROUND", lx, 46, { color: C.label });
+    G.text(String(S.round || 0), lx, 56, { scale: 2, color: "#ffffff" });
+    G.text("SCORE", lx, 80, { color: C.label });
+    var sc = String(S.demo ? S.score || 0 : g.score);
+    G.text(sc, lx, 90, { scale: sc.length <= 5 ? 2 : 1, color: C.gold });
+    G.text("LIVES", lx, 114, { color: C.label });
+    var maxL = MODES[S.mode || 0].lives;
+    for (var i = 0; i < maxL; i++) G.text("@", lx + i * 10, 124, { color: i < S.lives ? C.red : C.dim });
+    G.text(MODES[S.mode || 0].name, lx, 146, { color: S.mode ? C.red : C.label });
+    // right column
+    var best = G.load("bestRound" + (S.mode || 0), 0);
+    G.text("BEST", rx, 12, { color: C.label, align: "right" });
+    G.text(best + " RDS", rx, 22, { color: "#ffffff", align: "right" });
+    var tm = playbackTiming(S.seq.length || 1);
+    var speed = Math.round((0.44 / tm.on) * 10) / 10;
+    G.text("SPEED", rx, 46, { color: C.label, align: "right" });
+    G.text("×" + speed.toFixed(1), rx, 56, { scale: 2, color: "#4fd1ff", align: "right" });
+    var keys = g.isTouch ? [["TAP", "PADS"]] : [["ARROWS", ""], ["OR 1-4", ""]];
+    for (i = 0; i < keys.length; i++) G.text(keys[i][0], rx, 170 + i * 10, { color: C.dim, align: "right" });
+  }
+
+  function drawMenu(g, ctx) {
+    ctx.fillStyle = "rgba(6,6,12,0.72)";
+    ctx.fillRect(0, 0, W, H);
+    G.text("CHOOSE A MODE", W / 2, 50, { scale: 2, align: "center", color: "#ffffff", shadow: C.gold });
+    var bs = modeButtons();
+    for (var i = 0; i < 2; i++) {
+      var b = bs[i], sel = S.menuSel === i, m = MODES[i];
+      var e = easeOut((S.menuT - i * 0.08) / 0.3);
+      var y = Math.round(b.y + (1 - e) * 16) + (sel ? -2 : 0);
+      ctx.globalAlpha = e;
+      ctx.fillStyle = sel ? "#2a2a44" : "#16162a";
+      ctx.fillRect(b.x, y, b.w, b.h);
+      ctx.fillStyle = sel ? (i ? C.red : C.gold) : "#3a3a5a";
+      ctx.fillRect(b.x, y, b.w, 2);
+      ctx.fillRect(b.x, y + b.h - 1, b.w, 1);
+      ctx.fillRect(b.x, y, 1, b.h);
+      ctx.fillRect(b.x + b.w - 1, y, 1, b.h);
+      G.text(m.name, b.x + b.w / 2, y + 10, { scale: 2, align: "center", color: sel ? "#ffffff" : C.label });
+      for (var l = 0; l < m.lives; l++) G.text("@", b.x + b.w / 2 - (m.lives - 1) * 5 + l * 10 - 2, y + 30, { color: C.red });
+      ctx.globalAlpha = 1;
+    }
+    G.text(MODES[S.menuSel].desc, W / 2, 148, { align: "center", color: C.text });
+    var best = G.load("bestRound" + S.menuSel, 0);
+    G.text("BEST " + best + " ROUNDS", W / 2, 160, { align: "center", color: C.dim });
+    var hint = g.isTouch ? "TAP A MODE" : g.gamepad ? "D-PAD CHOOSE   A START" : "←→ CHOOSE   ENTER START   OR CLICK";
+    if (Math.floor(g.clock * 2) % 2 === 0) G.text(hint, W / 2, 186, { align: "center", color: C.label });
+  }
+
+  function draw(g, ctx) {
+    ctx.drawImage(BG, 0, 0);
+    drawPads(ctx);
+    drawHud(g, ctx);
+    if (S.popup) {
+      G.text(S.popup.text, CX, Math.round(CY - RIN - 14 - S.popup.t * 16), { align: "center", color: C.gold, outline: "#0a0a12", alpha: 1 - clamp01((S.popup.t - 0.5) / 0.4) });
+    }
+    if (S.phase === "menu") drawMenu(g, ctx);
+  }
+
+  // ------------------------------------------------------------------ boot
+  var IS_TOUCH = false;
+  try {
+    IS_TOUCH = ("ontouchstart" in window || (navigator.maxTouchPoints || 0) > 0) && !!window.matchMedia && window.matchMedia("(pointer: coarse)").matches;
+  } catch (e) { IS_TOUCH = false; }
+
+  function startDemo() {
+    S = newState(true);
+    S.mode = 0;
+    S.lives = 1;
+    S.score = 0;
+    nextRound();
+  }
+
+  Arcade.run({
+    id: "echo",
+    title: "Echo",
+    tagline: "Listen. Watch. Repeat.",
+    accent: "#ffe14d",
+    width: W,
+    height: H,
+    bg: "#0a0a12",
+    touch: "pointer",
+    controls: IS_TOUCH ? [["TAP", "THE PADS"], ["REPEAT", "THE SEQUENCE"]] : [["ARROWS / 1-4", "PLAY PADS"], ["CLICK", "PADS"], ["REPEAT", "THE SEQUENCE"]],
+
+    init: function (g) {
+      G = g;
+      for (var i = 0; i < 4; i++) {
+        PAD_DIM.push(makePad(i, false));
+        PAD_LIT.push(makePad(i, true));
+      }
+      GLOW.pad = PADS.map(function (p) { return makeGlow(p.color, 48, 0.55); });
+      GLOW.big = PADS.map(function (p) { return makeGlow(p.color, 150, 0.22); });
+      BG = makeBackground();
+      DIAL = makeDial();
+      lastMode = Math.max(0, Math.min(1, g.load("mode", 0) | 0));
+      startDemo();
+    },
+    start: function (g) {
+      S = newState(false);
+      S.menuSel = lastMode;
+      ptrLock = true;
+      tonesOn = true;
+    },
+    attract: function (g, dt) {
+      tonesOn = false;
+      tickCommon(dt);
+      tickGame(dt);
+      demoTick(dt);
+    },
+    update: function (g, dt) {
+      tonesOn = true;
+      var pt = g.pointer;
+      if (ptrLock && !pt.down && !pt.pressed && !pt.released) ptrLock = false;
+      tickCommon(dt);
+      if (S.phase === "menu") {
+        updateMenu(dt);
+        return;
+      }
+      readInput();
+      tickGame(dt);
+    },
+    draw: draw,
+  });
+})();
+</script>
+</body>
+</html>

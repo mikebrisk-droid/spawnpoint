@@ -1,0 +1,991 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover,user-scalable=no">
+<title>Dungeon Delve</title>
+</head>
+<body>
+<script src="../_shared/arcade.js"></script>
+<script src="sprites.js"></script>
+<script>
+(function () {
+  "use strict";
+
+  var W = 384, H = 216, TS = 16, VW = 24, VH = 12, HUD = 24;
+  var MW = 42, MH = 28;
+  var C = { black: "#0a0806", stone: "#2a2018", grey: "#7a6a5a", orange: "#ff9a3c", gold: "#ffd27a", blue: "#5ab9ff" };
+
+  var MONSTERS = {
+    rat: { name: "RAT", hp: 4, atk: 1, def: 0, xp: 2, min: 1, w: 3, gore: ["#8a7060", "#5a4030"] },
+    skeleton: { name: "SKELETON", hp: 8, atk: 2, def: 1, xp: 4, min: 1, w: 3, gore: ["#e8e0d0", "#9a9080"] },
+    bat: { name: "BAT", hp: 5, atk: 2, def: 0, xp: 3, min: 2, w: 2, erratic: true, gore: ["#6a4a7a", "#3a2a4a"] },
+    slime: { name: "SLIME", hp: 14, atk: 3, def: 0, xp: 5, min: 3, w: 2, slow: true, gore: ["#7bd64a", "#3a7a2a"] },
+    ghoul: { name: "GHOUL", hp: 16, atk: 4, def: 1, xp: 8, min: 4, w: 2, gore: ["#9aa07a", "#5a6040"] },
+    wraith: { name: "WRAITH", hp: 20, atk: 5, def: 2, xp: 12, min: 6, w: 2, gore: ["#5ab9ff", "#e0f4ff"] },
+    ogre: { name: "OGRE", hp: 34, atk: 7, def: 3, xp: 20, min: 8, w: 1, gore: ["#a07a50", "#6a4a30"] },
+  };
+  var WEAPONS = [
+    { name: "DAGGER", atk: 1 }, { name: "SHORT SWORD", atk: 2 }, { name: "LONG SWORD", atk: 3 },
+    { name: "WAR AXE", atk: 5 }, { name: "RUNE BLADE", atk: 7 },
+  ];
+  var ARMORS = [
+    { name: "RAGS", def: 0 }, { name: "LEATHER", def: 1 }, { name: "CHAIN MAIL", def: 2 },
+    { name: "SCALE MAIL", def: 3 }, { name: "PLATE", def: 5 },
+  ];
+
+  // ------------------------------------------------------------ state
+  var map = new Uint8Array(MW * MH); // 0 wall, 1 floor
+  var seen = new Uint8Array(MW * MH);
+  var light = new Float32Array(MW * MH);
+  var rooms = [], torches = [], monsters = [], items = [], stairs = { x: 0, y: 0 };
+  var hero = null, depth = 1, kills = 0;
+  var demo = true;
+  var mapCanvas = null, mapCtx = null;
+  var camX = 0, camY = 0;
+  var lock = 0, heldDir = null, heldT = 0;
+  var msgs = [], floaters = [];
+  var phase = "play"; // play | descend | dead
+  var phaseT = 0, deathT = 0, fadeIn = 0;
+  var demoT = 0;
+  var S = null; // sprite set
+  var glowLantern, glowTorch, glowBlue, glowGold;
+  var dist = new Int16Array(MW * MH);
+
+  function idx(x, y) { return y * MW + x; }
+  function inMap(x, y) { return x >= 0 && y >= 0 && x < MW && y < MH; }
+  function isFloor(x, y) { return inMap(x, y) && map[idx(x, y)] === 1; }
+  function rnd(a, b) { return a + Math.floor(Math.random() * (b - a + 1)); }
+  function chance(p) { return Math.random() < p; }
+
+  function log(text, col) {
+    msgs.push({ text: text, col: col || "#e8dcc8", t: 0 });
+    if (msgs.length > 6) msgs.shift();
+  }
+
+  // ------------------------------------------------------------ generation
+  function generate() {
+    map.fill(0);
+    seen.fill(0);
+    rooms = [];
+    torches = [];
+    monsters = [];
+    items = [];
+    for (var tries = 0; tries < 220 && rooms.length < 11; tries++) {
+      var w = rnd(4, 9), h = rnd(4, 7);
+      var x = rnd(1, MW - w - 2), y = rnd(2, MH - h - 2);
+      var ok = true;
+      for (var i = 0; i < rooms.length; i++) {
+        var r = rooms[i];
+        if (x - 2 < r.x + r.w && x + w + 2 > r.x && y - 2 < r.y + r.h && y + h + 2 > r.y) { ok = false; break; }
+      }
+      if (!ok) continue;
+      rooms.push({ x: x, y: y, w: w, h: h, cx: x + (w >> 1), cy: y + (h >> 1) });
+    }
+    for (i = 0; i < rooms.length; i++) carveRoom(rooms[i]);
+    rooms.sort(function (a, b) { return a.cx - b.cx; });
+    for (i = 0; i < rooms.length - 1; i++) corridor(rooms[i], rooms[i + 1]);
+    for (i = 0; i < 3; i++) corridor(rooms[rnd(0, rooms.length - 1)], rooms[rnd(0, rooms.length - 1)]);
+    // Hero in a random room, stairs in the farthest.
+    var start = rooms[rnd(0, rooms.length - 1)];
+    var hx = start.cx, hy = start.cy;
+    bfs(hx, hy, -1);
+    var far = start, fd = -1;
+    for (i = 0; i < rooms.length; i++) {
+      var d = dist[idx(rooms[i].cx, rooms[i].cy)];
+      if (d > fd) { fd = d; far = rooms[i]; }
+    }
+    stairs = { x: far.cx, y: far.cy };
+    // Torches on front-facing walls (wall with floor below) along room tops.
+    for (i = 0; i < rooms.length; i++) {
+      var rm = rooms[i], n = rm.w > 6 ? 2 : 1;
+      for (var k = 0; k < n; k++) {
+        var tx = rm.x + Math.floor(((k + 1) * rm.w) / (n + 1)), ty = rm.y - 1;
+        if (!isFloor(tx, ty) && isFloor(tx, ty + 1)) torches.push({ x: tx, y: ty, p: Math.random() * 10 });
+      }
+    }
+    // Population.
+    var occupied = {};
+    occupied[idx(hx, hy)] = 1;
+    occupied[idx(stairs.x, stairs.y)] = 1;
+    function freeSpot(room) {
+      for (var t2 = 0; t2 < 30; t2++) {
+        var px = rnd(room.x, room.x + room.w - 1), py = rnd(room.y, room.y + room.h - 1);
+        if (isFloor(px, py) && !occupied[idx(px, py)]) { occupied[idx(px, py)] = 1; return { x: px, y: py }; }
+      }
+      return null;
+    }
+    for (i = 0; i < rooms.length; i++) {
+      var room = rooms[i];
+      if (room === start) continue;
+      var count = Math.min(4, rnd(0, 1) + Math.floor(depth / 2.5) + (chance(0.35) ? 1 : 0));
+      for (k = 0; k < count; k++) {
+        var sp = freeSpot(room);
+        if (sp) monsters.push(makeMonster(pickMonster(), sp.x, sp.y));
+      }
+      if (chance(0.55)) { var g1 = freeSpot(room); if (g1) items.push({ kind: "gold", x: g1.x, y: g1.y, amount: rnd(3, 8) + depth * 2 }); }
+      if (chance(0.22)) { var p1 = freeSpot(room); if (p1) items.push({ kind: "potion", x: p1.x, y: p1.y }); }
+      if (chance(0.1)) { var c1 = freeSpot(room); if (c1) items.push({ kind: "chest", x: c1.x, y: c1.y }); }
+    }
+    // Guarantee one potion and one chest per floor.
+    var pr = rooms[rnd(0, rooms.length - 1)], ps = freeSpot(pr);
+    if (ps) items.push({ kind: "potion", x: ps.x, y: ps.y });
+    var cr = rooms[rnd(0, rooms.length - 1)], cs = freeSpot(cr);
+    if (cs && depth % 2 === 1) items.push({ kind: "chest", x: cs.x, y: cs.y });
+    if (!hero) hero = newHero();
+    hero.x = hx; hero.y = hy; hero.rx = hx; hero.ry = hy;
+    renderMap();
+    computeFov();
+    camX = hero.x * TS - (VW * TS) / 2 + 8;
+    camY = hero.y * TS - (VH * TS) / 2 + 8;
+    clampCam();
+  }
+  function carveRoom(r) {
+    for (var y = r.y; y < r.y + r.h; y++) for (var x = r.x; x < r.x + r.w; x++) map[idx(x, y)] = 1;
+  }
+  function corridor(a, b) {
+    var x = a.cx, y = a.cy;
+    var horizFirst = chance(0.5);
+    function stepTo(tx, ty) {
+      while (x !== tx) { x += tx > x ? 1 : -1; map[idx(x, y)] = 1; }
+      while (y !== ty) { y += ty > y ? 1 : -1; map[idx(x, y)] = 1; }
+    }
+    if (horizFirst) { stepTo(b.cx, y); stepTo(b.cx, b.cy); }
+    else { var ox = x; stepTo(x, b.cy); x = ox; stepTo(b.cx, b.cy); }
+  }
+  function pickMonster() {
+    var pool = [], keys = Object.keys(MONSTERS);
+    for (var i = 0; i < keys.length; i++) {
+      var m = MONSTERS[keys[i]];
+      if (m.min <= depth) for (var k = 0; k < m.w + (depth - m.min > 4 && m.min < 3 ? -1 : 0); k++) pool.push(keys[i]);
+    }
+    return pool.length ? pool[rnd(0, pool.length - 1)] : "rat";
+  }
+  function makeMonster(type, x, y) {
+    var d = MONSTERS[type], sc = 1 + (depth - 1) * 0.27;
+    var hp = Math.round(d.hp * sc);
+    return {
+      type: type, x: x, y: y, rx: x, ry: y, hp: hp, max: hp, atk: d.atk + Math.floor((depth - 1) * 0.95), def: d.def + Math.floor((depth - 1) / 3),
+      xp: Math.round(d.xp * (1 + depth * 0.1)), awake: false, flash: 0, bumpX: 0, bumpY: 0, bumpT: 0, tick: 0, wob: Math.random() * 6,
+    };
+  }
+  function newHero() {
+    return { x: 0, y: 0, rx: 0, ry: 0, hp: 30, max: 30, baseAtk: 3, baseDef: 0, regen: 0, lvl: 1, xp: 0, gold: 0, potions: 1, weapon: 0, armor: 0, flash: 0, bumpX: 0, bumpY: 0, bumpT: 0, face: 1 };
+  }
+  function heroAtk() { return hero.baseAtk + WEAPONS[hero.weapon].atk; }
+  function heroDef() { return hero.baseDef + ARMORS[hero.armor].def; }
+
+  // ------------------------------------------------------------ map rendering
+  function renderMap() {
+    mapCanvas = document.createElement("canvas");
+    mapCanvas.width = MW * TS;
+    mapCanvas.height = MH * TS;
+    mapCtx = mapCanvas.getContext("2d");
+    var x0, y0;
+    for (var y = 0; y < MH; y++) {
+      for (var x = 0; x < MW; x++) {
+        x0 = x * TS; y0 = y * TS;
+        if (map[idx(x, y)] === 1) S.floor(mapCtx, x0, y0, (x * 7 + y * 13) % 5, x, y);
+        else if (isFloor(x, y + 1)) S.wallFace(mapCtx, x0, y0, (x * 3 + y) % 4);
+        else if (nearFloor(x, y)) S.wallTop(mapCtx, x0, y0, x, y, isFloor);
+        else { mapCtx.fillStyle = "#0a0806"; mapCtx.fillRect(x0, y0, TS, TS); }
+      }
+    }
+    S.stairs(mapCtx, stairs.x * TS, stairs.y * TS);
+    // Deeper zones shift the stone's mood.
+    var tint = depth >= 10 ? "rgba(90,20,90,0.16)" : depth >= 7 ? "rgba(150,40,16,0.15)" : depth >= 4 ? "rgba(40,80,150,0.15)" : null;
+    if (tint) {
+      mapCtx.fillStyle = tint;
+      mapCtx.fillRect(0, 0, mapCanvas.width, mapCanvas.height);
+    }
+  }
+  function zoneName(d) { return d >= 10 ? "THE ABYSS" : d >= 7 ? "THE FORGE" : d >= 4 ? "THE CRYPTS" : "THE CELLARS"; }
+  function nearFloor(x, y) {
+    for (var dy = -1; dy <= 1; dy++) for (var dx = -1; dx <= 1; dx++) if (isFloor(x + dx, y + dy)) return true;
+    return false;
+  }
+
+  // ------------------------------------------------------------ fov & light
+  var RADIUS = 7;
+  function computeFov() {
+    light.fill(0);
+    var hx = hero.x, hy = hero.y;
+    for (var dy = -RADIUS; dy <= RADIUS; dy++) {
+      for (var dx = -RADIUS; dx <= RADIUS; dx++) {
+        var tx = hx + dx, ty = hy + dy;
+        if (!inMap(tx, ty)) continue;
+        var d2 = dx * dx + dy * dy;
+        if (d2 > RADIUS * RADIUS + 2) continue;
+        if (!los(hx, hy, tx, ty)) continue;
+        var d = Math.sqrt(d2);
+        var l = Math.max(0.16, 1 - d / (RADIUS + 3));
+        light[idx(tx, ty)] = l;
+        seen[idx(tx, ty)] = 1;
+      }
+    }
+    // Torches light their surroundings if the torch tile itself is visible.
+    for (var i = 0; i < torches.length; i++) {
+      var t = torches[i];
+      if (!light[idx(t.x, t.y)]) continue;
+      for (var yy = t.y - 4; yy <= t.y + 5; yy++) {
+        for (var xx = t.x - 4; xx <= t.x + 4; xx++) {
+          if (!inMap(xx, yy) || !light[idx(xx, yy)]) continue;
+          var td = Math.hypot(xx - t.x, yy - t.y);
+          light[idx(xx, yy)] = Math.min(1, light[idx(xx, yy)] + Math.max(0, 0.5 - td * 0.1));
+        }
+      }
+    }
+  }
+  function los(x0, y0, x1, y1) {
+    var dx = Math.abs(x1 - x0), dy = -Math.abs(y1 - y0);
+    var sx = x0 < x1 ? 1 : -1, sy = y0 < y1 ? 1 : -1, err = dx + dy;
+    var x = x0, y = y0;
+    for (var guard = 0; guard < 40; guard++) {
+      if (x === x1 && y === y1) return true;
+      if (!(x === x0 && y === y0) && map[idx(x, y)] === 0) return false;
+      var e2 = 2 * err;
+      if (e2 >= dy) { err += dy; x += sx; }
+      if (e2 <= dx) { err += dx; y += sy; }
+    }
+    return true;
+  }
+
+  // BFS distance map from (sx, sy) over floor; monsters block unless ignore.
+  function bfs(sx, sy, limit) {
+    dist.fill(-1);
+    var q = [idx(sx, sy)], head = 0;
+    dist[q[0]] = 0;
+    while (head < q.length) {
+      var c = q[head++], cx = c % MW, cy = (c / MW) | 0, cd = dist[c];
+      if (limit > 0 && cd >= limit) continue;
+      var nb = [[1, 0], [-1, 0], [0, 1], [0, -1]];
+      for (var k = 0; k < 4; k++) {
+        var nx = cx + nb[k][0], ny = cy + nb[k][1];
+        if (!isFloor(nx, ny)) continue;
+        var ni = idx(nx, ny);
+        if (dist[ni] >= 0) continue;
+        dist[ni] = cd + 1;
+        q.push(ni);
+      }
+    }
+  }
+
+  // ------------------------------------------------------------ turns
+  function monsterAt(x, y) {
+    for (var i = 0; i < monsters.length; i++) if (monsters[i].x === x && monsters[i].y === y && monsters[i].hp > 0) return monsters[i];
+    return null;
+  }
+  function itemAt(x, y) {
+    for (var i = 0; i < items.length; i++) if (items[i].x === x && items[i].y === y) return items[i];
+    return null;
+  }
+
+  function attack(g, a, d, isHero) {
+    var dx = d.x - a.x, dy = d.y - a.y;
+    a.bumpX = dx; a.bumpY = dy; a.bumpT = 0.14;
+    var hit = Math.random() < (isHero ? 0.92 : 0.78);
+    var px = d.x * TS + 8, py = d.y * TS + 4;
+    if (!hit) {
+      floaters.push({ x: px, y: py, text: "MISS", col: "#9a8a7a", t: 0 });
+      if (!demo) g.tone({ freq: 320, to: 260, dur: 0.06, type: "triangle", vol: 0.15 });
+      return;
+    }
+    var atk = isHero ? heroAtk() : a.atk, def = isHero ? d.def : heroDef();
+    var crit = Math.random() < (isHero ? 0.12 : 0.06);
+    var dmg = Math.max(1, atk + rnd(-1, 2) - def);
+    if (crit) dmg *= 2;
+    d.hp -= dmg;
+    d.flash = 0.16;
+    var col = isHero ? (crit ? "#ffd27a" : "#ffffff") : "#ff5d3d";
+    floaters.push({ x: px, y: py, text: (crit ? "!" : "") + dmg, col: col, t: 0, big: crit });
+    if (isHero) {
+      var gore = MONSTERS[d.type].gore;
+      g.burst(px, py + 4, { n: crit ? 14 : 7, colors: gore, speed: 60, life: 0.4, gravity: 120 });
+      if (!demo) {
+        g.noise({ dur: 0.06, vol: 0.35, filter: 2400 });
+        g.tone({ freq: crit ? 180 : 240, to: 90, dur: 0.08, type: "square", vol: 0.25 });
+        if (crit) g.shake(3, 0.15);
+      }
+      if (d.hp <= 0) killMonster(g, d);
+    } else {
+      g.burst(px, py + 4, { n: 6, colors: ["#ff5d3d", "#8a1a1a"], speed: 50, life: 0.35, gravity: 120 });
+      if (!demo) {
+        g.shake(2.5, 0.15);
+        g.flash("#ff3d1d", 0.12, 0.18);
+        g.tone({ freq: 150, to: 70, dur: 0.12, type: "square", vol: 0.3 });
+        log("THE " + MONSTERS[a.type].name + " HITS YOU FOR " + dmg, "#ff9a7a");
+      }
+      if (hero.hp <= 0) heroDies(g, a);
+    }
+  }
+  function killMonster(g, m) {
+    kills++;
+    var name = MONSTERS[m.type].name;
+    g.burst(m.x * TS + 8, m.y * TS + 8, { n: 18, colors: MONSTERS[m.type].gore.concat(["#ffd27a"]), speed: 80, life: 0.6, gravity: 80 });
+    if (!demo) {
+      g.addScore(m.xp * 10);
+      g.tone({ freq: 400, to: 120, dur: 0.15, type: "square", vol: 0.22 });
+      log("THE " + name + " IS DESTROYED", "#ffd27a");
+    }
+    gainXp(g, m.xp);
+    // Occasional drop.
+    if (chance(0.12)) items.push({ kind: chance(0.5) ? "potion" : "gold", x: m.x, y: m.y, amount: rnd(4, 10) + depth * 2 });
+  }
+  function gainXp(g, n) {
+    hero.xp += n;
+    var need = 12 + hero.lvl * 12;
+    while (hero.xp >= need) {
+      hero.xp -= need;
+      hero.lvl++;
+      hero.max += 4;
+      hero.hp = hero.max;
+      if (hero.lvl % 2 === 0) hero.baseAtk++;
+      if (hero.lvl % 4 === 0) hero.baseDef++;
+      need = 12 + hero.lvl * 12;
+      floaters.push({ x: hero.x * TS + 8, y: hero.y * TS - 6, text: "LEVEL UP!", col: "#ffd27a", t: 0, big: true });
+      g.burst(hero.x * TS + 8, hero.y * TS + 8, { n: 26, colors: ["#ffd27a", "#fff2c0", "#ff9a3c"], speed: 90, life: 0.8 });
+      if (!demo) { g.sfx("power"); g.flash("#ffd27a", 0.2, 0.2); log("YOU REACH LEVEL " + hero.lvl + "!", "#ffd27a"); }
+    }
+  }
+  function heroDies(g, killer) {
+    phase = "dead";
+    deathT = 0;
+    if (!demo) {
+      g.shake(6, 0.5);
+      g.flash("#ff3d1d", 0.4, 0.45);
+      g.noise({ dur: 0.8, vol: 0.5, filter: 600, to: 60 });
+      g.tone({ freq: 220, to: 55, dur: 1.0, type: "sawtooth", vol: 0.2 });
+      log("YOU WERE SLAIN BY A " + MONSTERS[killer.type].name, "#ff5d3d");
+      hero.killer = MONSTERS[killer.type].name;
+    }
+  }
+
+  function pickup(g) {
+    for (var i = items.length - 1; i >= 0; i--) {
+      var it = items[i];
+      if (it.x !== hero.x || it.y !== hero.y || it.kind === "chest") continue;
+      items.splice(i, 1);
+      var px = hero.x * TS + 8, py = hero.y * TS;
+      if (it.kind === "gold") {
+        hero.gold += it.amount;
+        if (!demo) { g.addScore(it.amount); g.sfx("coin"); log("YOU PICK UP " + it.amount + " GOLD", "#ffd27a"); }
+        floaters.push({ x: px, y: py, text: "+" + it.amount, col: "#ffd27a", t: 0 });
+        g.burst(px, py + 6, { n: 10, colors: ["#ffd27a", "#fff2c0"], speed: 50, life: 0.5 });
+      } else if (it.kind === "potion") {
+        if (hero.potions >= 9) { items.push(it); continue; }
+        hero.potions++;
+        if (!demo) { g.tone({ freq: 700, dur: 0.06, type: "triangle", vol: 0.3 }); g.tone({ freq: 1050, dur: 0.1, type: "triangle", vol: 0.3, delay: 0.06 }); log("YOU FOUND A HEALING POTION", "#ff9a7a"); }
+        floaters.push({ x: px, y: py, text: "POTION", col: "#ff9a7a", t: 0 });
+      } else if (it.kind === "weapon") {
+        if (it.tier > hero.weapon) {
+          hero.weapon = it.tier;
+          if (!demo) { g.sfx("power"); log("YOU WIELD THE " + WEAPONS[it.tier].name + "!", "#5ab9ff"); }
+          floaters.push({ x: px, y: py, text: WEAPONS[it.tier].name, col: "#5ab9ff", t: 0 });
+        } else { hero.gold += 10; if (!demo) log("YOU SELL A SPARE " + WEAPONS[it.tier].name, "#9a8a7a"); }
+      } else if (it.kind === "armor") {
+        if (it.tier > hero.armor) {
+          hero.armor = it.tier;
+          if (!demo) { g.sfx("power"); log("YOU DON " + ARMORS[it.tier].name + "!", "#5ab9ff"); }
+          floaters.push({ x: px, y: py, text: ARMORS[it.tier].name, col: "#5ab9ff", t: 0 });
+        } else { hero.gold += 10; if (!demo) log("YOU SELL SPARE " + ARMORS[it.tier].name, "#9a8a7a"); }
+      }
+    }
+  }
+  function openChest(g, it) {
+    items.splice(items.indexOf(it), 1);
+    var px = it.x * TS + 8, py = it.y * TS + 8;
+    g.burst(px, py, { n: 24, colors: ["#ffd27a", "#ff9a3c", "#fff2c0"], speed: 90, life: 0.7 });
+    if (!demo) { g.sfx("coin"); g.tone({ freq: 523, dur: 0.08, type: "square", vol: 0.2, delay: 0.1 }); g.tone({ freq: 784, dur: 0.14, type: "square", vol: 0.2, delay: 0.18 }); }
+    // Gear is gated by depth so the best blades wait in the deep.
+    var roll = Math.random();
+    var drop;
+    var cap = Math.min(4, Math.floor(depth / 2) + 1);
+    var wTier = Math.min(cap, hero.weapon + 1), aTier = Math.min(cap, hero.armor + 1);
+    if (roll < 0.32 && wTier > hero.weapon) drop = { kind: "weapon", tier: wTier };
+    else if (roll < 0.6 && aTier > hero.armor) drop = { kind: "armor", tier: aTier };
+    else if (roll < 0.8) drop = { kind: "potion" };
+    else drop = { kind: "gold", amount: 20 + depth * 5 };
+    drop.x = it.x; drop.y = it.y;
+    items.push(drop);
+    items.push({ kind: "chestOpen", x: it.x, y: it.y, t: 0 });
+    if (!demo) log("THE CHEST CREAKS OPEN...", "#ffd27a");
+  }
+
+  function drink(g) {
+    if (hero.potions <= 0) { if (!demo) log("NO POTIONS LEFT", "#9a8a7a"); return false; }
+    if (hero.hp >= hero.max) { if (!demo) log("YOU ARE ALREADY AT FULL HEALTH", "#9a8a7a"); return false; }
+    hero.potions--;
+    var heal = Math.max(10, Math.round(hero.max * 0.5));
+    var before = hero.hp;
+    hero.hp = Math.min(hero.max, hero.hp + heal);
+    floaters.push({ x: hero.x * TS + 8, y: hero.y * TS, text: "+" + (hero.hp - before), col: "#7bd64a", t: 0, big: true });
+    g.burst(hero.x * TS + 8, hero.y * TS + 8, { n: 16, colors: ["#ff9a7a", "#7bd64a", "#ffffff"], speed: 50, life: 0.6, gravity: -40 });
+    if (!demo) { g.tone({ freq: 400, to: 900, dur: 0.25, type: "sine", vol: 0.3 }); log("YOU DRINK A POTION (+" + (hero.hp - before) + " HP)", "#7bd64a"); }
+    return true;
+  }
+
+  /** Player action. Returns true if a turn was spent. */
+  function act(g, kind, dx, dy) {
+    if (kind === "move") {
+      hero.face = dx !== 0 ? dx : hero.face;
+      var nx = hero.x + dx, ny = hero.y + dy;
+      var m = monsterAt(nx, ny);
+      if (m) { attack(g, hero, m, true); return true; }
+      var it = itemAt(nx, ny);
+      if (it && it.kind === "chest") { hero.bumpX = dx; hero.bumpY = dy; hero.bumpT = 0.14; openChest(g, it); return true; }
+      if (!isFloor(nx, ny)) {
+        hero.bumpX = dx * 0.4; hero.bumpY = dy * 0.4; hero.bumpT = 0.1;
+        if (!demo) g.tone({ freq: 90, dur: 0.05, type: "square", vol: 0.12 });
+        return false;
+      }
+      hero.x = nx;
+      hero.y = ny;
+      if (!demo && Math.random() < 0.6) g.noise({ dur: 0.03, vol: 0.06, filter: 900 });
+      pickup(g);
+      return true;
+    }
+    if (kind === "wait") return true;
+    if (kind === "drink") return drink(g);
+    return false;
+  }
+
+  function monstersTurn(g) {
+    bfs(hero.x, hero.y, 22);
+    for (var i = 0; i < monsters.length; i++) {
+      var m = monsters[i];
+      if (m.hp <= 0) continue;
+      var d = MONSTERS[m.type];
+      if (!m.awake) {
+        if (light[idx(m.x, m.y)] > 0 && Math.abs(m.x - hero.x) + Math.abs(m.y - hero.y) <= 7) {
+          m.awake = true;
+          floaters.push({ x: m.x * TS + 8, y: m.y * TS - 4, text: "!", col: "#ff5d3d", t: 0, big: true });
+        } else continue;
+      }
+      m.tick++;
+      if (d.slow && m.tick % 2 === 0) continue;
+      var adx = hero.x - m.x, ady = hero.y - m.y;
+      if (Math.abs(adx) + Math.abs(ady) === 1) {
+        if (phase !== "dead") attack(g, m, hero, false);
+        continue;
+      }
+      var opts = [[1, 0], [-1, 0], [0, 1], [0, -1]], best = null, bd = 9999;
+      if (d.erratic && chance(0.45)) {
+        var o = opts[rnd(0, 3)];
+        if (isFloor(m.x + o[0], m.y + o[1]) && !monsterAt(m.x + o[0], m.y + o[1]) && !(m.x + o[0] === hero.x && m.y + o[1] === hero.y)) best = o;
+      } else {
+        for (var k = 0; k < 4; k++) {
+          var nx = m.x + opts[k][0], ny = m.y + opts[k][1];
+          if (!isFloor(nx, ny) || monsterAt(nx, ny) || (nx === hero.x && ny === hero.y)) continue;
+          var dd = dist[idx(nx, ny)];
+          if (dd < 0) continue;
+          if (dd < bd) { bd = dd; best = opts[k]; }
+        }
+      }
+      if (best) { m.x += best[0]; m.y += best[1]; }
+    }
+  }
+
+  function endTurn(g) {
+    hero.regen++;
+    if (hero.regen >= 9) { hero.regen = 0; if (hero.hp < hero.max && hero.hp > 0) hero.hp++; }
+    monstersTurn(g);
+    for (var i = monsters.length - 1; i >= 0; i--) if (monsters[i].hp <= 0) monsters.splice(i, 1);
+    computeFov();
+    lock = demo ? 0.16 : 0.1;
+  }
+
+  function descend(g) {
+    phase = "descend";
+    phaseT = 0;
+    if (!demo) {
+      g.tone({ freq: 392, to: 196, dur: 0.4, type: "triangle", vol: 0.3 });
+      g.addScore(100);
+    }
+  }
+
+  // ------------------------------------------------------------ demo AI
+  var aiGoal = -1, aiStuck = 0, aiSeenCount = 0;
+  function goalValid(c) {
+    if (c < 0) return false;
+    var cx = c % MW, cy = (c / MW) | 0;
+    if (cx === hero.x && cy === hero.y) return false;
+    var m = monsterAt(cx, cy);
+    if (m) return true;
+    var it = itemAt(cx, cy);
+    if (it && it.kind !== "chestOpen" && !(it.kind === "potion" && hero.potions >= 9)) return true;
+    var dirs = [[1, 0], [-1, 0], [0, 1], [0, -1]];
+    for (var j = 0; j < 4; j++) { var fx = cx + dirs[j][0], fy = cy + dirs[j][1]; if (inMap(fx, fy) && !seen[idx(fx, fy)]) return true; }
+    return false;
+  }
+  function demoAI(g) {
+    if (hero.hp < hero.max * 0.4 && hero.potions > 0 && drink(g)) return true;
+    var dirs = [[1, 0], [-1, 0], [0, 1], [0, -1]];
+    for (var k = 0; k < 4; k++) {
+      var m = monsterAt(hero.x + dirs[k][0], hero.y + dirs[k][1]);
+      if (m) { aiStuck = 0; return act(g, "move", dirs[k][0], dirs[k][1]); }
+    }
+    var sc = 0;
+    for (var s2 = 0; s2 < seen.length; s2++) sc += seen[s2];
+    if (sc !== aiSeenCount) { aiSeenCount = sc; aiStuck = 0; } else aiStuck++;
+    var rush = aiStuck > 60;
+    if (hero.x === stairs.x && hero.y === stairs.y && (rush || !goalValid(aiGoal))) {
+      var anyGoal = false;
+      if (!rush) anyGoal = findGoal() >= 0;
+      if (!anyGoal) { aiStuck = 0; aiGoal = -1; descend(g); return false; }
+    }
+    if (rush || !goalValid(aiGoal)) aiGoal = rush ? -1 : findGoal();
+    if (aiGoal < 0) {
+      bfs(stairs.x, stairs.y, -1);
+      var best = null, bd = dist[idx(hero.x, hero.y)];
+      for (k = 0; k < 4; k++) {
+        var tx = hero.x + dirs[k][0], ty = hero.y + dirs[k][1];
+        if (isFloor(tx, ty) && dist[idx(tx, ty)] >= 0 && dist[idx(tx, ty)] < bd) { bd = dist[idx(tx, ty)]; best = dirs[k]; }
+      }
+      if (hero.x === stairs.x && hero.y === stairs.y) { aiStuck = 0; descend(g); return false; }
+      if (best) return act(g, "move", best[0], best[1]);
+      return act(g, "wait");
+    }
+    // Step along a BFS path to the committed goal.
+    var start = idx(hero.x, hero.y), q = [start], par = {}, head = 0;
+    par[start] = -1;
+    while (head < q.length) {
+      var c = q[head++];
+      if (c === aiGoal) break;
+      var cx = c % MW, cy = (c / MW) | 0;
+      if (c !== start && monsterAt(cx, cy)) continue;
+      for (var j = 0; j < 4; j++) {
+        var nx = cx + dirs[j][0], ny = cy + dirs[j][1];
+        if (!isFloor(nx, ny)) continue;
+        var ni = idx(nx, ny);
+        if (par[ni] !== undefined) continue;
+        par[ni] = c;
+        q.push(ni);
+      }
+    }
+    if (par[aiGoal] === undefined) { aiGoal = -1; return act(g, "wait"); }
+    var step = aiGoal;
+    while (par[step] !== start) step = par[step];
+    return act(g, "move", (step % MW) - hero.x, ((step / MW) | 0) - hero.y);
+  }
+  function findGoal() {
+    var dirs = [[1, 0], [-1, 0], [0, 1], [0, -1]];
+    var start = idx(hero.x, hero.y), q = [start], vis = {}, head = 0;
+    vis[start] = 1;
+    while (head < q.length) {
+      var c = q[head++], cx = c % MW, cy = (c / MW) | 0;
+      if (c !== start) {
+        var mm = monsterAt(cx, cy);
+        if (mm && light[c] > 0) return c;
+        var it = itemAt(cx, cy);
+        if (it && it.kind !== "chestOpen" && !(it.kind === "potion" && hero.potions >= 9) && light[c] > 0) return c;
+        for (var j = 0; j < 4; j++) { var fx = cx + dirs[j][0], fy = cy + dirs[j][1]; if (inMap(fx, fy) && !seen[idx(fx, fy)]) return c; }
+        if (mm) continue;
+      }
+      for (j = 0; j < 4; j++) {
+        var nx = cx + dirs[j][0], ny = cy + dirs[j][1];
+        if (!isFloor(nx, ny)) continue;
+        var ni = idx(nx, ny);
+        if (vis[ni]) continue;
+        vis[ni] = 1;
+        q.push(ni);
+      }
+    }
+    return -1;
+  }
+  function seenAll() { return true; }
+
+  // ------------------------------------------------------------ input
+  function dirInput(g, dt) {
+    var inp = g.input, d = null;
+    var names = ["up", "down", "left", "right"];
+    for (var i = 0; i < 4; i++) if (inp.pressed(names[i])) { d = names[i]; heldDir = d; heldT = 0.22; }
+    if (!d && heldDir) {
+      if (!inp[heldDir]) heldDir = null;
+      else { heldT -= dt; if (heldT <= 0) { heldT = 0.12; d = heldDir; } }
+    }
+    return d;
+  }
+
+  function playerInput(g, dt) {
+    var d = dirInput(g, dt), inp = g.input, p = g.pointer;
+    if (lock > 0) return;
+    var spent = false;
+    var onStairs = hero.x === stairs.x && hero.y === stairs.y;
+    if (d) {
+      var v = { up: [0, -1], down: [0, 1], left: [-1, 0], right: [1, 0] }[d];
+      spent = act(g, "move", v[0], v[1]);
+    } else if (inp.pressed("start") || (inp.pressed("a") && onStairs)) {
+      if (onStairs) { descend(g); return; }
+      else if (inp.pressed("start")) { log("FIND THE STAIRS TO DESCEND", "#9a8a7a"); }
+    } else if (inp.pressed("a")) spent = act(g, "wait");
+    else if (inp.pressed("b") || inp.pressed("c")) spent = act(g, "drink");
+    else if (p.pressed && p.y < VH * TS) {
+      // Tap/click: step toward the tapped tile (or the stairs when tapping them while on them).
+      var tx = Math.floor((p.x + camX) / TS), ty = Math.floor((p.y + camY) / TS);
+      if (tx === hero.x && ty === hero.y) {
+        if (onStairs) { descend(g); return; }
+        spent = act(g, "wait");
+      } else {
+        var ddx = tx - hero.x, ddy = ty - hero.y;
+        if (Math.abs(ddx) >= Math.abs(ddy)) spent = act(g, "move", ddx > 0 ? 1 : -1, 0);
+        else spent = act(g, "move", 0, ddy > 0 ? 1 : -1);
+      }
+    } else if (p.pressed && p.y >= VH * TS) {
+      // HUD potion button.
+      if (p.x >= 226 && p.x < 258) spent = act(g, "drink");
+    }
+    if (spent) endTurn(g);
+  }
+
+  // ------------------------------------------------------------ update
+  function clampCam() {
+    camX = Math.max(0, Math.min(MW * TS - VW * TS, camX));
+    camY = Math.max(0, Math.min(MH * TS - VH * TS, camY));
+  }
+  function animate(g, dt) {
+    var k = Math.min(1, dt * 18);
+    hero.rx += (hero.x - hero.rx) * k;
+    hero.ry += (hero.y - hero.ry) * k;
+    if (hero.bumpT > 0) hero.bumpT -= dt;
+    if (hero.flash > 0) hero.flash -= dt;
+    for (var i = 0; i < monsters.length; i++) {
+      var m = monsters[i];
+      m.rx += (m.x - m.rx) * k;
+      m.ry += (m.y - m.ry) * k;
+      if (m.bumpT > 0) m.bumpT -= dt;
+      if (m.flash > 0) m.flash -= dt;
+      m.wob += dt * 4;
+    }
+    var tx = hero.rx * TS - (VW * TS) / 2 + 8, ty = hero.ry * TS - (VH * TS) / 2 + 8;
+    camX += (tx - camX) * Math.min(1, dt * 8);
+    camY += (ty - camY) * Math.min(1, dt * 8);
+    clampCam();
+    for (i = floaters.length - 1; i >= 0; i--) {
+      floaters[i].t += dt;
+      if (floaters[i].t > 1) floaters.splice(i, 1);
+    }
+    for (i = 0; i < msgs.length; i++) msgs[i].t += dt;
+    for (i = items.length - 1; i >= 0; i--) if (items[i].kind === "chestOpen") { items[i].t += dt; if (items[i].t > 1.2) items.splice(i, 1); }
+    if (lock > 0) lock -= dt;
+    if (fadeIn > 0) fadeIn -= dt;
+  }
+
+  var dripT = 3;
+  function ambience(g, dt) {
+    dripT -= dt;
+    if (dripT <= 0) {
+      dripT = 2.5 + Math.random() * 5;
+      if (!demo && phase === "play") {
+        var f = 1500 + Math.random() * 900;
+        g.tone({ freq: f, to: f * 0.55, dur: 0.07, type: "sine", vol: 0.05 });
+        g.tone({ freq: f * 0.7, to: f * 0.4, dur: 0.09, type: "sine", vol: 0.025, delay: 0.12 });
+      }
+    }
+  }
+  function tick(g, dt) {
+    animate(g, dt);
+    ambience(g, dt);
+    if (phase === "descend") {
+      phaseT += dt;
+      if (phaseT > 0.7) {
+        depth++;
+        phase = "play";
+        generate();
+        fadeIn = 0.6;
+        lock = 0.3;
+        if (!demo) {
+          log("YOU DESCEND TO FLOOR " + depth + " - " + zoneName(depth) + ".", "#ff9a3c");
+          g.toast("FLOOR " + depth + " · " + zoneName(depth));
+        }
+      }
+      return;
+    }
+    if (phase === "dead") {
+      deathT += dt;
+      if (demo && deathT > 2.5) startDemo();
+      if (!demo && deathT > 1.6) {
+        g.gameOver({ message: "YOU HAVE PERISHED", sub: "FLOOR " + depth + " · LEVEL " + hero.lvl + " · " + kills + " SLAIN · " + hero.gold + " GOLD" });
+      }
+      return;
+    }
+    if (demo) {
+      demoT -= dt;
+      if (demoT <= 0 && lock <= 0) {
+        demoT = 0.17;
+        if (demoAI(g)) endTurn(g);
+        if (depth > 3 && phase === "play") startDemo();
+      }
+    } else playerInput(g, dt);
+  }
+
+  function startDemo() {
+    demo = true;
+    aiGoal = -1;
+    aiStuck = 0;
+    depth = 1;
+    hero = null;
+    kills = 0;
+    msgs = [];
+    floaters = [];
+    phase = "play";
+    generate();
+    hero.weapon = 1;
+    hero.potions = 3;
+  }
+
+  // ------------------------------------------------------------ drawing
+  function drawWorld(g, ctx) {
+    var t = g.clock;
+    var cx = Math.round(camX), cy = Math.round(camY);
+    ctx.fillStyle = "#0a0806";
+    ctx.fillRect(0, 0, W, VH * TS);
+    ctx.drawImage(mapCanvas, cx, cy, VW * TS, VH * TS, 0, 0, VW * TS, VH * TS);
+    var tx0 = Math.floor(cx / TS), ty0 = Math.floor(cy / TS);
+    // Torches (animated flame on the wall face).
+    for (var i = 0; i < torches.length; i++) {
+      var tc = torches[i];
+      if (!seen[idx(tc.x, tc.y)]) continue;
+      var sx = tc.x * TS - cx, sy = tc.y * TS - cy;
+      if (sx < -16 || sy < -16 || sx > W || sy > VH * TS) continue;
+      S.torch(ctx, sx, sy, Math.floor(t * 8 + tc.p) % 3, light[idx(tc.x, tc.y)] > 0);
+    }
+    // Items.
+    for (i = 0; i < items.length; i++) {
+      var it = items[i];
+      var ii = idx(it.x, it.y);
+      if (!light[ii]) continue;
+      var ix = it.x * TS - cx, iy = it.y * TS - cy;
+      var bob = Math.round(Math.sin(t * 3 + it.x) * 1);
+      if (it.kind === "chestOpen") S.chest(ctx, ix, iy, true);
+      else if (it.kind === "chest") S.chest(ctx, ix, iy, false);
+      else if (it.kind === "potion") S.potion(ctx, ix, iy + bob);
+      else if (it.kind === "gold") S.gold(ctx, ix, iy);
+      else if (it.kind === "weapon") S.sword(ctx, ix, iy + bob, it.tier);
+      else if (it.kind === "armor") S.armor(ctx, ix, iy + bob, it.tier);
+    }
+    // Monsters & hero sorted by y.
+    var ents = [];
+    for (i = 0; i < monsters.length; i++) if (light[idx(monsters[i].x, monsters[i].y)] > 0) ents.push(monsters[i]);
+    ents.push(hero);
+    ents.sort(function (a, b) { return a.ry - b.ry; });
+    for (i = 0; i < ents.length; i++) {
+      var e = ents[i];
+      var bk = e.bumpT > 0 ? Math.sin((e.bumpT / 0.14) * Math.PI) * 5 : 0;
+      var ex = Math.round(e.rx * TS - cx + e.bumpX * bk), ey = Math.round(e.ry * TS - cy + e.bumpY * bk);
+      if (e === hero) {
+        if (phase === "dead") S.heroDead(ctx, ex, ey, Math.min(1, deathT / 0.5));
+        else S.hero(ctx, ex, ey, hero.face < 0, Math.floor(t * 2) % 2, e.flash > 0);
+      } else {
+        S.monster(ctx, e.type, ex, ey, Math.floor(e.wob) % 2, e.flash > 0, e.x < hero.x);
+        if (e.hp < e.max) {
+          ctx.fillStyle = "#0a0806";
+          ctx.fillRect(ex + 2, ey - 2, 12, 3);
+          ctx.fillStyle = "#ff5d3d";
+          ctx.fillRect(ex + 3, ey - 1, Math.max(1, Math.round((10 * e.hp) / e.max)), 1);
+        }
+      }
+    }
+    // Lighting & fog per tile.
+    var flick = 0.94 + Math.sin(t * 9.1) * 0.03 + Math.sin(t * 23.7) * 0.03;
+    for (var vy = -1; vy <= VH; vy++) {
+      for (var vx = -1; vx <= VW; vx++) {
+        var mx = tx0 + vx, my = ty0 + vy;
+        var px = mx * TS - cx, py = my * TS - cy;
+        if (py >= VH * TS || py <= -TS || px >= W || px <= -TS) continue;
+        if (!inMap(mx, my)) { ctx.fillStyle = "#0a0806"; ctx.fillRect(px, py, TS, TS); continue; }
+        var k = idx(mx, my);
+        if (!seen[k]) { ctx.fillStyle = "#0a0806"; ctx.fillRect(px, py, TS, TS); continue; }
+        var l = light[k];
+        if (!l) { ctx.fillStyle = "rgba(8,7,14,0.68)"; ctx.fillRect(px, py, TS, TS); continue; }
+        var dark = 1 - Math.min(1, l * flick * 1.3);
+        dark = Math.round(dark * 8) / 8;
+        if (dark > 0) {
+          ctx.fillStyle = "rgba(10,8,6," + (dark * 0.86).toFixed(3) + ")";
+          ctx.fillRect(px, py, TS, TS);
+        }
+      }
+    }
+    // Warm light: lantern and visible torches.
+    ctx.globalCompositeOperation = "lighter";
+    var hx = Math.round(hero.rx * TS - cx + (hero.face < 0 ? 3 : 13)), hy = Math.round(hero.ry * TS - cy + 10);
+    if (phase !== "dead" || deathT < 0.4) {
+      var ls = (0.95 + Math.sin(t * 7) * 0.05) * (phase === "dead" ? 1 - deathT / 0.4 : 1);
+      ctx.globalAlpha = 0.55 * ls;
+      ctx.drawImage(glowLantern, hx - glowLantern.width / 2, hy - glowLantern.height / 2);
+    }
+    for (i = 0; i < torches.length; i++) {
+      var tq = torches[i];
+      if (!light[idx(tq.x, tq.y)]) continue;
+      ctx.globalAlpha = 0.5 + Math.sin(t * 11 + tq.p) * 0.12 + Math.sin(t * 27 + tq.p * 3) * 0.08;
+      ctx.drawImage(glowTorch, tq.x * TS - cx + 8 - glowTorch.width / 2, tq.y * TS - cy + 6 - glowTorch.height / 2);
+    }
+    ctx.globalAlpha = 1;
+    ctx.globalCompositeOperation = "source-over";
+    // Floating text.
+    for (i = 0; i < floaters.length; i++) {
+      var f = floaters[i];
+      g.text(f.text, f.x - cx, f.y - cy - f.t * 14, { align: "center", color: f.col, shadow: "#0a0806", alpha: Math.min(1, (1 - f.t) * 3), scale: f.big && f.text.length < 4 ? 2 : 1 });
+    }
+    if (hero.x === stairs.x && hero.y === stairs.y && phase === "play" && !demo && Math.floor(t * 2.5) % 2 === 0) {
+      g.text(g.isTouch ? "TAP WAIT TO DESCEND" : "PRESS ENTER TO DESCEND", W / 2, 6, { align: "center", color: "#ff9a3c", shadow: "#0a0806" });
+    }
+  }
+
+  function drawMinimap(ctx, g) {
+    var mx0 = W - MW - 4, my0 = 4;
+    ctx.globalAlpha = 0.72;
+    ctx.fillStyle = "#0a0806";
+    ctx.fillRect(mx0 - 1, my0 - 1, MW + 2, MH + 2);
+    for (var y = 0; y < MH; y++) {
+      for (var x = 0; x < MW; x++) {
+        var k = idx(x, y);
+        if (!seen[k]) continue;
+        ctx.fillStyle = map[k] ? (light[k] ? "#8a7a68" : "#4a3e34") : "#241c16";
+        ctx.fillRect(mx0 + x, my0 + y, 1, 1);
+      }
+    }
+    if (seen[idx(stairs.x, stairs.y)]) { ctx.fillStyle = "#ffd27a"; ctx.fillRect(mx0 + stairs.x - 1, my0 + stairs.y - 1, 3, 3); }
+    ctx.globalAlpha = 1;
+    if (Math.floor(g.clock * 4) % 2 === 0) { ctx.fillStyle = "#ff9a3c"; ctx.fillRect(mx0 + hero.x, my0 + hero.y, 1, 1); }
+  }
+
+  function drawHud(g, ctx) {
+    var y0 = VH * TS;
+    ctx.fillStyle = "#14100c";
+    ctx.fillRect(0, y0, W, HUD);
+    ctx.fillStyle = "#3a3028";
+    ctx.fillRect(0, y0, W, 1);
+    // HP bar.
+    g.text("HP", 4, y0 + 4, { color: "#c8b8a0" });
+    ctx.fillStyle = "#2a1a14";
+    ctx.fillRect(18, y0 + 4, 60, 7);
+    var hpw = Math.max(0, Math.round((58 * hero.hp) / hero.max));
+    var low = hero.hp <= hero.max * 0.3;
+    ctx.fillStyle = low && Math.floor(g.clock * 4) % 2 ? "#ff9a7a" : "#d8402a";
+    ctx.fillRect(19, y0 + 5, hpw, 5);
+    ctx.fillStyle = "rgba(255,255,255,0.3)";
+    ctx.fillRect(19, y0 + 5, hpw, 1);
+    g.text(Math.max(0, hero.hp) + "/" + hero.max, 82, y0 + 4, { color: low ? "#ff9a7a" : "#e8dcc8" });
+    // XP bar.
+    g.text("LV" + hero.lvl, 122, y0 + 4, { color: "#ffd27a" });
+    ctx.fillStyle = "#2a2018";
+    ctx.fillRect(146, y0 + 6, 30, 3);
+    ctx.fillStyle = "#ffd27a";
+    ctx.fillRect(146, y0 + 6, Math.round((30 * hero.xp) / (12 + hero.lvl * 12)), 3);
+    // Stats.
+    S.icon(ctx, "sword", 182, y0 + 3);
+    g.text(String(heroAtk()), 192, y0 + 4, { color: "#e8dcc8" });
+    S.icon(ctx, "shield", 206, y0 + 3);
+    g.text(String(heroDef()), 216, y0 + 4, { color: "#e8dcc8" });
+    S.icon(ctx, "potion", 230, y0 + 3);
+    g.text("×" + hero.potions, 240, y0 + 4, { color: hero.potions ? "#ff9a7a" : "#6a5a4a" });
+    S.icon(ctx, "gold", 262, y0 + 3);
+    g.text(String(hero.gold), 272, y0 + 4, { color: "#ffd27a" });
+    g.text("FLOOR " + depth, W - 4, y0 + 4, { align: "right", color: "#ff9a3c" });
+    // Message line.
+    var m = msgs.length ? msgs[msgs.length - 1] : null;
+    if (m && !demo) {
+      var a = Math.max(0.35, Math.min(1, 1 - (m.t - 4) / 2));
+      g.text(m.text, 4, y0 + 14, { color: m.col, alpha: a });
+    } else if (!demo) {
+      g.text(g.isTouch ? "D-PAD MOVE/ATTACK · WAIT · POTION" : "ARROWS MOVE/ATTACK · SPACE WAIT · X POTION · ENTER STAIRS", 4, y0 + 14, { color: "#6a5a4a" });
+    }
+  }
+
+  function drawTitle(g, ctx) {
+    var t = g.clock;
+    ctx.fillStyle = "rgba(10,8,6,0.4)";
+    ctx.fillRect(0, 0, W, H);
+    var gr = ctx.createLinearGradient(0, 30, 0, 140);
+    gr.addColorStop(0, "rgba(10,8,6,0)");
+    gr.addColorStop(0.3, "rgba(10,8,6,0.85)");
+    gr.addColorStop(0.7, "rgba(10,8,6,0.85)");
+    gr.addColorStop(1, "rgba(10,8,6,0)");
+    ctx.fillStyle = gr;
+    ctx.fillRect(0, 30, W, 110);
+    ctx.globalCompositeOperation = "lighter";
+    ctx.globalAlpha = 0.35 + Math.sin(t * 9) * 0.05 + Math.sin(t * 23) * 0.04;
+    ctx.drawImage(glowTorch, W / 2 - glowTorch.width / 2, 74 - glowTorch.height / 2);
+    ctx.globalAlpha = 1;
+    ctx.globalCompositeOperation = "source-over";
+    g.text("DUNGEON", W / 2, 46, { scale: 5, align: "center", color: "#ffd27a", shadow: "#8a3a10", outline: "#0a0806" });
+    g.text("DELVE", W / 2, 84, { scale: 4, align: "center", color: "#ff9a3c", shadow: "#5a2008", outline: "#0a0806" });
+    g.text("ONE MORE FLOOR.", W / 2, 118, { align: "center", color: "#c8b8a0", shadow: "#0a0806" });
+    var prompt = g.gamepad ? "PRESS A TO START" : g.isTouch ? "TAP TO START" : "PRESS ENTER TO START";
+    if (Math.floor(t * 2.2) % 2 === 0) g.text(prompt, W / 2, 132, { align: "center", color: "#ffffff", shadow: "#0a0806" });
+    if (g.best > 0) g.text("BEST " + g.best, W / 2, 144, { align: "center", color: "#ffd27a", shadow: "#0a0806" });
+    ctx.fillStyle = "rgba(10,8,6,0.8)";
+    ctx.fillRect(0, 160, W, 14);
+    var ctl = g.isTouch && !g.gamepad ? "D-PAD MOVE/ATTACK   WAIT   POTION   WAIT ON STAIRS TO DESCEND" : "ARROWS MOVE/ATTACK   SPACE WAIT   X POTION   ENTER STAIRS";
+    g.text(ctl, W / 2, 164, { align: "center", color: "#9a8a7a" });
+  }
+
+  // ------------------------------------------------------------ run
+  Arcade.run({
+    id: "dungeon-delve",
+    title: "Dungeon Delve",
+    tagline: "One more floor.",
+    accent: "#ff9a3c",
+    width: W,
+    height: H,
+    bg: "#0a0806",
+    touch: "dpad",
+    dpad4: true,
+    touchButtons: [{ id: "a", label: "WAIT" }, { id: "b", label: "POTION" }],
+    customTitle: true,
+    controls: [["ARROWS", "MOVE/ATTACK"], ["SPACE", "WAIT"], ["X", "POTION"], ["ENTER", "STAIRS"]],
+
+    init: function (g) {
+      S = window.DelveSprites(g);
+      glowLantern = S.glow("#ffb050", 64, 0.55);
+      glowTorch = S.glow("#ff8a2c", 46, 0.6);
+      glowBlue = S.glow("#5ab9ff", 20, 0.5);
+      glowGold = S.glow("#ffd27a", 20, 0.5);
+      startDemo();
+    },
+
+    start: function (g) {
+      demo = false;
+      depth = 1;
+      kills = 0;
+      hero = null;
+      msgs = [];
+      floaters = [];
+      phase = "play";
+      aiGoal = -1;
+      generate();
+      fadeIn = 0.6;
+      lock = 0.2;
+      log("YOU ENTER THE DUNGEON. FIND THE STAIRS DOWN.", "#ff9a3c");
+    },
+
+    attract: function (g, dt) { tick(g, dt); },
+    update: function (g, dt) { tick(g, dt); },
+    overUpdate: function (g, dt) { animate(g, dt); deathT += dt; },
+
+    draw: function (g, ctx) {
+      drawWorld(g, ctx);
+      if (g.state !== "title") drawMinimap(ctx, g);
+      drawHud(g, ctx);
+      if (phase === "descend") {
+        ctx.fillStyle = "rgba(10,8,6," + Math.min(1, phaseT / 0.6).toFixed(3) + ")";
+        ctx.fillRect(0, 0, W, VH * TS);
+        if (phaseT > 0.3) {
+          g.text("FLOOR " + (depth + 1), W / 2, 82, { align: "center", color: "#ff9a3c", scale: 2, alpha: Math.min(1, (phaseT - 0.3) * 4) });
+          g.text(zoneName(depth + 1), W / 2, 102, { align: "center", color: "#c8b8a0", alpha: Math.min(1, (phaseT - 0.3) * 4) });
+        }
+      } else if (fadeIn > 0) {
+        ctx.fillStyle = "rgba(10,8,6," + Math.min(1, fadeIn / 0.6).toFixed(3) + ")";
+        ctx.fillRect(0, 0, W, VH * TS);
+      }
+      if (phase === "dead" && !demo) {
+        ctx.fillStyle = "rgba(60,0,0," + Math.min(0.45, deathT * 0.4).toFixed(3) + ")";
+        ctx.fillRect(0, 0, W, VH * TS);
+      }
+      if (g.state === "title") drawTitle(g, ctx);
+    },
+  });
+})();
+</script>
+</body>
+</html>

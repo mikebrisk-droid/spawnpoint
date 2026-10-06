@@ -1,0 +1,776 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover,user-scalable=no">
+<title>Flipside</title>
+</head>
+<body>
+<script src="../_shared/arcade.js"></script>
+<script src="reversi.js"></script>
+<script>
+(function () {
+  "use strict";
+
+  var Rv = window.Reversi;
+  var W = 384, H = 216, CELL = 23, BX = 100, BY = 16;
+  var FX = BX - 8, FY = BY - 8, FS = CELL * 8 + 16;
+  var LEVELS = [
+    { name: "EASY", desc: "GREEDY BUT FRIENDLY", ai: { depth: 1, noise: 40, mob: false, endgame: 0 }, min: 0.5 },
+    { name: "MEDIUM", desc: "KNOWS THE CORNERS", ai: { depth: 3, noise: 6, mob: true, endgame: 8 }, min: 0.55 },
+    { name: "HARD", desc: "PLAYS THE LONG GAME", ai: { depth: 5, noise: 0, mob: true, endgame: 10 }, min: 0.45 },
+  ];
+  var NAME = { 1: "BLACK", 2: "WHITE" };
+
+  // ------------------------------------------------------------ art
+  function hexA(hex, a) {
+    var n = parseInt(hex.slice(1), 16);
+    return "rgba(" + (n >> 16) + "," + ((n >> 8) & 255) + "," + (n & 255) + "," + a + ")";
+  }
+  function makeGlow(color, r, a) {
+    var c = document.createElement("canvas");
+    c.width = c.height = r * 2;
+    var x = c.getContext("2d");
+    var gr = x.createRadialGradient(r, r, 0, r, r, r);
+    gr.addColorStop(0, hexA(color, a == null ? 0.6 : a));
+    gr.addColorStop(1, hexA(color, 0));
+    x.fillStyle = gr;
+    x.fillRect(0, 0, r * 2, r * 2);
+    return c;
+  }
+  var PAL = {
+    1: { base: "#1b1b1b", light: "#3a3a3a", spec: "#7a7a7a", dark: "#0b0b0b", rim: "#000000", edge: "#2a2a2a" },
+    2: { base: "#f4f4f4", light: "#ffffff", spec: "#ffffff", dark: "#c9cdc9", rim: "#7f8a83", edge: "#d8dcd8" },
+  };
+  function makeDisc(pal, r) {
+    var d = r * 2 + 1;
+    var c = document.createElement("canvas");
+    c.width = c.height = d;
+    var x = c.getContext("2d");
+    for (var j = 0; j < d; j++) {
+      for (var i = 0; i < d; i++) {
+        var dx = i - r, dy = j - r, dist = Math.sqrt(dx * dx + dy * dy);
+        if (dist > r + 0.35) continue;
+        var lit = (dx + dy) / (2 * r);
+        var col = pal.base;
+        if (dist > r - 0.7) col = pal.rim;
+        else if (dist > r - 2.2 && lit < -0.2) col = pal.light;
+        else if (lit > 0.32) col = pal.dark;
+        x.fillStyle = col;
+        x.fillRect(i, j, 1, 1);
+      }
+    }
+    x.fillStyle = pal.spec;
+    x.fillRect(r - 5, r - 5, 2, 1);
+    x.fillRect(r - 5, r - 4, 1, 1);
+    return c;
+  }
+  var discImg = {}, miniDisc = {}, feltImg, bgImg, goldGlow, greenGlow;
+
+  function makeFelt() {
+    var c = document.createElement("canvas");
+    c.width = W;
+    c.height = H;
+    var x = c.getContext("2d");
+    // Frame: dark lacquered wood with a gold inlay.
+    x.fillStyle = "rgba(0,0,0,0.5)";
+    x.fillRect(FX + 3, FY + 4, FS, FS);
+    x.fillStyle = "#06190d";
+    x.fillRect(FX, FY, FS, FS);
+    x.fillStyle = "#0c2a17";
+    x.fillRect(FX, FY, FS, 1);
+    x.fillRect(FX, FY, 1, FS);
+    x.fillStyle = "#020a05";
+    x.fillRect(FX, FY + FS - 1, FS, 1);
+    x.fillRect(FX + FS - 1, FY, 1, FS);
+    x.fillStyle = "rgba(255,210,63,0.45)";
+    x.fillRect(BX - 4, BY - 4, CELL * 8 + 8, 1);
+    x.fillRect(BX - 4, BY + CELL * 8 + 3, CELL * 8 + 8, 1);
+    x.fillRect(BX - 4, BY - 4, 1, CELL * 8 + 8);
+    x.fillRect(BX + CELL * 8 + 3, BY - 4, 1, CELL * 8 + 8);
+    // Felt: soft pooled light plus a fine nap.
+    var fg = x.createRadialGradient(BX + CELL * 4, BY + CELL * 4 - 10, 10, BX + CELL * 4, BY + CELL * 4, 150);
+    fg.addColorStop(0, "#1d7d4b");
+    fg.addColorStop(0.55, "#145f37");
+    fg.addColorStop(1, "#0d4426");
+    x.fillStyle = fg;
+    x.fillRect(BX, BY, CELL * 8, CELL * 8);
+    var seed = 7;
+    function rnd() { seed = (seed * 16807) % 2147483647; return seed / 2147483647; }
+    for (var j = 0; j < CELL * 8; j++) {
+      for (var i = 0; i < CELL * 8; i++) {
+        var n = rnd();
+        if (n < 0.07) { x.fillStyle = "rgba(4,20,10,0.22)"; x.fillRect(BX + i, BY + j, 1, 1); }
+        else if (n > 0.965) { x.fillStyle = "rgba(160,255,200,0.07)"; x.fillRect(BX + i, BY + j, 1, 1); }
+      }
+    }
+    // Grid.
+    x.fillStyle = "#04140a";
+    for (var k = 0; k <= 8; k++) {
+      x.fillRect(BX + k * CELL - (k === 8 ? 1 : 0), BY, 1, CELL * 8);
+      x.fillRect(BX, BY + k * CELL - (k === 8 ? 1 : 0), CELL * 8, 1);
+    }
+    x.fillStyle = "rgba(46,204,113,0.10)";
+    for (k = 0; k < 8; k++) {
+      x.fillRect(BX + k * CELL + 1, BY, 1, CELL * 8);
+      x.fillRect(BX, BY + k * CELL + 1, CELL * 8, 1);
+    }
+    // Star points.
+    x.fillStyle = "#04140a";
+    [[2, 2], [2, 6], [6, 2], [6, 6]].forEach(function (p) {
+      var sx = BX + p[0] * CELL, sy = BY + p[1] * CELL;
+      x.fillRect(sx - 2, sy - 1, 4, 3);
+      x.fillRect(sx - 1, sy - 2, 3, 5);
+    });
+    return c;
+  }
+  function makeBackground() {
+    var c = document.createElement("canvas");
+    c.width = W;
+    c.height = H;
+    var x = c.getContext("2d");
+    var gr = x.createLinearGradient(0, 0, 0, H);
+    gr.addColorStop(0, "#082515");
+    gr.addColorStop(1, "#04140a");
+    x.fillStyle = gr;
+    x.fillRect(0, 0, W, H);
+    var rg = x.createRadialGradient(W / 2, H / 2, 20, W / 2, H / 2, 220);
+    rg.addColorStop(0, "rgba(46,204,113,0.16)");
+    rg.addColorStop(1, "rgba(46,204,113,0)");
+    x.fillStyle = rg;
+    x.fillRect(0, 0, W, H);
+    // Subtle diamond pattern.
+    x.fillStyle = "rgba(46,204,113,0.05)";
+    for (var y = 0; y < H; y += 8) for (var i = (y / 8) % 2 ? 4 : 0; i < W; i += 8) x.fillRect(i, y, 1, 1);
+    card(x, 6, 8, 80, 110);
+    card(x, 298, 8, 80, 110);
+    return c;
+  }
+  function card(x, cx, cy, w, h) {
+    x.fillStyle = "rgba(4,20,10,0.75)";
+    x.fillRect(cx, cy, w, h);
+    x.fillStyle = "#0f4a2a";
+    x.fillRect(cx, cy, w, 1);
+    x.fillRect(cx, cy + h - 1, w, 1);
+    x.fillRect(cx, cy, 1, h);
+    x.fillRect(cx + w - 1, cy, 1, h);
+  }
+
+  // ------------------------------------------------------------ state
+  var demo = true, phase = "demo", level = 1, playerSide = 1;
+  var menuRow = 1, menuT = 0;
+  var turn = 1;
+  var shown = new Int8Array(64); // what is drawn (lags the engine during flips)
+  var flips = []; // { cell, from, to, delay, t }
+  var placed = null; // { cell, p, t }
+  var lastMove = -1;
+  var valid = [];
+  var cur = { c: 3, r: 2 }, kb = false, hoverCell = -1;
+  var heldDir = null, heldT = 0;
+  var thinkT = 0, thinkMin = 0.5, thinkDone = false;
+  var banner = { text: "", t: 0, col: "#ffffff" };
+  var endT = 0, passes = 0;
+  var demoWait = 0;
+  var stats = { wins: 0, losses: 0 };
+
+  function cellX(cell) { return BX + (cell & 7) * CELL; }
+  function cellY(cell) { return BY + (cell >> 3) * CELL; }
+  function cellAt(px, py) {
+    if (px < BX || py < BY || px >= BX + CELL * 8 || py >= BY + CELL * 8) return -1;
+    return Math.floor((py - BY) / CELL) * 8 + Math.floor((px - BX) / CELL);
+  }
+
+  function syncShown() { for (var i = 0; i < 64; i++) shown[i] = Rv.board[i]; }
+
+  function newGame(isDemo) {
+    demo = isDemo;
+    Rv.reset();
+    Rv.cancel();
+    syncShown();
+    flips = [];
+    placed = null;
+    lastMove = -1;
+    turn = 1;
+    passes = 0;
+    banner.t = 0;
+    valid = Rv.moves(turn);
+  }
+
+  function isHumanTurn() { return !demo && turn === playerSide; }
+
+  function startTurn(g) {
+    valid = Rv.moves(turn);
+    if (!valid.length) {
+      var other = Rv.moves(3 - turn);
+      if (!other.length) { beginEnd(g); return; }
+      passes++;
+      showBanner(demo ? NAME[turn] + " PASSES" : turn === playerSide ? "NO MOVES - YOU PASS" : "CPU MUST PASS", turn === 1 ? "#cfd8d2" : "#ffffff");
+      if (!demo) g.tone({ freq: 300, to: 200, dur: 0.2, type: "triangle", vol: 0.25 });
+      phase = "pass";
+      return;
+    }
+    passes = 0;
+    if (isHumanTurn()) {
+      phase = "player";
+      if (valid.indexOf(cur.r * 8 + cur.c) < 0 && kb) {
+        // Snap the cursor to the nearest valid move.
+        var best = valid[0], bd = 1e9;
+        for (var i = 0; i < valid.length; i++) {
+          var d = Math.abs((valid[i] & 7) - cur.c) + Math.abs((valid[i] >> 3) - cur.r);
+          if (d < bd) { bd = d; best = valid[i]; }
+        }
+        cur = { c: best & 7, r: best >> 3 };
+      }
+    } else {
+      phase = "cpu";
+      var lv = demo ? { depth: turn === 1 ? 2 : 1, noise: 25, mob: true, endgame: 6 } : LEVELS[level].ai;
+      Rv.startThink(turn, lv);
+      thinkT = 0;
+      thinkDone = false;
+      thinkMin = demo ? 0.25 : LEVELS[level].min + Math.random() * 0.3;
+    }
+  }
+
+  function showBanner(text, col) {
+    banner.text = text;
+    banner.t = 1.3;
+    banner.col = col;
+  }
+
+  function place(g, cell) {
+    var p = turn;
+    var fl = Rv.flipsOf(cell, p);
+    if (!fl.length) return false;
+    Rv.make(cell, p);
+    placed = { cell: cell, p: p, t: 0 };
+    lastMove = cell;
+    shown[cell] = p;
+    var cx = cell & 7, cy = cell >> 3;
+    for (var i = 0; i < fl.length; i++) {
+      var f = fl[i];
+      var dist = Math.max(Math.abs((f & 7) - cx), Math.abs((f >> 3) - cy));
+      flips.push({ cell: f, from: 3 - p, to: p, delay: 0.1 + dist * 0.075, t: 0, sounded: false, idx: i });
+    }
+    phase = "anim";
+    var px = cellX(cell) + CELL / 2, py = cellY(cell) + CELL / 2;
+    g.burst(px, py, { n: demo ? 6 : 14, colors: p === 1 ? ["#3a3a3a", "#2ecc71", "#7a7a7a"] : ["#ffffff", "#2ecc71", "#cfd8d2"], speed: 60, life: 0.4 });
+    if (!demo) {
+      g.noise({ dur: 0.05, vol: 0.4, filter: 1600 });
+      g.tone({ freq: 180, to: 110, dur: 0.08, type: "triangle", vol: 0.5 });
+      g.shake(1, 0.08);
+      if (fl.length >= 5) g.toast(fl.length + " FLIPPED!");
+      if ((cell === 0 || cell === 7 || cell === 56 || cell === 63)) {
+        g.flash("#ffd23f", 0.15, 0.2);
+        g.tone({ freq: 784, dur: 0.1, type: "square", vol: 0.15, delay: 0.05 });
+        g.tone({ freq: 1046, dur: 0.14, type: "square", vol: 0.15, delay: 0.13 });
+      }
+    }
+    return true;
+  }
+
+  function updateAnim(g, dt) {
+    if (placed) placed.t += dt;
+    var allDone = true;
+    for (var i = 0; i < flips.length; i++) {
+      var f = flips[i];
+      f.t += dt;
+      var k = (f.t - f.delay) / 0.3;
+      if (k < 1) allDone = false;
+      if (k >= 0.5 && !f.sounded) {
+        f.sounded = true;
+        shown[f.cell] = f.to;
+        if (!demo) g.tone({ freq: 520 + f.idx * 55, dur: 0.035, type: "triangle", vol: 0.22 });
+        if (k < 1.2) g.burst(cellX(f.cell) + CELL / 2, cellY(f.cell) + CELL / 2, { n: demo ? 2 : 4, colors: ["#2ecc71", "#ffd23f"], speed: 30, life: 0.3 });
+      }
+    }
+    if (allDone && (!placed || placed.t > 0.18)) {
+      flips = [];
+      placed = null;
+      syncShown();
+      turn = 3 - turn;
+      startTurn(g);
+    }
+  }
+
+  function beginEnd(g) {
+    phase = "end";
+    endT = 0;
+    var b = Rv.count(1), w = Rv.count(2);
+    var mine = playerSide === 1 ? b : w, theirs = playerSide === 1 ? w : b;
+    if (demo) {
+      showBanner(b === w ? "DRAW!" : (b > w ? "BLACK" : "WHITE") + " WINS " + Math.max(b, w) + "-" + Math.min(b, w), "#ffd23f");
+      demoWait = 2.6;
+      return;
+    }
+    showBanner(mine > theirs ? "YOU WIN " + mine + "-" + theirs : mine < theirs ? "CPU WINS " + theirs + "-" + mine : "DRAW " + mine + "-" + theirs, "#ffd23f");
+    if (mine > theirs) {
+      g.flash("#2ecc71", 0.3, 0.3);
+      for (var i = 0; i < 64; i++) {
+        if (Rv.board[i] === playerSide && Math.random() < 0.4) g.burst(cellX(i) + CELL / 2, cellY(i) + CELL / 2, { n: 6, colors: ["#2ecc71", "#ffd23f", "#ffffff"], speed: 80, life: 0.8 });
+      }
+    }
+  }
+  function finish(g) {
+    var b = Rv.count(1), w = Rv.count(2);
+    var mine = playerSide === 1 ? b : w, theirs = playerSide === 1 ? w : b;
+    var sub = "BLACK " + b + "  ·  WHITE " + w;
+    if (mine > theirs) {
+      stats.wins++;
+      g.save("stats", stats);
+      g.gameOver({ win: true, level: level + 1, message: mine === 64 || theirs === 0 ? "PERFECT!" : "YOU WIN!", sub: sub + "  ·  " + LEVELS[level].name });
+    } else if (mine < theirs) {
+      stats.losses++;
+      g.save("stats", stats);
+      g.gameOver({ win: false, message: "CPU WINS", sub: sub });
+    } else g.gameOver({ win: false, message: "DRAW", sub: sub, silent: true });
+  }
+
+  // ------------------------------------------------------------ input
+  function dirInput(g, dt) {
+    var inp = g.input, d = null;
+    var names = ["up", "down", "left", "right"];
+    for (var i = 0; i < 4; i++) if (inp.pressed(names[i])) { d = names[i]; heldDir = d; heldT = 0.28; }
+    if (!d && heldDir) {
+      if (!inp[heldDir]) heldDir = null;
+      else { heldT -= dt; if (heldT <= 0) { heldT = 0.085; d = heldDir; } }
+    }
+    return d;
+  }
+
+  var MENU = { x: BX + 4, y: BY + 22, w: CELL * 8 - 8, rowH: 30 };
+  function menuCard(i) { return { x: MENU.x + 8, y: MENU.y + 22 + i * MENU.rowH, w: MENU.w - 16, h: i < 3 ? MENU.rowH - 4 : 16 }; }
+  function menuAt(px, py) {
+    for (var i = 0; i < 4; i++) {
+      var r = menuCard(i);
+      if (px >= r.x && px < r.x + r.w && py >= r.y && py < r.y + r.h) return i;
+    }
+    return -1;
+  }
+  function updateMenu(g, dt) {
+    menuT += dt;
+    var d = dirInput(g, dt);
+    if (d === "up") { menuRow = (menuRow + 3) % 4; g.sfx("tick"); }
+    if (d === "down") { menuRow = (menuRow + 1) % 4; g.sfx("tick"); }
+    if (d === "left" || d === "right") toggleSide(g);
+    var p = g.pointer;
+    if (p.moved) {
+      var h = menuAt(p.x, p.y);
+      if (h >= 0 && h !== menuRow) { menuRow = h; g.sfx("tick"); }
+    }
+    var go = -1;
+    if (p.pressed && menuT > 0.3) {
+      var r = menuAt(p.x, p.y);
+      if (r === 3) toggleSide(g);
+      else if (r >= 0) { go = r; kb = false; }
+    }
+    if ((g.input.pressed("a") || g.input.pressed("start")) && menuT > 0.15) {
+      if (menuRow === 3) toggleSide(g);
+      else { go = menuRow; kb = true; }
+    }
+    if (go >= 0) {
+      level = go;
+      g.save("prefs", { level: level, side: playerSide });
+      g.sfx("select");
+      newGame(false);
+      showBanner(playerSide === 1 ? "YOU ARE BLACK - YOU START" : "YOU ARE WHITE - CPU STARTS", "#ffffff");
+      phase = "intro";
+      cur = { c: 3, r: 2 };
+    }
+  }
+  function toggleSide(g) {
+    playerSide = 3 - playerSide;
+    g.tone({ freq: playerSide === 1 ? 440 : 560, dur: 0.06, type: "triangle", vol: 0.3 });
+  }
+
+  function updatePlayer(g, dt) {
+    var p = g.pointer, inp = g.input;
+    var d = dirInput(g, dt);
+    if (d) {
+      if (!kb) kb = true;
+      else {
+        if (d === "up") cur.r = Math.max(0, cur.r - 1);
+        if (d === "down") cur.r = Math.min(7, cur.r + 1);
+        if (d === "left") cur.c = Math.max(0, cur.c - 1);
+        if (d === "right") cur.c = Math.min(7, cur.c + 1);
+        g.sfx("tick");
+      }
+    }
+    if (p.moved) {
+      var hc = cellAt(p.x, p.y);
+      if (hc !== hoverCell && hc >= 0 && valid.indexOf(hc) >= 0) g.sfx("tick");
+      hoverCell = hc;
+      if (hc >= 0) kb = false;
+    }
+    var target = -1;
+    if (inp.pressed("a") || inp.pressed("start")) {
+      if (!kb) kb = true;
+      else target = cur.r * 8 + cur.c;
+    }
+    if (p.pressed) {
+      var pc = cellAt(p.x, p.y);
+      if (pc >= 0) { target = pc; kb = false; hoverCell = pc; }
+    }
+    if (target >= 0) {
+      if (valid.indexOf(target) >= 0) place(g, target);
+      else {
+        g.tone({ freq: 140, dur: 0.08, type: "square", vol: 0.18 });
+        g.shake(1, 0.08);
+      }
+    }
+  }
+
+  function updateCpu(g, dt) {
+    thinkT += dt;
+    if (!thinkDone) thinkDone = Rv.thinkStep();
+    if (thinkDone && thinkT >= thinkMin) {
+      var t = Rv.think;
+      var m = t && t.best >= 0 ? t.best : valid[0];
+      if (valid.indexOf(m) < 0) m = valid[0];
+      place(g, m);
+    }
+  }
+
+  // ------------------------------------------------------------ drawing
+  function drawDiscAt(ctx, p, x, y) {
+    var img = discImg[p];
+    ctx.fillStyle = "rgba(0,0,0,0.32)";
+    ctx.fillRect(x - 7, y + 8, 15, 2);
+    ctx.fillRect(x - 5, y + 10, 11, 1);
+    ctx.drawImage(img, x - 9, y - 9);
+  }
+
+  // A disc seen edge-on during a flip: the face shrinks horizontally and the
+  // other side's colour shows as a rim.
+  function drawFlip(ctx, from, to, k, x, y) {
+    var th = Math.PI * Math.max(0, Math.min(1, k));
+    var s = Math.cos(th);
+    var lift = Math.round(Math.sin(th) * 6);
+    var face = s >= 0 ? from : to;
+    var r = 9, a = Math.abs(s);
+    var thick = Math.max(1, Math.round(Math.sin(th) * 3));
+    var dir = s >= 0 ? 1 : -1;
+    ctx.fillStyle = "rgba(0,0,0," + (0.32 - Math.sin(th) * 0.14) + ")";
+    var sw = Math.max(3, Math.round(15 * (0.55 + a * 0.45)));
+    ctx.fillRect(x - Math.floor(sw / 2), y + 8, sw, 2);
+    var cy = y - lift;
+    var pf = PAL[face];
+    for (var dy = -r; dy <= r; dy++) {
+      var hw = Math.sqrt(Math.max(0, r * r - dy * dy));
+      var w = Math.max(0.5, hw * a);
+      // The disc's edge (thickness) shows beside the shrinking face.
+      ctx.fillStyle = dy < -r * 0.5 ? "#9aa29c" : dy > r * 0.4 ? "#4a504c" : "#6f7672";
+      ctx.fillRect(Math.round(x - w + (dir > 0 ? thick : -thick)), cy + dy, Math.max(1, Math.round(w * 2)), 1);
+      ctx.fillStyle = dy < -r * 0.45 ? pf.light : dy > r * 0.5 ? pf.dark : pf.base;
+      if (Math.abs(dy) === r) ctx.fillStyle = pf.rim;
+      ctx.fillRect(Math.round(x - w), cy + dy, Math.max(1, Math.round(w * 2)), 1);
+    }
+  }
+
+  function drawBoard(g, ctx) {
+    var t = g.clock;
+    ctx.drawImage(feltImg, 0, 0);
+    var human = isHumanTurn() && phase === "player";
+    // Valid move hints.
+    if (human || (demo && phase === "cpu" && false)) {
+      for (var i = 0; i < valid.length; i++) {
+        var v = valid[i];
+        var x = cellX(v) + CELL / 2, y = cellY(v) + CELL / 2;
+        var a = 0.35 + Math.sin(t * 4 + i) * 0.12;
+        ctx.fillStyle = "rgba(255,210,63," + a + ")";
+        ctx.fillRect(x - 2, y - 1, 4, 3);
+        ctx.fillRect(x - 1, y - 2, 2, 5);
+      }
+    }
+    // Pieces.
+    var flipping = {};
+    for (i = 0; i < flips.length; i++) flipping[flips[i].cell] = flips[i];
+    for (var cell = 0; cell < 64; cell++) {
+      var cx = cellX(cell) + CELL / 2 - 0.5 | 0, cyy = cellY(cell) + CELL / 2 - 0.5 | 0;
+      cx = cellX(cell) + 11;
+      cyy = cellY(cell) + 11;
+      var f = flipping[cell];
+      if (f) {
+        var k = (f.t - f.delay) / 0.3;
+        if (k <= 0) drawDiscAt(ctx, f.from, cx, cyy);
+        else if (k >= 1) drawDiscAt(ctx, f.to, cx, cyy);
+        else drawFlip(ctx, f.from, f.to, k, cx, cyy);
+        continue;
+      }
+      var p = shown[cell];
+      if (!p) continue;
+      if (placed && placed.cell === cell && placed.t < 0.18) {
+        var pk = placed.t / 0.18;
+        var sc = pk < 0.6 ? 0.5 + pk / 0.6 * 0.65 : 1.15 - (pk - 0.6) / 0.4 * 0.15;
+        var img = discImg[p], sz = Math.round(img.width * sc);
+        ctx.drawImage(img, Math.round(cx - sz / 2), Math.round(cyy - sz / 2), sz, sz);
+        continue;
+      }
+      drawDiscAt(ctx, p, cx, cyy);
+    }
+    // Last move marker.
+    if (lastMove >= 0 && !placed) {
+      var lx = cellX(lastMove) + 11, ly = cellY(lastMove) + 11;
+      ctx.fillStyle = "#ffd23f";
+      ctx.fillRect(lx - 1, ly - 1, 3, 3);
+      ctx.fillStyle = shown[lastMove] === 1 ? "#1b1b1b" : "#f4f4f4";
+      ctx.fillRect(lx, ly, 1, 1);
+    }
+    // Hover / cursor preview.
+    if (human) {
+      var hc = kb ? cur.r * 8 + cur.c : hoverCell;
+      if (hc >= 0) {
+        var ok = valid.indexOf(hc) >= 0;
+        var hx = cellX(hc), hy = cellY(hc);
+        if (ok) {
+          ctx.globalAlpha = 0.5 + Math.sin(t * 6) * 0.1;
+          ctx.drawImage(discImg[playerSide], hx + 2, hy + 2);
+          ctx.globalAlpha = 1;
+          var fl = Rv.flipsOf(hc, playerSide);
+          ctx.fillStyle = "#ffd23f";
+          for (var j = 0; j < fl.length; j++) {
+            var fx = cellX(fl[j]) + 11, fy = cellY(fl[j]) + 11;
+            ctx.fillRect(fx - 1, fy - 4, 3, 1);
+            ctx.fillRect(fx - 1, fy + 4, 3, 1);
+            ctx.fillRect(fx - 4, fy - 1, 1, 3);
+            ctx.fillRect(fx + 4, fy - 1, 1, 3);
+          }
+        }
+        if (kb) {
+          var o = Math.floor(t * 3) % 2;
+          ctx.fillStyle = ok ? "#ffd23f" : "#8fae9a";
+          var L = 5, x0 = hx - o, y0 = hy - o, x1 = hx + CELL + o, y1 = hy + CELL + o;
+          ctx.fillRect(x0, y0, L, 1); ctx.fillRect(x0, y0, 1, L);
+          ctx.fillRect(x1 - L, y0, L, 1); ctx.fillRect(x1 - 1, y0, 1, L);
+          ctx.fillRect(x0, y1 - 1, L, 1); ctx.fillRect(x0, y1 - L, 1, L);
+          ctx.fillRect(x1 - L, y1 - 1, L, 1); ctx.fillRect(x1 - 1, y1 - L, 1, L);
+        } else if (!ok) {
+          ctx.fillStyle = "rgba(4,20,10,0.25)";
+          ctx.fillRect(hx + 1, hy + 1, CELL - 1, CELL - 1);
+        }
+      }
+    }
+  }
+
+  function drawHud(g, ctx) {
+    var t = g.clock;
+    var b = 0, w = 0;
+    for (var i = 0; i < 64; i++) { if (shown[i] === 1) b++; else if (shown[i] === 2) w++; }
+    var you = demo ? 1 : playerSide, cpu = 3 - you;
+    var counts = { 1: b, 2: w };
+    var youActive = phase === "player" || (demo && turn === you && phase !== "end");
+    var cpuActive = phase === "cpu" || (demo && turn === cpu && phase !== "end");
+    sideCard(g, ctx, 6, demo ? NAME[you] : "YOU", you, counts[you], youActive, t);
+    sideCard(g, ctx, 298, demo ? NAME[cpu] : "CPU", cpu, counts[cpu], cpuActive, t);
+    if (!demo && phase !== "menu") {
+      if (phase === "player") {
+        if (Math.floor(t * 2.5) % 2 === 0) g.text("YOUR MOVE", 46, 102, { align: "center", color: "#ffd23f" });
+      }
+      if (phase === "cpu") g.text("THINKING" + ".".repeat(1 + (Math.floor(t * 4) % 3)), 338, 102, { align: "center", color: "#cfe9d8" });
+      g.text(LEVELS[level].name, 338, 126, { align: "center", color: "#2ecc71" });
+      for (var k = 0; k < 3; k++) ctx.drawImage(miniDisc[k <= level ? 2 : 0], 325 + k * 9, 136);
+      // Balance bar.
+      var total = Math.max(1, b + w), bw = Math.round((72 * counts[you]) / total);
+      g.text("BALANCE", 46, 126, { align: "center", color: "#3f8f5f" });
+      ctx.fillStyle = you === 1 ? "#1b1b1b" : "#f4f4f4";
+      ctx.fillRect(10, 137, bw, 5);
+      ctx.fillStyle = you === 1 ? "#f4f4f4" : "#1b1b1b";
+      ctx.fillRect(10 + bw, 137, 72 - bw, 5);
+      ctx.fillStyle = "#ffd23f";
+      ctx.fillRect(46, 135, 1, 9);
+      var hint1 = g.isTouch && !g.gamepad ? "TAP A GOLD" : kb || g.gamepad ? "ARROWS MOVE" : "CLICK A GOLD";
+      var hint2 = g.isTouch && !g.gamepad ? "DOT TO PLAY" : kb || g.gamepad ? "SPACE PLAYS" : "DOT TO PLAY";
+      g.text(hint1, 46, 186, { align: "center", color: "#2f6b48" });
+      g.text(hint2, 46, 196, { align: "center", color: "#2f6b48" });
+      g.text("EMPTY " + (64 - b - w), 338, 191, { align: "center", color: "#2f6b48" });
+    }
+    if (banner.t > 0) {
+      var a = Math.min(1, banner.t * 4, (1.3 - banner.t) * 8);
+      a = Math.max(0, a);
+      ctx.globalAlpha = a;
+      ctx.fillStyle = "rgba(4,20,10,0.88)";
+      ctx.fillRect(BX - 8, 98, CELL * 8 + 16, 22);
+      ctx.fillStyle = "#2ecc71";
+      ctx.fillRect(BX - 8, 98, CELL * 8 + 16, 1);
+      ctx.fillRect(BX - 8, 119, CELL * 8 + 16, 1);
+      ctx.globalAlpha = 1;
+      var sc = g.textWidth(banner.text, 2) > CELL * 8 ? 1 : 2;
+      g.text(banner.text, W / 2, sc === 2 ? 103 : 106, { align: "center", color: banner.col, scale: sc, shadow: "#04140a", alpha: a });
+    }
+  }
+  function sideCard(g, ctx, x, label, p, n, active, t) {
+    if (active) {
+      ctx.fillStyle = "#2ecc71";
+      ctx.fillRect(x, 8, 80, 1);
+      ctx.fillRect(x, 117, 80, 1);
+      ctx.fillRect(x, 8, 1, 110);
+      ctx.fillRect(x + 79, 8, 1, 110);
+      ctx.globalCompositeOperation = "lighter";
+      ctx.globalAlpha = 0.5 + Math.sin(t * 5) * 0.2;
+      ctx.drawImage(greenGlow, x + 40 - greenGlow.width / 2, 40 - greenGlow.height / 2);
+      ctx.globalAlpha = 1;
+      ctx.globalCompositeOperation = "source-over";
+    }
+    g.text(label, x + 40, 16, { align: "center", color: active ? "#ffffff" : "#8fae9a" });
+    drawDiscAt(ctx, p, x + 40, 40);
+    g.text(String(n), x + 40, 60, { align: "center", color: "#ffffff", scale: 3, shadow: "#04140a" });
+    g.text("DISCS", x + 40, 86, { align: "center", color: "#3f8f5f" });
+  }
+
+  function drawMenu(g, ctx) {
+    var a = Math.min(1, menuT / 0.25);
+    var oy = Math.round((1 - a) * 8);
+    ctx.fillStyle = "rgba(2,10,5," + 0.5 * a + ")";
+    ctx.fillRect(0, 0, W, H);
+    var x = MENU.x, y = MENU.y + oy, h = 22 + 3 * MENU.rowH + 16 + 28;
+    ctx.globalAlpha = a;
+    ctx.fillStyle = "rgba(4,20,10,0.95)";
+    ctx.fillRect(x, y, MENU.w, h);
+    ctx.fillStyle = "#2ecc71";
+    ctx.fillRect(x, y, MENU.w, 1);
+    ctx.fillRect(x, y + h - 1, MENU.w, 1);
+    ctx.fillRect(x, y, 1, h);
+    ctx.fillRect(x + MENU.w - 1, y, 1, h);
+    ctx.globalAlpha = 1;
+    g.text("CHOOSE A CHALLENGER", W / 2, y + 8, { align: "center", color: "#cfe9d8", alpha: a });
+    for (var i = 0; i < 4; i++) {
+      var r = menuCard(i), ry = r.y + oy, on = i === menuRow;
+      ctx.globalAlpha = a;
+      ctx.fillStyle = on ? "rgba(46,204,113,0.22)" : "rgba(15,74,42,0.45)";
+      ctx.fillRect(r.x, ry, r.w, r.h);
+      ctx.fillStyle = on ? "#ffd23f" : "#145a35";
+      ctx.fillRect(r.x, ry, r.w, 1);
+      ctx.fillRect(r.x, ry + r.h - 1, r.w, 1);
+      ctx.fillRect(r.x, ry, 1, r.h);
+      ctx.fillRect(r.x + r.w - 1, ry, 1, r.h);
+      if (i < 3) {
+        for (var k = 0; k < 3; k++) ctx.drawImage(miniDisc[k <= i ? (k % 2 ? 1 : 2) : 0], r.x + 5 + k * 9, ry + 9);
+        ctx.globalAlpha = 1;
+        g.text(LEVELS[i].name, r.x + 36, ry + 5, { color: on ? "#ffffff" : "#cfe9d8", alpha: a });
+        g.text(LEVELS[i].desc, r.x + 36, ry + 15, { color: on ? "#ffd23f" : "#4f9a6c", alpha: a });
+      } else {
+        ctx.globalAlpha = 1;
+        g.text("PLAY AS", r.x + 6, ry + 5, { color: "#4f9a6c", alpha: a });
+        g.text("< " + NAME[playerSide] + (playerSide === 1 ? " (FIRST) >" : " (SECOND) >"), r.x + r.w - 6, ry + 5, { color: on ? "#ffffff" : "#cfe9d8", align: "right", alpha: a });
+      }
+      ctx.globalAlpha = 1;
+    }
+    var hint = g.isTouch && !g.gamepad ? "TAP TO PLAY" : "↑↓ CHOOSE  ←→ SIDE  SPACE";
+    g.text(hint, W / 2, y + h - 14, { align: "center", color: "#4f9a6c", alpha: a });
+  }
+
+  function drawTitle(g, ctx) {
+    var t = g.clock;
+    ctx.fillStyle = "rgba(2,10,5,0.45)";
+    ctx.fillRect(0, 0, W, H);
+    ctx.fillStyle = "rgba(4,20,10,0.88)";
+    ctx.fillRect(0, 46, W, 104);
+    ctx.fillStyle = "#2ecc71";
+    ctx.fillRect(0, 46, W, 1);
+    ctx.fillRect(0, 149, W, 1);
+    g.text("FLIPSIDE", W / 2, 56, { scale: 5, align: "center", color: "#f4f4f4", shadow: "#0f4a2a", outline: "#04140a" });
+    // A row of discs flipping in a wave.
+    for (var i = 0; i < 6; i++) {
+      var k = ((t * 0.9 - i * 0.12) % 2 + 2) % 2;
+      var x = W / 2 - 62 + i * 25, y = 110;
+      if (k < 1) drawFlip(ctx, 1, 2, k, x, y);
+      else drawFlip(ctx, 2, 1, k - 1, x, y);
+    }
+    g.text("EVERY STONE CAN TURN.", W / 2, 126, { align: "center", color: "#2ecc71", shadow: "#04140a" });
+    var prompt = g.gamepad ? "PRESS A TO START" : g.isTouch ? "TAP TO START" : "PRESS ENTER TO START";
+    if (Math.floor(t * 2.2) % 2 === 0) g.text(prompt, W / 2, 138, { align: "center", color: "#ffffff", shadow: "#04140a" });
+    ctx.fillStyle = "rgba(4,20,10,0.88)";
+    ctx.fillRect(0, H - 16, W, 16);
+    g.text("MOUSE/TOUCH PLAY   ARROWS+SPACE   P PAUSE   ESC EXIT", W / 2, H - 11, { align: "center", color: "#4f9a6c" });
+  }
+
+  // ------------------------------------------------------------ run
+  Arcade.run({
+    id: "flipside",
+    title: "Flipside",
+    tagline: "Every stone can turn.",
+    accent: "#2ecc71",
+    width: W,
+    height: H,
+    bg: "#04140a",
+    touch: "pointer",
+    hideScore: true,
+    customTitle: true,
+    controls: [["MOUSE/TOUCH", "PLAY"], ["ARROWS+SPACE", "PLAY"]],
+
+    init: function (g) {
+      discImg[1] = makeDisc(PAL[1], 9);
+      discImg[2] = makeDisc(PAL[2], 9);
+      miniDisc[1] = makeDisc(PAL[1], 3);
+      miniDisc[2] = makeDisc(PAL[2], 3);
+      miniDisc[0] = makeDisc({ base: "#0f4a2a", light: "#145a35", spec: "#145a35", dark: "#0c3f23", rim: "#04140a" }, 3);
+      feltImg = makeFelt();
+      bgImg = makeBackground();
+      goldGlow = makeGlow("#ffd23f", 18, 0.5);
+      greenGlow = makeGlow("#2ecc71", 30, 0.35);
+      var prefs = g.load("prefs", null);
+      if (prefs) { level = Math.max(0, Math.min(2, prefs.level | 0)); playerSide = prefs.side === 2 ? 2 : 1; }
+      var st = g.load("stats", null);
+      if (st) stats = { wins: st.wins | 0, losses: st.losses | 0 };
+      newGame(true);
+      // Fast-forward a few demo moves so the title is busy from the start.
+      for (var k = 0; k < 8; k++) {
+        var ms = Rv.moves(turn);
+        if (!ms.length) break;
+        Rv.make(ms[(Math.random() * ms.length) | 0], turn);
+        turn = 3 - turn;
+      }
+      syncShown();
+      startTurn(g);
+    },
+
+    start: function (g) {
+      newGame(false);
+      demo = false;
+      phase = "menu";
+      menuT = 0;
+      menuRow = level;
+    },
+
+    attract: function (g, dt) {
+      if (banner.t > 0) banner.t -= dt;
+      if (phase === "anim") { updateAnim(g, dt); return; }
+      if (phase === "pass") { if (banner.t <= 0.3) { turn = 3 - turn; startTurn(g); } return; }
+      if (phase === "end") { demoWait -= dt; if (demoWait <= 0) { newGame(true); startTurn(g); } return; }
+      if (phase === "cpu") {
+        thinkT += dt;
+        if (!thinkDone) thinkDone = Rv.thinkStep();
+        if (thinkDone && thinkT >= thinkMin) {
+          var tt = Rv.think;
+          var m = tt && tt.best >= 0 && valid.indexOf(tt.best) >= 0 ? tt.best : valid[0];
+          place(g, m);
+        }
+      }
+    },
+
+    update: function (g, dt) {
+      if (banner.t > 0) banner.t -= dt;
+      if (phase === "menu") { updateMenu(g, dt); return; }
+      if (phase === "intro") { if (banner.t <= 0.25) startTurn(g); return; }
+      if (phase === "anim") { updateAnim(g, dt); return; }
+      if (phase === "pass") { if (banner.t <= 0.25) { turn = 3 - turn; startTurn(g); } return; }
+      if (phase === "end") { endT += dt; if (endT > 1.6) finish(g); return; }
+      if (phase === "player") updatePlayer(g, dt);
+      else if (phase === "cpu") updateCpu(g, dt);
+    },
+
+    overUpdate: function (g, dt) {
+      if (banner.t > 0) banner.t -= dt;
+    },
+
+    draw: function (g, ctx) {
+      ctx.drawImage(bgImg, 0, 0);
+      drawBoard(g, ctx);
+      if (g.state !== "title") drawHud(g, ctx);
+      if (phase === "menu" && g.state === "play") drawMenu(g, ctx);
+      if (g.state === "title") drawTitle(g, ctx);
+    },
+  });
+})();
+</script>
+</body>
+</html>

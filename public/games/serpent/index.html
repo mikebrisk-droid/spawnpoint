@@ -1,0 +1,347 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover,user-scalable=no">
+<title>Serpent</title>
+</head>
+<body>
+<script src="../_shared/arcade.js"></script>
+<script>
+(function () {
+  "use strict";
+
+  var CELL = 10, COLS = 32, ROWS = 16, TOP = 20;
+  var C = {
+    a: "#0b3322", b: "#0e3c28", line: "#1f7a4d", hud: "#03140d",
+    head: "#eafff3", body: "#5dffa8", tail: "#138a4a",
+    apple: "#ff4d6d", appleDark: "#b8243f", gold: "#ffd23f", goldDark: "#b88a12",
+    text: "#b6ffd8", dim: "#2bd97c",
+  };
+
+  var board, glowSprite, goldGlow;
+  var snake, prev, dir, queue, timer, interval, apple, golden, eaten, dying, dropT, popups;
+
+  function copy(p) { return { x: p.x, y: p.y }; }
+  function hexA(hex, a) {
+    var n = parseInt(hex.slice(1), 16);
+    return "rgba(" + (n >> 16) + "," + ((n >> 8) & 255) + "," + (n & 255) + "," + a + ")";
+  }
+  function mix(a, b, t) {
+    var A = parseInt(a.slice(1), 16), B = parseInt(b.slice(1), 16);
+    var r = Math.round(((A >> 16) & 255) * (1 - t) + ((B >> 16) & 255) * t);
+    var g = Math.round(((A >> 8) & 255) * (1 - t) + ((B >> 8) & 255) * t);
+    var bl = Math.round((A & 255) * (1 - t) + (B & 255) * t);
+    return "rgb(" + r + "," + g + "," + bl + ")";
+  }
+
+  function makeGlow(color, r) {
+    var c = document.createElement("canvas");
+    c.width = c.height = r * 2;
+    var x = c.getContext("2d");
+    var gr = x.createRadialGradient(r, r, 0, r, r, r);
+    gr.addColorStop(0, hexA(color, 0.55));
+    gr.addColorStop(1, hexA(color, 0));
+    x.fillStyle = gr;
+    x.fillRect(0, 0, r * 2, r * 2);
+    return c;
+  }
+
+  function makeBoard(g) {
+    var c = document.createElement("canvas");
+    c.width = g.W;
+    c.height = g.H;
+    var x = c.getContext("2d");
+    x.fillStyle = C.hud;
+    x.fillRect(0, 0, g.W, g.H);
+    for (var r = 0; r < ROWS; r++) {
+      for (var q = 0; q < COLS; q++) {
+        x.fillStyle = (r + q) & 1 ? C.b : C.a;
+        x.fillRect(q * CELL, TOP + r * CELL, CELL, CELL);
+      }
+    }
+    x.fillStyle = C.line;
+    x.fillRect(0, TOP - 1, g.W, 1);
+    var v = x.createRadialGradient(g.W / 2, TOP + 80, 70, g.W / 2, TOP + 80, 230);
+    v.addColorStop(0, "rgba(0,0,0,0)");
+    v.addColorStop(1, "rgba(0,0,0,0.5)");
+    x.fillStyle = v;
+    x.fillRect(0, TOP, g.W, g.H - TOP);
+    return c;
+  }
+
+  function occupied(x, y) {
+    for (var i = 0; i < snake.length; i++) if (snake[i].x === x && snake[i].y === y) return true;
+    return false;
+  }
+  function spawn(g) {
+    var x, y, n = 0;
+    do {
+      x = g.randInt(0, COLS - 1);
+      y = g.randInt(0, ROWS - 1);
+      n++;
+    } while ((occupied(x, y) || (apple && apple.x === x && apple.y === y) || (golden && golden.x === x && golden.y === y)) && n < 800);
+    return { x: x, y: y, t: 0 };
+  }
+
+  function reset(g, demo) {
+    snake = [];
+    for (var i = 0; i < 5; i++) snake.push({ x: 9 - i, y: 8 });
+    prev = snake.map(function (s) { return { x: s.x - 1, y: s.y }; });
+    dir = { x: 1, y: 0 };
+    queue = [];
+    timer = 0;
+    interval = demo ? 0.09 : 0.14;
+    eaten = 0;
+    golden = null;
+    dying = 0;
+    dropT = 0;
+    popups = [];
+    apple = null;
+    apple = spawn(g);
+  }
+
+  function turn(nd) {
+    var last = queue.length ? queue[queue.length - 1] : dir;
+    if (nd.x === -last.x && nd.y === -last.y) return; // no 180s
+    if (nd.x === last.x && nd.y === last.y) return;
+    if (queue.length < 3) queue.push(nd);
+  }
+
+  // Greedy steering for the title-screen demo.
+  function aiDir(g) {
+    var h = snake[0];
+    var opts = [{ x: 1, y: 0 }, { x: -1, y: 0 }, { x: 0, y: 1 }, { x: 0, y: -1 }];
+    var best = null, bestScore = -1e9;
+    for (var i = 0; i < opts.length; i++) {
+      var d = opts[i];
+      if (d.x === -dir.x && d.y === -dir.y) continue;
+      var nx = h.x + d.x, ny = h.y + d.y;
+      if (nx < 0 || ny < 0 || nx >= COLS || ny >= ROWS) continue;
+      var bad = false;
+      for (var j = 0; j < snake.length - 1; j++) if (snake[j].x === nx && snake[j].y === ny) bad = true;
+      if (bad) continue;
+      var s = -Math.abs(nx - apple.x) - Math.abs(ny - apple.y);
+      if (d.x === dir.x && d.y === dir.y) s += 0.5;
+      s += g.rand() * 0.3;
+      if (s > bestScore) { bestScore = s; best = d; }
+    }
+    return best;
+  }
+
+  function step(g, demo) {
+    if (demo) {
+      var d = aiDir(g);
+      if (!d) { die(g, demo); return; }
+      dir = d;
+    } else if (queue.length) {
+      dir = queue.shift();
+    }
+    var head = snake[0];
+    var nx = head.x + dir.x, ny = head.y + dir.y;
+    var hitSelf = false;
+    for (var i = 0; i < snake.length - 1; i++) if (snake[i].x === nx && snake[i].y === ny) hitSelf = true;
+    if (nx < 0 || ny < 0 || nx >= COLS || ny >= ROWS || hitSelf) {
+      die(g, demo);
+      return;
+    }
+    prev = snake.map(copy);
+    snake.unshift({ x: nx, y: ny });
+    var ate = false;
+    var cx = nx * CELL + CELL / 2, cy = TOP + ny * CELL + CELL / 2;
+    if (apple && nx === apple.x && ny === apple.y) {
+      ate = true;
+      eaten++;
+      if (!demo) {
+        g.addScore(10);
+        g.tone({ freq: 620 + Math.min(eaten, 24) * 28, dur: 0.07, vol: 0.35 });
+        g.tone({ freq: 930 + Math.min(eaten, 24) * 28, dur: 0.09, vol: 0.25, delay: 0.05 });
+        popups.push({ x: cx, y: cy, text: "+10", t: 0, color: "#ffd1da" });
+      }
+      g.burst(cx, cy, { n: 16, colors: [C.apple, "#ffd1da", "#ffffff"], speed: 90, life: 0.5 });
+      apple = spawn(g);
+      if (!golden && eaten % 6 === 0) {
+        golden = spawn(g);
+        golden.t = 6.5;
+      }
+      interval = Math.max(0.055, (demo ? 0.09 : 0.14) - Math.floor(snake.length / 4) * 0.006);
+    } else if (golden && nx === golden.x && ny === golden.y) {
+      ate = true;
+      if (!demo) {
+        g.addScore(50);
+        g.sfx("power");
+        popups.push({ x: cx, y: cy, text: "+50", t: 0, color: C.gold });
+        g.flash(C.gold, 0.18, 0.25);
+      }
+      g.burst(cx, cy, { n: 28, colors: [C.gold, "#fff3b0", "#ffffff"], speed: 120, life: 0.7 });
+      golden = null;
+    }
+    if (ate) prev.push(copy(prev[prev.length - 1]));
+    else snake.pop();
+  }
+
+  function die(g, demo) {
+    if (dying) return;
+    dying = 1;
+    dropT = 0;
+    g.shake(5, 0.35);
+    if (!demo) {
+      g.flash("#ff4d6d", 0.25, 0.35);
+      g.sfx("explode");
+    }
+  }
+
+  function tickSnake(g, dt, demo) {
+    if (dying) {
+      dropT += dt;
+      while (dropT > 0.035 && snake.length) {
+        dropT -= 0.035;
+        var s = snake.pop();
+        prev.pop();
+        g.burst(s.x * CELL + 5, TOP + s.y * CELL + 5, { n: 6, colors: [C.body, C.head, C.tail], speed: 70, life: 0.45 });
+        if (!demo) g.tone({ freq: 200 + snake.length * 9, dur: 0.03, vol: 0.18 });
+      }
+      if (!snake.length) {
+        dying = 0;
+        if (demo) reset(g, true);
+        else g.gameOver({ sub: "LENGTH " + (eaten + 5) });
+      }
+      return;
+    }
+    timer += dt;
+    while (timer >= interval && !dying) {
+      timer -= interval;
+      step(g, demo);
+    }
+    if (golden) {
+      golden.t -= dt;
+      if (golden.t <= 0) golden = null;
+    }
+    for (var i = popups.length - 1; i >= 0; i--) {
+      popups[i].t += dt;
+      if (popups[i].t > 0.8) popups.splice(i, 1);
+    }
+  }
+
+  function drawFruit(ctx, f, color, dark, glow, t) {
+    var x = f.x * CELL, y = TOP + f.y * CELL;
+    var bob = Math.round(Math.sin(t * 5 + f.x) * 0.8);
+    ctx.globalCompositeOperation = "lighter";
+    ctx.drawImage(glow, x + 5 - glow.width / 2, y + 5 - glow.height / 2);
+    ctx.globalCompositeOperation = "source-over";
+    ctx.fillStyle = color;
+    ctx.fillRect(x + 2, y + 3 + bob, 6, 6);
+    ctx.fillRect(x + 1, y + 4 + bob, 8, 4);
+    ctx.fillStyle = dark;
+    ctx.fillRect(x + 6, y + 6 + bob, 2, 2);
+    ctx.fillRect(x + 3, y + 8 + bob, 4, 1);
+    ctx.fillStyle = "#ffffff";
+    ctx.fillRect(x + 3, y + 4 + bob, 1, 1);
+    ctx.fillStyle = "#6b3a1e";
+    ctx.fillRect(x + 5, y + 1 + bob, 1, 2);
+    ctx.fillStyle = "#7dff8a";
+    ctx.fillRect(x + 6, y + 1 + bob, 2, 1);
+  }
+
+  function drawSnake(ctx, g) {
+    if (!snake.length) return;
+    var a = dying ? 1 : Math.max(0, Math.min(1, timer / interval));
+    var n = snake.length;
+    var pts = [];
+    for (var i = 0; i < n; i++) {
+      var p = prev[i] || snake[i];
+      pts.push({ x: (p.x + (snake[i].x - p.x) * a) * CELL + 5, y: TOP + (p.y + (snake[i].y - p.y) * a) * CELL + 5 });
+    }
+    // Glow under the head.
+    ctx.globalCompositeOperation = "lighter";
+    ctx.drawImage(glowSprite, pts[0].x - glowSprite.width / 2, pts[0].y - glowSprite.height / 2);
+    ctx.globalCompositeOperation = "source-over";
+    for (var k = n - 1; k >= 0; k--) {
+      var t = k / Math.max(1, n - 1);
+      var col = k === 0 ? C.head : mix(C.body, C.tail, t);
+      var q = pts[k];
+      var half = k === 0 ? 4 : Math.max(2.5, 4 - t * 1.2);
+      if (k < n - 1) {
+        var r2 = pts[k + 1];
+        ctx.fillStyle = col;
+        var minx = Math.min(q.x, r2.x), maxx = Math.max(q.x, r2.x), miny = Math.min(q.y, r2.y), maxy = Math.max(q.y, r2.y);
+        if (maxx - minx >= maxy - miny) ctx.fillRect(Math.round(minx), Math.round(q.y - half), Math.round(maxx - minx), Math.round(half * 2));
+        else ctx.fillRect(Math.round(q.x - half), Math.round(miny), Math.round(half * 2), Math.round(maxy - miny));
+      }
+      ctx.fillStyle = col;
+      ctx.fillRect(Math.round(q.x - half), Math.round(q.y - half), Math.round(half * 2), Math.round(half * 2));
+      if (k > 0 && k % 2 === 0) {
+        ctx.fillStyle = "rgba(255,255,255,0.35)";
+        ctx.fillRect(Math.round(q.x - 1), Math.round(q.y - 2), 2, 1);
+      }
+    }
+    // Eyes.
+    var h = pts[0];
+    var d = dir;
+    ctx.fillStyle = "#03140d";
+    if (d.x !== 0) {
+      ctx.fillRect(Math.round(h.x + d.x * 1), Math.round(h.y - 3), 2, 2);
+      ctx.fillRect(Math.round(h.x + d.x * 1), Math.round(h.y + 1), 2, 2);
+    } else {
+      ctx.fillRect(Math.round(h.x - 3), Math.round(h.y + d.y * 1), 2, 2);
+      ctx.fillRect(Math.round(h.x + 1), Math.round(h.y + d.y * 1), 2, 2);
+    }
+    // Tongue flick.
+    if (!dying && Math.floor(g.clock * 3) % 4 === 0) {
+      ctx.fillStyle = "#ff4d6d";
+      ctx.fillRect(Math.round(h.x + d.x * 5 - (d.y ? 0 : 0)), Math.round(h.y + d.y * 5), d.x ? 3 : 1, d.y ? 3 : 1);
+    }
+  }
+
+  Arcade.run({
+    id: "serpent",
+    title: "Serpent",
+    tagline: "Eat. Grow. Don't bite yourself.",
+    accent: "#4dff9a",
+    width: 320,
+    height: 180,
+    bg: "#03140d",
+    touch: "swipe",
+    controls: [["ARROWS", "STEER"], ["P", "PAUSE"], ["ESC", "EXIT"]],
+
+    init: function (g) {
+      board = makeBoard(g);
+      glowSprite = makeGlow("#4dff9a", 22);
+      goldGlow = makeGlow(C.gold, 18);
+      g.appleGlow = makeGlow(C.apple, 16);
+      reset(g, true);
+    },
+    start: function (g) {
+      reset(g, false);
+    },
+    attract: function (g, dt) {
+      tickSnake(g, dt, true);
+    },
+    update: function (g, dt) {
+      var inp = g.input;
+      if (inp.pressed("up")) turn({ x: 0, y: -1 });
+      if (inp.pressed("down")) turn({ x: 0, y: 1 });
+      if (inp.pressed("left")) turn({ x: -1, y: 0 });
+      if (inp.pressed("right")) turn({ x: 1, y: 0 });
+      tickSnake(g, dt, false);
+    },
+    draw: function (g, ctx) {
+      ctx.drawImage(board, 0, 0);
+      if (apple) drawFruit(ctx, apple, C.apple, C.appleDark, g.appleGlow, g.clock);
+      if (golden && (golden.t > 2 || Math.floor(g.clock * 8) % 2 === 0)) drawFruit(ctx, golden, C.gold, C.goldDark, goldGlow, g.clock);
+      if (g.state !== "over") drawSnake(ctx, g);
+      for (var i = 0; i < popups.length; i++) {
+        var p = popups[i];
+        g.text(p.text, p.x, p.y - 10 - p.t * 18, { align: "center", color: p.color, alpha: 1 - p.t / 0.8, shadow: "#03140d" });
+      }
+      // HUD
+      g.text("SCORE " + String(g.score).padStart(4, "0"), 6, 7, { color: C.text });
+      g.text("BEST " + String(Math.max(g.best, g.score)).padStart(4, "0"), g.W - 6, 7, { color: C.dim, align: "right" });
+      var len = snake ? snake.length : 0;
+      g.text("LEN " + len, g.W / 2, 7, { color: "#5f9c7e", align: "center" });
+    },
+  });
+})();
+</script>
+</body>
+</html>

@@ -1,0 +1,629 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover,user-scalable=no">
+<title>Neon Paddle</title>
+</head>
+<body>
+<script src="../_shared/arcade.js"></script>
+<script>
+(function () {
+  "use strict";
+
+  // ------------------------------------------------------------ constants
+  var W = 320, H = 180;
+  var TOP = 17, BOT = 176;            // inner court bounds (ball travels between)
+  var PADW = 4, PADH = 28;            // paddle size
+  var LX = 12, RX = W - 12 - PADW;    // paddle left edges
+  var B = 4;                          // ball size
+  var WIN = 7;
+  var MAXS = 470;
+  var MID = (TOP + BOT) / 2;
+
+  var C = {
+    night: "#040b1e", court: "#0d1d4a", line: "#1f3f8a",
+    cyan: "#4fe3ff", mag: "#ff4fd8", white: "#f5f7ff",
+    hud: "#bfe9ff", dim: "#3d64b8", faint: "#2a4a94",
+  };
+
+  // 7-segment digit map: a top, b upper-right, c lower-right, d bottom, e lower-left, f upper-left, g middle
+  var SEGS = ["abcdef", "bc", "abged", "abgcd", "fgbc", "afgcd", "afgedc", "abc", "abcdefg", "abcdfg"];
+
+  // ------------------------------------------------------------ helpers
+  function clamp(v, a, b) { return v < a ? a : v > b ? b : v; }
+  function hexA(hex, a) {
+    var n = parseInt(hex.slice(1), 16);
+    return "rgba(" + (n >> 16) + "," + ((n >> 8) & 255) + "," + (n & 255) + "," + a + ")";
+  }
+  function canvas(w, h) {
+    var c = document.createElement("canvas");
+    c.width = w;
+    c.height = h;
+    return c;
+  }
+  function makeGlow(color, r, a) {
+    var c = canvas(r * 2, r * 2);
+    var x = c.getContext("2d");
+    var gr = x.createRadialGradient(r, r, 0, r, r, r);
+    gr.addColorStop(0, hexA(color, a));
+    gr.addColorStop(0.45, hexA(color, a * 0.35));
+    gr.addColorStop(1, hexA(color, 0));
+    x.fillStyle = gr;
+    x.fillRect(0, 0, r * 2, r * 2);
+    return c;
+  }
+  // Soft capsule glow around a vertical segment (for paddles).
+  function makeCapsuleGlow(color, len, r, a) {
+    var w = r * 2, h = len + r * 2;
+    var c = canvas(w, h);
+    var x = c.getContext("2d");
+    var img = x.createImageData(w, h);
+    var n = parseInt(color.slice(1), 16);
+    var cr = n >> 16, cg = (n >> 8) & 255, cb = n & 255;
+    for (var yy = 0; yy < h; yy++) {
+      for (var xx = 0; xx < w; xx++) {
+        var dx = xx + 0.5 - r;
+        var sy = clamp(yy + 0.5, r, r + len);
+        var dy = yy + 0.5 - sy;
+        var d = Math.sqrt(dx * dx + dy * dy) / r;
+        if (d >= 1) continue;
+        var k = (1 - d) * (1 - d);
+        var i = (yy * w + xx) * 4;
+        img.data[i] = cr;
+        img.data[i + 1] = cg;
+        img.data[i + 2] = cb;
+        img.data[i + 3] = Math.round(255 * a * k);
+      }
+    }
+    x.putImageData(img, 0, 0);
+    return c;
+  }
+
+  function makeCourt() {
+    var c = canvas(W, H);
+    var x = c.getContext("2d");
+    x.fillStyle = C.night;
+    x.fillRect(0, 0, W, H);
+    var gr = x.createLinearGradient(0, TOP, 0, BOT);
+    gr.addColorStop(0, "#0c1d4f");
+    gr.addColorStop(0.5, "#0d1d4a");
+    gr.addColorStop(1, "#08163c");
+    x.fillStyle = gr;
+    x.fillRect(0, TOP, W, BOT - TOP);
+    // Goal-side tints.
+    var lg = x.createLinearGradient(0, 0, 70, 0);
+    lg.addColorStop(0, "rgba(79,227,255,0.10)");
+    lg.addColorStop(1, "rgba(79,227,255,0)");
+    x.fillStyle = lg;
+    x.fillRect(0, TOP, 70, BOT - TOP);
+    var rg = x.createLinearGradient(W, 0, W - 70, 0);
+    rg.addColorStop(0, "rgba(255,79,216,0.10)");
+    rg.addColorStop(1, "rgba(255,79,216,0)");
+    x.fillStyle = rg;
+    x.fillRect(W - 70, TOP, 70, BOT - TOP);
+    // Faint grid.
+    x.fillStyle = "rgba(95,140,255,0.07)";
+    for (var gx = 0; gx <= W; gx += 16) x.fillRect(gx, TOP, 1, BOT - TOP);
+    for (var gy = TOP + 7; gy < BOT; gy += 16) x.fillRect(0, gy, W, 1);
+    // Centre circle (pixel ring).
+    x.fillStyle = "rgba(79,120,230,0.35)";
+    for (var i = 0; i < 160; i++) {
+      var a = (i / 160) * Math.PI * 2;
+      x.fillRect(Math.round(W / 2 + Math.cos(a) * 22), Math.round(MID + Math.sin(a) * 22), 1, 1);
+    }
+    // Dashed centre line.
+    x.fillStyle = C.line;
+    for (var y = TOP + 3; y < BOT - 2; y += 8) x.fillRect(W / 2 - 1, y, 2, 4);
+    // Walls.
+    x.fillStyle = C.line;
+    x.fillRect(0, TOP - 3, W, 3);
+    x.fillRect(0, BOT, W, 3);
+    x.fillStyle = "rgba(79,227,255,0.55)";
+    x.fillRect(0, TOP - 1, W, 1);
+    x.fillRect(0, BOT, W, 1);
+    x.fillStyle = "rgba(245,247,255,0.25)";
+    x.fillRect(0, TOP - 3, W, 1);
+    x.fillRect(0, BOT + 2, W, 1);
+    // Vignette.
+    var v = x.createRadialGradient(W / 2, MID, 60, W / 2, MID, 220);
+    v.addColorStop(0, "rgba(0,0,0,0)");
+    v.addColorStop(1, "rgba(0,0,10,0.45)");
+    x.fillStyle = v;
+    x.fillRect(0, 0, W, H);
+    // HUD strip.
+    x.fillStyle = "rgba(4,11,30,0.85)";
+    x.fillRect(0, 0, W, TOP - 3);
+    return c;
+  }
+
+  // ------------------------------------------------------------ state
+  var court, glowWhite, glowCyan, glowMag, digitGlowC, digitGlowM, capC, capM;
+  var L, R, ball, phase, phaseT, rally, serveDir, demo, hitstop, popups, rings, wallFx, ctrl, matchEnd, bestRally;
+
+  function newPaddle(x, color) {
+    return { x: x, y: MID - PADH / 2, vy: 0, flash: 0, recoil: 0, score: 0, color: color, err: 0, aim: 0, pop: 0, react: 0 };
+  }
+
+  function reset(g, isDemo) {
+    demo = isDemo;
+    L = newPaddle(LX, C.cyan);
+    R = newPaddle(RX, C.mag);
+    ball = { x: W / 2 - B / 2, y: MID - B / 2, vx: 0, vy: 0, speed: 0, last: 0, trail: [] };
+    popups = [];
+    rings = [];
+    wallFx = [];
+    hitstop = 0;
+    matchEnd = 0;
+    bestRally = 0;
+    ctrl = "keys";
+    serveDir = -1;
+    startServe(isDemo ? 0.6 : 1.3);
+  }
+
+  function startServe(delay) {
+    phase = "serve";
+    phaseT = delay;
+    ball.x = W / 2 - B / 2;
+    ball.y = MID - B / 2;
+    ball.vx = ball.vy = 0;
+    ball.trail.length = 0;
+    ball.last = 0;
+    rally = 0;
+  }
+
+  function skill() {
+    if (demo) return 0.8;
+    var played = L.score + R.score;
+    var lead = L.score - R.score;
+    return clamp(0.45 + played * 0.025 + lead * 0.1, 0.25, 1);
+  }
+
+  // Receiver picks its (imperfect) plan for the incoming ball: a reaction
+  // delay, a prediction error that grows with speed and wall bounces, and an
+  // aim point on the paddle (edge hits = sharp returns away from the opponent).
+  function plan(g, p, sk) {
+    var spd = clamp((ball.speed - 150) / 280, 0, 1);
+    p.react = 0.22 - 0.15 * sk + g.rand(0, 0.06);
+    p.err = g.rand(-1, 1) * ((1 - sk) * 16 + 3 + spd * 10);
+    var other = p === L ? R : L;
+    var sign = other.y + PADH / 2 < MID ? 1 : -1; // aim away from the opponent
+    p.aim = sign * g.rand(0.25, 0.95) * (0.45 + 0.55 * sk);
+  }
+
+  function launch(g) {
+    var played = L.score + R.score;
+    ball.speed = 150 + Math.min(played, 12) * 5;
+    var ang = g.rand(-0.5, 0.5);
+    ball.vx = Math.cos(ang) * ball.speed * serveDir;
+    ball.vy = Math.sin(ang) * ball.speed;
+    phase = "live";
+    var recv = serveDir > 0 ? R : L;
+    plan(g, recv, recv === R ? skill() : 0.8);
+    if (!demo) g.tone({ freq: 880, dur: 0.05, vol: 0.25 });
+  }
+
+  function fold(y) {
+    var lo = TOP, span = BOT - B - TOP;
+    var v = (y - lo) % (2 * span);
+    if (v < 0) v += 2 * span;
+    if (v > span) v = 2 * span - v;
+    return lo + v;
+  }
+
+  function ai(g, p, isRight, sk, dt) {
+    var target, maxV;
+    var toward = phase === "live" && (isRight ? ball.vx > 0 : ball.vx < 0);
+    if (toward && p.react > 0) p.react -= dt;
+    if (toward && p.react <= 0) {
+      var face = isRight ? RX - B : LX + PADW;
+      var dist = isRight ? face - ball.x : ball.x - face;
+      var t = Math.max(0, dist / Math.abs(ball.vx));
+      var raw = ball.y + ball.vy * t;
+      var bounces = Math.floor(Math.abs(raw - TOP) / (BOT - B - TOP));
+      var py = fold(raw);
+      target = py + B / 2 - PADH / 2 - p.aim * (PADH / 2) + p.err * (1 + bounces * 0.4);
+      maxV = 120 + 170 * sk;
+    } else {
+      target = MID - PADH / 2 + Math.sin(g.clock * 1.4 + (isRight ? 0 : 2)) * 8;
+      if (toward) target = p.y; // still reading the shot
+      maxV = 80;
+    }
+    target = clamp(target, TOP, BOT - PADH);
+    var want = clamp((target - p.y) * 10, -maxV, maxV);
+    p.vy = g.approach(p.vy, want, 2400 * dt);
+    p.y += p.vy * dt;
+    if (p.y < TOP) { p.y = TOP; p.vy = 0; }
+    if (p.y > BOT - PADH) { p.y = BOT - PADH; p.vy = 0; }
+  }
+
+  function playerControl(g, p, dt) {
+    var inp = g.input, ptr = g.pointer;
+    var ky = inp.y;
+    if (Math.abs(ky) > 0.15) ctrl = "keys";
+    else if ((ptr.type === "mouse" && ptr.moved && ptr.inside) || (ptr.type !== "mouse" && ptr.down)) ctrl = "ptr";
+    var prevY = p.y;
+    if (ctrl === "ptr") {
+      var target = clamp(ptr.y - PADH / 2, TOP, BOT - PADH);
+      p.y = g.approach(p.y, target, 760 * dt);
+      p.vy = (p.y - prevY) / dt;
+    } else {
+      var tv = clamp(ky, -1, 1) * 285;
+      p.vy = g.approach(p.vy, tv, 3400 * dt);
+      p.y += p.vy * dt;
+    }
+    if (p.y < TOP) { p.y = TOP; p.vy = 0; }
+    if (p.y > BOT - PADH) { p.y = BOT - PADH; p.vy = 0; }
+  }
+
+  function hitsY(p) {
+    return ball.y + B > p.y - 1 && ball.y < p.y + PADH + 1;
+  }
+
+  function paddleHit(g, p, dir) {
+    var center = p.y + PADH / 2;
+    var off = clamp((ball.y + B / 2 - center) / (PADH / 2 + 1), -1, 1);
+    var edge = Math.abs(off) > 0.72;
+    rally++;
+    bestRally = Math.max(bestRally, rally);
+    ball.speed = Math.min(MAXS, ball.speed * 1.06 + 6 + (edge ? 18 : 0));
+    var ang = off * (edge ? 1.12 : 0.85);
+    var vx = Math.cos(ang) * ball.speed * dir;
+    var vy = Math.sin(ang) * ball.speed + p.vy * 0.16;
+    var len = Math.hypot(vx, vy) || 1;
+    vx = (vx / len) * ball.speed;
+    vy = (vy / len) * ball.speed;
+    var minX = ball.speed * 0.5;
+    if (Math.abs(vx) < minX) {
+      vx = dir * minX;
+      vy = (vy < 0 ? -1 : 1) * Math.sqrt(ball.speed * ball.speed - minX * minX);
+    }
+    ball.vx = vx;
+    ball.vy = vy;
+    ball.x = dir > 0 ? p.x + PADW : p.x - B;
+    ball.last = dir > 0 ? 1 : 2;
+    p.flash = 1;
+    p.recoil = 3;
+    var hx = dir > 0 ? p.x + PADW : p.x;
+    var hy = ball.y + B / 2;
+    g.burst(hx, hy, { n: edge ? 22 : 11, colors: [p.color, C.white, p.color], speed: 70 + ball.speed * 0.3, life: 0.4, angle: dir > 0 ? 0 : Math.PI, spread: 1.7 });
+    if (rings.length < 8) rings.push({ x: hx, y: hy, t: 0, color: p.color });
+    if (ball.speed > 300 || edge) {
+      g.shake(edge ? 2 : 1.5, 0.12);
+      hitstop = edge ? 0.05 : 0.03;
+    }
+    if (!demo) {
+      var f = 330 * Math.pow(1.06, Math.min(rally, 14));
+      g.tone({ freq: f, dur: 0.07, vol: 0.35, type: "square" });
+      g.tone({ freq: f * 2, dur: 0.05, vol: 0.12, type: "triangle", delay: 0.015 });
+      if (edge) g.noise({ dur: 0.08, vol: 0.25, filter: 5000, to: 900 });
+      if (edge && popups.length < 8) popups.push({ x: hx + dir * 16, y: hy - 8, text: "EDGE!", t: 0, color: p.color });
+      if (rally % 10 === 0) {
+        if (popups.length < 8) popups.push({ x: W / 2, y: MID - 14, text: "RALLY " + rally + "!", t: 0, color: C.white });
+        g.sfx("power");
+      }
+    }
+    var recv = dir > 0 ? R : L;
+    plan(g, recv, recv === R ? skill() : 0.8);
+  }
+
+  function wallHit(g, y) {
+    var wx = ball.x + B / 2;
+    if (wallFx.length < 6) wallFx.push({ x: wx, y: y, t: 0 });
+    g.burst(wx, y === TOP ? TOP : BOT, { n: 5, colors: [C.cyan, C.white], speed: 50, life: 0.25, angle: y === TOP ? Math.PI / 2 : -Math.PI / 2, spread: 2.2 });
+    if (!demo) g.tone({ freq: 240, dur: 0.045, vol: 0.28, type: "triangle" });
+  }
+
+  function scorePoint(g, who) {
+    phase = "point";
+    phaseT = 1.0;
+    who.score++;
+    who.pop = 1;
+    var isLeft = who === L;
+    var ex = isLeft ? W - 1 : 1;
+    var ey = clamp(ball.y, TOP + 4, BOT - 4);
+    g.burst(ex, ey, { n: 46, colors: [who.color, C.white, isLeft ? C.mag : C.cyan], speed: 170, life: 0.8, angle: isLeft ? Math.PI : 0, spread: 2.6 });
+    g.shake(5, 0.32);
+    g.flash(who.color, 0.3, 0.22);
+    hitstop = 0.08;
+    if (!demo) {
+      if (isLeft) {
+        var pts = 100 + 10 * Math.min(rally, 30);
+        g.addScore(pts);
+        if (popups.length < 8) popups.push({ x: W - 44, y: ey - 4, text: "+" + pts, t: 0, color: C.cyan });
+        [523, 659, 784, 1047].forEach(function (fq, i) { g.tone({ freq: fq, dur: 0.09, vol: 0.3, delay: i * 0.05 }); });
+      } else {
+        g.noise({ dur: 0.3, vol: 0.35, filter: 1400, to: 200 });
+        [392, 330, 262].forEach(function (fq, i) { g.tone({ freq: fq, dur: 0.12, vol: 0.28, type: "triangle", delay: i * 0.07 }); });
+      }
+    }
+    serveDir = isLeft ? 1 : -1; // serve toward whoever conceded
+    ball.vx = ball.vy = 0;
+    ball.trail.length = 0;
+    if (L.score >= WIN || R.score >= WIN) {
+      matchEnd = 1;
+      phaseT = 1.5;
+    }
+  }
+
+  function afterPoint(g) {
+    if (matchEnd) {
+      if (demo) {
+        L.score = R.score = 0;
+        matchEnd = 0;
+        startServe(1.2);
+        return;
+      }
+      var win = L.score > R.score;
+      if (win) g.addScore(1000 + 300 * (WIN - R.score));
+      g.gameOver({ win: win, message: win ? "YOU WIN!" : "CPU WINS", sub: L.score + " - " + R.score + "   LONGEST RALLY " + bestRally });
+      return;
+    }
+    startServe(0.85);
+  }
+
+  function moveBall(g, dt) {
+    var n = Math.max(1, Math.ceil((ball.speed * dt) / 2));
+    var sdt = dt / n;
+    for (var i = 0; i < n && phase === "live"; i++) {
+      ball.x += ball.vx * sdt;
+      ball.y += ball.vy * sdt;
+      if (ball.y < TOP) {
+        ball.y = 2 * TOP - ball.y;
+        ball.vy = Math.abs(ball.vy);
+        wallHit(g, TOP);
+      } else if (ball.y + B > BOT) {
+        ball.y = 2 * (BOT - B) - ball.y;
+        ball.vy = -Math.abs(ball.vy);
+        wallHit(g, BOT);
+      }
+      if (ball.vx < 0 && ball.x <= LX + PADW && ball.x >= LX - B + 1 && hitsY(L)) paddleHit(g, L, 1);
+      else if (ball.vx > 0 && ball.x + B >= RX && ball.x + B <= RX + PADW + B - 1 && hitsY(R)) paddleHit(g, R, -1);
+      if (ball.x < -B - 4) scorePoint(g, R);
+      else if (ball.x > W + 4) scorePoint(g, L);
+    }
+    if (phase === "live") {
+      ball.trail.push(ball.x, ball.y);
+      if (ball.trail.length > 20) ball.trail.splice(0, 2);
+    }
+  }
+
+  function effects(dt) {
+    var i;
+    L.flash = Math.max(0, L.flash - dt * 6);
+    R.flash = Math.max(0, R.flash - dt * 6);
+    L.recoil = Math.max(0, L.recoil - dt * 30);
+    R.recoil = Math.max(0, R.recoil - dt * 30);
+    L.pop = Math.max(0, L.pop - dt * 1.6);
+    R.pop = Math.max(0, R.pop - dt * 1.6);
+    for (i = popups.length - 1; i >= 0; i--) {
+      popups[i].t += dt;
+      if (popups[i].t > 0.9) popups.splice(i, 1);
+    }
+    for (i = rings.length - 1; i >= 0; i--) {
+      rings[i].t += dt;
+      if (rings[i].t > 0.35) rings.splice(i, 1);
+    }
+    for (i = wallFx.length - 1; i >= 0; i--) {
+      wallFx[i].t += dt;
+      if (wallFx[i].t > 0.4) wallFx.splice(i, 1);
+    }
+  }
+
+  function step(g, dt) {
+    effects(dt);
+    if (hitstop > 0) {
+      hitstop -= dt;
+      return;
+    }
+    if (demo) ai(g, L, false, 0.8, dt);
+    else playerControl(g, L, dt);
+    ai(g, R, true, skill(), dt);
+    if (phase === "serve") {
+      phaseT -= dt;
+      if (phaseT <= 0) launch(g);
+    } else if (phase === "live") {
+      moveBall(g, dt);
+    } else if (phase === "point") {
+      phaseT -= dt;
+      if (phaseT <= 0) afterPoint(g);
+    }
+  }
+
+  // ------------------------------------------------------------ drawing
+  function drawDigit(ctx, n, x, y, color, glowImg, pop) {
+    var w = 18, h = 31, t = 4;
+    var mid = y + (h - t) / 2;
+    var lit = SEGS[n % 10];
+    var rects = {
+      a: [x + t, y, w - 2 * t, t],
+      b: [x + w - t, y + t, t, mid - y - t],
+      c: [x + w - t, mid + t, t, y + h - t - mid - t],
+      d: [x + t, y + h - t, w - 2 * t, t],
+      e: [x, mid + t, t, y + h - t - mid - t],
+      f: [x, y + t, t, mid - y - t],
+      g: [x + t, mid, w - 2 * t, t],
+    };
+    ctx.globalCompositeOperation = "lighter";
+    ctx.globalAlpha = 0.35 + pop * 0.6;
+    ctx.drawImage(glowImg, x + w / 2 - glowImg.width / 2, y + h / 2 - glowImg.height / 2);
+    ctx.globalAlpha = 1;
+    ctx.globalCompositeOperation = "source-over";
+    for (var k in rects) {
+      var r = rects[k];
+      var on = lit.indexOf(k) >= 0;
+      ctx.fillStyle = on ? (pop > 0.5 ? C.white : color) : "rgba(79,120,230,0.08)";
+      if (on && pop <= 0.5) ctx.globalAlpha = 0.8;
+      ctx.fillRect(Math.round(r[0]), Math.round(r[1]), r[2], Math.round(r[3]));
+      ctx.globalAlpha = 1;
+    }
+  }
+
+  function drawPaddle(ctx, p, dir, capGlow, g) {
+    var x = Math.round(p.x - dir * p.recoil);
+    var y = Math.round(p.y);
+    ctx.globalCompositeOperation = "lighter";
+    ctx.globalAlpha = 0.75 + p.flash * 0.25;
+    ctx.drawImage(capGlow, x + PADW / 2 - capGlow.width / 2, y + PADH / 2 - capGlow.height / 2);
+    ctx.globalAlpha = 1;
+    ctx.globalCompositeOperation = "source-over";
+    ctx.fillStyle = p.color;
+    ctx.fillRect(x, y + 1, PADW, PADH - 2);
+    ctx.fillRect(x + 1, y, PADW - 2, PADH);
+    ctx.fillStyle = C.white;
+    ctx.fillRect(x + 1, y + 2, PADW - 2, PADH - 4);
+    ctx.fillStyle = hexA(p.color, 0.55);
+    ctx.fillRect(x + 1, y + PADH / 2 - 1, PADW - 2, 2);
+    if (p.flash > 0) {
+      ctx.globalAlpha = p.flash;
+      ctx.fillStyle = "#ffffff";
+      ctx.fillRect(x - 1, y - 1, PADW + 2, PADH + 2);
+      ctx.globalAlpha = 1;
+    }
+  }
+
+  function drawRing(ctx, cx, cy, r, color, a) {
+    ctx.fillStyle = color;
+    ctx.globalAlpha = a;
+    var n = Math.max(12, Math.ceil(r * 6));
+    for (var i = 0; i < n; i++) {
+      var an = (i / n) * Math.PI * 2;
+      ctx.fillRect(Math.round(cx + Math.cos(an) * r), Math.round(cy + Math.sin(an) * r), 1, 1);
+    }
+    ctx.globalAlpha = 1;
+  }
+
+  function pad(n, d) {
+    var s = String(Math.max(0, Math.floor(n)));
+    while (s.length < d) s = "0" + s;
+    return s;
+  }
+
+  Arcade.run({
+    id: "neon-paddle",
+    title: "Neon Paddle",
+    tagline: "The original duel, rewired.",
+    accent: "#4fe3ff",
+    width: W,
+    height: H,
+    bg: "#040b1e",
+    touch: "pointer",
+    controls: [["↑↓ / W S", "MOVE"], ["MOUSE / TOUCH", "DRAG"], ["FIRST TO 7", "WINS"]],
+
+    init: function (g) {
+      court = makeCourt();
+      glowWhite = makeGlow("#dff6ff", 14, 0.55);
+      glowCyan = makeGlow(C.cyan, 14, 0.6);
+      glowMag = makeGlow(C.mag, 14, 0.6);
+      digitGlowC = makeGlow(C.cyan, 26, 0.35);
+      digitGlowM = makeGlow(C.mag, 26, 0.35);
+      capC = makeCapsuleGlow(C.cyan, PADH, 11, 0.5);
+      capM = makeCapsuleGlow(C.mag, PADH, 11, 0.5);
+      reset(g, true);
+    },
+    start: function (g) {
+      reset(g, false);
+    },
+    attract: function (g, dt) {
+      step(g, dt);
+    },
+    update: function (g, dt) {
+      step(g, dt);
+    },
+    overUpdate: function (g, dt) {
+      effects(dt);
+    },
+    draw: function (g, ctx) {
+      var i;
+      ctx.fillStyle = C.night;
+      ctx.fillRect(-16, -16, W + 32, H + 32);
+      ctx.drawImage(court, 0, 0);
+
+      // Wall impact flashes.
+      for (i = 0; i < wallFx.length; i++) {
+        var wf = wallFx[i];
+        var k = 1 - wf.t / 0.4;
+        var half = 6 + wf.t * 70;
+        ctx.globalAlpha = k * 0.9;
+        ctx.fillStyle = C.cyan;
+        ctx.fillRect(Math.round(wf.x - half), wf.y === TOP ? TOP - 2 : BOT, Math.round(half * 2), 2);
+        ctx.fillStyle = "#ffffff";
+        ctx.fillRect(Math.round(wf.x - half * 0.3), wf.y === TOP ? TOP - 2 : BOT, Math.round(half * 0.6), 1);
+      }
+      ctx.globalAlpha = 1;
+
+      // Big segmented scores.
+      drawDigit(ctx, L.score, W / 2 - 34, TOP + 7, C.cyan, digitGlowC, L.pop);
+      drawDigit(ctx, R.score, W / 2 + 16, TOP + 7, C.mag, digitGlowM, R.pop);
+
+      // Rally counter.
+      if (rally >= 2 && phase === "live") {
+        g.text("RALLY " + rally, W / 2, BOT - 12, { align: "center", color: rally >= 10 ? C.hud : C.dim });
+      }
+
+      // Hit rings.
+      for (i = 0; i < rings.length; i++) {
+        var rg = rings[i];
+        drawRing(ctx, rg.x, rg.y, 3 + rg.t * 60, rg.color, 1 - rg.t / 0.35);
+      }
+
+      // Ball.
+      if (phase === "live" || (phase === "serve" && g.state !== "over")) {
+        var col = ball.last === 1 ? C.cyan : ball.last === 2 ? C.mag : C.white;
+        var tr = ball.trail;
+        var hot = ball.speed > 300;
+        for (i = 0; i < tr.length; i += 2) {
+          var f = (i + 2) / (tr.length + 2);
+          ctx.globalAlpha = f * (hot ? 0.75 : 0.55);
+          ctx.fillStyle = hot && i > tr.length - 6 ? "#ffffff" : col;
+          var s = Math.max(1, Math.round(B * f));
+          ctx.fillRect(Math.round(tr[i] + (B - s) / 2), Math.round(tr[i + 1] + (B - s) / 2), s, s);
+        }
+        ctx.globalAlpha = 1;
+        var visible = phase === "live" || Math.floor(phaseT * 8) % 2 === 0;
+        if (visible) {
+          var bx = Math.round(ball.x), by = Math.round(ball.y);
+          var gl = ball.last === 1 ? glowCyan : ball.last === 2 ? glowMag : glowWhite;
+          ctx.globalCompositeOperation = "lighter";
+          ctx.drawImage(gl, bx + B / 2 - gl.width / 2, by + B / 2 - gl.height / 2);
+          ctx.globalCompositeOperation = "source-over";
+          ctx.fillStyle = C.white;
+          ctx.fillRect(bx + 1, by, B - 2, B);
+          ctx.fillRect(bx, by + 1, B, B - 2);
+        }
+        if (phase === "serve" && g.state === "play") {
+          // Serve direction chevrons.
+          var cxs = W / 2 + serveDir * 12;
+          ctx.fillStyle = serveDir > 0 ? C.mag : C.cyan;
+          for (var c2 = 0; c2 < 3; c2++) {
+            if (Math.floor(g.clock * 6) % 3 !== c2) ctx.globalAlpha = 0.35;
+            var ox = cxs + serveDir * c2 * 5;
+            for (var r2 = -2; r2 <= 2; r2++) ctx.fillRect(Math.round(ox - serveDir * Math.abs(r2)), Math.round(MID + r2), 1, 1);
+            ctx.globalAlpha = 1;
+          }
+        }
+      }
+
+      // Paddles.
+      drawPaddle(ctx, L, 1, capC, g);
+      drawPaddle(ctx, R, -1, capM, g);
+
+      // Popups.
+      for (i = 0; i < popups.length; i++) {
+        var p = popups[i];
+        g.text(p.text, p.x, p.y - p.t * 16, { align: "center", color: p.color, alpha: Math.min(1, 2.2 - p.t * 2.4), shadow: C.night });
+      }
+
+      // HUD.
+      g.text("SCORE " + pad(g.score, 5), 4, 4, { color: C.hud });
+      g.text("BEST " + pad(Math.max(g.best, g.score), 5), W - 4, 4, { color: C.dim, align: "right" });
+      g.text(demo ? "DEMO" : "YOU", W / 2 - 27, 4, { color: C.cyan, align: "center" });
+      g.text("CPU", W / 2 + 27, 4, { color: C.mag, align: "center" });
+      ctx.fillStyle = C.faint;
+      ctx.fillRect(W / 2 - 1, 5, 2, 5);
+    },
+  });
+})();
+</script>
+</body>
+</html>

@@ -1,0 +1,659 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover,user-scalable=no">
+<title>Cave Copter</title>
+</head>
+<body>
+<script src="../_shared/arcade.js"></script>
+<script>
+(function () {
+  "use strict";
+
+  var W = 320, H = 180, COL = 2, RING = 512, COPTER_X = 84;
+  var THRUST = -600, GRAV = 430, VMIN = -165, VMAX = 210;
+  var C = {
+    ink: "#120a06", dark: "#3a2214", rock: "#6a3c20", rust: "#e08a4e", gold: "#ffd23f", ice: "#7fd4ff", red: "#ff5d5d",
+  };
+
+  function canvas(w, h) { var c = document.createElement("canvas"); c.width = w; c.height = h; return c; }
+  function clamp(v, a, b) { return v < a ? a : v > b ? b : v; }
+  function hexA(h, a) {
+    var n = parseInt(h.slice(1), 16);
+    return "rgba(" + (n >> 16) + "," + ((n >> 8) & 255) + "," + (n & 255) + "," + a + ")";
+  }
+  var glowCache = {};
+  function glow(ctx, x, y, color, r, a) {
+    var k = color + r;
+    var s = glowCache[k];
+    if (!s) {
+      s = canvas(r * 2, r * 2);
+      var gx = s.getContext("2d"), gr = gx.createRadialGradient(r, r, 0, r, r, r);
+      gr.addColorStop(0, hexA(color, 0.8));
+      gr.addColorStop(0.35, hexA(color, 0.25));
+      gr.addColorStop(1, hexA(color, 0));
+      gx.fillStyle = gr;
+      gx.fillRect(0, 0, r * 2, r * 2);
+      glowCache[k] = s;
+    }
+    ctx.globalAlpha = a;
+    ctx.drawImage(s, Math.round(x - r), Math.round(y - r));
+    ctx.globalAlpha = 1;
+  }
+
+  // ------------------------------------------------------------------ copter art
+  var CP = { k: "#120a06", b: "#e08a4e", h: "#ffd23f", s: "#a8582a", w: "#7fd4ff", W: "#ffffff", t: "#ff5d5d", d: "#3a2214", g: "#8a6a5a" };
+  function inE(u, v, cx, cy, rx, ry) { var a = (u - cx) / rx, b = (v - cy) / ry; return a * a + b * b <= 1; }
+  function copterColor(u, v) {
+    if (inE(u, v, 4.6, -1.2, 2.8, 2.1) && u > 2.4) return u > 5.6 && v < -1.6 ? "W" : "w";
+    if (inE(u, v, 1.5, 0, 6.6, 4.2)) return v < -2.2 ? "h" : v > 2.2 ? "s" : "b";
+    if (u >= -12 && u <= -4 && v >= -1.3 && v <= 0.9) return v < -0.5 ? "h" : "b";
+    if (u >= -13 && u <= -10 && v >= -4.5 + (u + 13) * 0.6 && v <= -0.6) return "t";
+    if (Math.abs(v - 5.6) <= 0.55 && u >= -4.5 && u <= 6.5) return "d";
+    if ((Math.abs(u + 2) <= 0.5 || Math.abs(u - 3.5) <= 0.5) && v >= 3.8 && v <= 5.6) return "d";
+    if (Math.abs(u - 1.2) <= 0.6 && v >= -5.6 && v <= -3.9) return "d";
+    return null;
+  }
+  var copterFrames = [];
+  function buildCopter() {
+    for (var a = 0; a < 7; a++) {
+      var S = 32, c = canvas(S, S), x = c.getContext("2d");
+      var ang = (a - 3) * 7 * Math.PI / 180, cs = Math.cos(-ang), sn = Math.sin(-ang);
+      var grid = [];
+      for (var py = 0; py < S; py++) {
+        grid.push([]);
+        for (var px = 0; px < S; px++) {
+          var dx = px + 0.5 - S / 2, dy = py + 0.5 - S / 2;
+          grid[py].push(copterColor(dx * cs - dy * sn, dx * sn + dy * cs));
+        }
+      }
+      for (py = 0; py < S; py++) for (px = 0; px < S; px++) {
+        var ch = grid[py][px];
+        if (!ch) {
+          var near = (px > 0 && grid[py][px - 1]) || (px < S - 1 && grid[py][px + 1]) || (py > 0 && grid[py - 1][px]) || (py < S - 1 && grid[py + 1][px]);
+          if (!near) continue;
+          ch = "k";
+        }
+        x.fillStyle = CP[ch];
+        x.fillRect(px, py, 1, 1);
+      }
+      copterFrames.push({ img: c, ang: ang });
+    }
+  }
+
+  // ------------------------------------------------------------------ cave textures
+  var rockTex, backTex, midTex, puffs = [];
+  function buildTextures() {
+    rockTex = canvas(64, 64);
+    var x = rockTex.getContext("2d");
+    x.fillStyle = "#5a321a";
+    x.fillRect(0, 0, 64, 64);
+    for (var i = 0; i < 260; i++) {
+      var px = (i * 37) % 64, py = (i * 53 + (i >> 3) * 7) % 64;
+      x.fillStyle = ["#6a3c20", "#4a2814", "#7a4a2a", "#3a2214"][i % 4];
+      x.fillRect(px, py, 2 + (i % 3), 1 + (i % 2));
+    }
+    for (var s = 0; s < 64; s += 9) {
+      x.fillStyle = "rgba(30,14,6,0.35)";
+      for (var k = 0; k < 64; k++) x.fillRect(k, (s + Math.round(Math.sin(k * 0.2 + s) * 2) + 64) % 64, 1, 1);
+    }
+    backTex = canvas(256, H);
+    x = backTex.getContext("2d");
+    var gr = x.createLinearGradient(0, 0, 0, H);
+    gr.addColorStop(0, "#241209");
+    gr.addColorStop(0.5, "#3c2012");
+    gr.addColorStop(1, "#22110a");
+    x.fillStyle = gr;
+    x.fillRect(0, 0, 256, H);
+    for (i = 0; i < 70; i++) {
+      var bx = (i * 73) % 256, by = (i * 41) % H, r = 4 + (i % 5) * 3;
+      x.fillStyle = i % 2 ? "rgba(58,34,20,0.5)" : "rgba(20,10,5,0.45)";
+      x.beginPath();
+      x.ellipse(bx, by, r * 1.6, r, 0, 0, Math.PI * 2);
+      x.fill();
+      if (bx + r * 1.6 > 256) { x.beginPath(); x.ellipse(bx - 256, by, r * 1.6, r, 0, 0, Math.PI * 2); x.fill(); }
+    }
+    // distant glowing crystal clusters
+    for (i = 0; i < 10; i++) {
+      var cx = (i * 97 + 13) % 250 + 3, cy = 24 + (i * 61) % 130;
+      var gg = x.createRadialGradient(cx, cy, 0, cx, cy, 10);
+      gg.addColorStop(0, "rgba(127,212,255,0.35)");
+      gg.addColorStop(1, "rgba(127,212,255,0)");
+      x.fillStyle = gg;
+      x.fillRect(cx - 10, cy - 10, 20, 20);
+      x.fillStyle = "#7fd4ff";
+      x.fillRect(cx, cy - 2, 1, 4);
+      x.fillRect(cx - 2, cy, 1, 2);
+      x.fillStyle = "#d8f4ff";
+      x.fillRect(cx, cy - 2, 1, 1);
+      x.fillStyle = "#3f8ab0";
+      x.fillRect(cx + 1, cy - 1, 1, 3);
+    }
+    // mid layer: hanging and rising rock silhouettes
+    midTex = canvas(384, H);
+    x = midTex.getContext("2d");
+    for (i = 0; i < 12; i++) {
+      var mx = (i + 0.5) * 32 + ((i * 13) % 11) - 5, top = i % 2 === 0;
+      var len = 26 + ((i * 29) % 40), wid = 8 + ((i * 7) % 10);
+      for (var kk = 0; kk < len; kk++) {
+        var ww = Math.max(1, wid * (1 - kk / len));
+        x.fillStyle = "#2a160b";
+        x.fillRect(Math.round(mx - ww / 2), top ? kk : H - 1 - kk, Math.round(ww), 1);
+        x.fillStyle = "#4a2a16";
+        x.fillRect(Math.round(mx - ww / 2), top ? kk : H - 1 - kk, 1, 1);
+      }
+    }
+    for (i = 1; i <= 5; i++) {
+      var p = canvas(i * 2 + 2, i * 2 + 2), px2 = p.getContext("2d");
+      px2.fillStyle = "#8a7a70";
+      px2.beginPath();
+      px2.arc(i + 1, i + 1, i, 0, Math.PI * 2);
+      px2.fill();
+      px2.fillStyle = "#b8aaa0";
+      px2.fillRect(i - Math.floor(i / 2), i - Math.floor(i / 2), Math.max(1, Math.floor(i / 2)), Math.max(1, Math.floor(i / 2)));
+      puffs.push(p);
+    }
+  }
+
+  // ------------------------------------------------------------------ world
+  var ceilA = new Float32Array(RING), floorA = new Float32Array(RING);
+  var genCol, cCenter, cVel, obstacles = [], gems = [], nextObs, nextGem;
+  var dist, speed, copter, smoke = [], popups = [], demo, phase, phaseT, chopT, bestDist, gemsGot, closeCd, metersShown, ai;
+
+  function widthAt(d) { return Math.max(54, 132 - d * 0.0125); }
+  function genTo(col) {
+    while (genCol <= col) {
+      var d = genCol * COL;
+      var w = widthAt(d);
+      // gentle drift for the first stretch, then a livelier random walk
+      var wander = d < 500 ? 0.15 : 0.55 + Math.min(0.5, d / 20000);
+      cVel += (Math.random() * 2 - 1) * wander * 0.35;
+      cVel *= 0.985;
+      cVel = clamp(cVel, -1.15, 1.15);
+      cCenter += cVel;
+      var lo = 16 + w / 2, hi = H - 8 - w / 2;
+      if (cCenter < lo) { cCenter = lo; cVel = Math.abs(cVel) * 0.6; }
+      if (cCenter > hi) { cCenter = hi; cVel = -Math.abs(cVel) * 0.6; }
+      var rough = Math.sin(d * 0.09) * 1.4 + Math.sin(d * 0.23 + 1) * 1.1;
+      var rough2 = Math.sin(d * 0.07 + 2) * 1.4 + Math.sin(d * 0.31 + 3) * 1;
+      ceilA[genCol % RING] = cCenter - w / 2 + rough;
+      floorA[genCol % RING] = cCenter + w / 2 + rough2;
+      // obstacles are placed once the terrain on both sides of them exists
+      if (d - 90 >= nextObs) spawnObstacle(nextObs, widthAt(nextObs));
+      if (d - 40 >= nextGem) spawnGem(nextGem);
+      genCol++;
+    }
+  }
+  function ceilAt(x) { return ceilA[Math.floor(x / COL) % RING]; }
+  function floorAt(x) { return floorA[Math.floor(x / COL) % RING]; }
+  function maxCeil(x0, x1) { var m = -1e9; for (var x = x0; x <= x1; x += COL) m = Math.max(m, ceilAt(x)); return m; }
+  function minFloor(x0, x1) { var m = 1e9; for (var x = x0; x <= x1; x += COL) m = Math.min(m, floorAt(x)); return m; }
+  function spawnObstacle(d, w) {
+    var NEED = 36; // clear height the copter is always left with
+    // the copter body spans about [-14, +10] around its x; leave room for reaction
+    var c = maxCeil(d - 26, d + 40), f = minFloor(d - 26, d + 40);
+    var free = f - c, roll = Math.random();
+    var hard = Math.min(1, d / 9000);
+    var o = null;
+    var lenMax = free - NEED;
+    if (lenMax >= 10) {
+      if (roll < 0.36 || roll >= 0.72 && free < NEED * 2 + 14) {
+        o = { kind: "tite", x: d, w: 14 + Math.random() * 8, len: Math.min(lenMax, w * (0.3 + Math.random() * 0.2 + hard * 0.12)), base: ceilAt(d) };
+        o.len += Math.max(0, ceilAt(d) - c) * 0; // base follows the local ceiling
+      } else if (roll < 0.72) {
+        o = { kind: "mite", x: d, w: 14 + Math.random() * 8, len: Math.min(lenMax, w * (0.3 + Math.random() * 0.2 + hard * 0.12)), base: floorAt(d) };
+      } else {
+        var bh = 14 + Math.random() * 10 + hard * 8;
+        var room = free - bh;
+        if (room >= NEED * 2) {
+          var top = c + NEED + Math.random() * (room - NEED * 2);
+          o = { kind: "block", x: d, w: 10, y: top, h: bh };
+        }
+      }
+    }
+    if (o && o.kind !== "block") {
+      // make sure the tip respects the clearance measured over the whole span
+      if (o.kind === "tite") o.len = Math.min(o.len, f - NEED - o.base);
+      else o.len = Math.min(o.len, o.base - (c + NEED));
+      if (o.len < 8) o = null;
+    }
+    if (o) {
+      o.passed = false;
+      obstacles.push(o);
+    }
+    nextObs = d + (o ? Math.max(110, 260 - d * 0.012) + Math.random() * 90 : 60);
+  }
+  function spawnGem(d) {
+    var c = ceilAt(d), f = floorAt(d);
+    for (var i = 0; i < obstacles.length; i++) if (Math.abs(obstacles[i].x - d) < 30) { nextGem = d + 40; return; }
+    gems.push({ x: d, y: c + (f - c) * (0.3 + Math.random() * 0.4), got: false, ph: Math.random() * 6 });
+    nextGem = d + 260 + Math.random() * 220;
+  }
+
+  function resetRun(isDemo) {
+    demo = isDemo;
+    genCol = 0;
+    cCenter = 92;
+    cVel = 0;
+    obstacles.length = 0;
+    gems.length = 0;
+    smoke.length = 0;
+    popups.length = 0;
+    nextObs = 420;
+    nextGem = 300;
+    dist = 0;
+    speed = 104;
+    gemsGot = 0;
+    closeCd = 0;
+    metersShown = 0;
+    copter = { y: 92, vy: 0, tilt: 3, dead: false, rotor: 0, hold: false };
+    phase = "fly";
+    phaseT = 0;
+    chopT = 0;
+    ai = { hold: false };
+    genTo(Math.ceil((W + 40) / COL));
+  }
+
+  // ------------------------------------------------------------------ simulation
+  function crash(g) {
+    if (copter.dead) return;
+    copter.dead = true;
+    phase = "crash";
+    phaseT = 0;
+    var cx = COPTER_X, cy = copter.y;
+    g.burst(cx, cy, { n: 30, colors: ["#ffd23f", "#ff5d5d", "#e08a4e", "#ffffff"], speed: 130, life: 0.7, gravity: 80 });
+    g.burst(cx, cy, { n: 12, colors: ["#3a2214", "#6a3c20", "#120a06"], speed: 90, life: 1.0, gravity: 260, size: 2 });
+    if (!demo) {
+      g.shake(6, 0.45);
+      g.flash("#ffd23f", 0.25, 0.5);
+      g.sfx("explode");
+      g.tone({ freq: 140, to: 40, dur: 0.6, vol: 0.35, type: "sawtooth" });
+    }
+  }
+  function step(g, dt, hold) {
+    if (phase === "crash") {
+      phaseT += dt;
+      copter.vy = Math.min(260, copter.vy + 500 * dt);
+      copter.y += copter.vy * dt;
+      var fl = floorAt(dist + COPTER_X);
+      if (copter.y > fl - 3) { copter.y = fl - 3; copter.vy *= -0.25; }
+      updateSmoke(dt);
+      if (phaseT > 1.1) {
+        if (demo) resetRun(true);
+        else if (g.state === "play") {
+          var m = Math.floor(dist / 8);
+          if (m > bestDist) { bestDist = m; g.save("bestDist", m); }
+          g.gameOver({ sub: m + " M   " + gemsGot + " GEMS", silent: true });
+        }
+      }
+      return;
+    }
+    var hard = Math.min(1, dist / 12000);
+    speed = 104 + hard * 70;
+    dist += speed * dt;
+    genTo(Math.ceil((dist + W + 60) / COL));
+    copter.hold = hold;
+    copter.vy = clamp(copter.vy + (hold ? THRUST : GRAV) * dt, VMIN, VMAX);
+    copter.y += copter.vy * dt;
+    copter.rotor += dt * (hold ? 40 : 28);
+    var tt = clamp(Math.round(3 + copter.vy / 55), 0, 6);
+    copter.tilt += (tt - copter.tilt) * Math.min(1, dt * 10);
+    // score: one point per metre
+    var m = Math.floor(dist / 8);
+    if (m > metersShown) {
+      if (!demo) g.addScore(m - metersShown);
+      metersShown = m;
+    }
+    // collisions with the cave walls (sample nose, cabin and tail)
+    var wx = dist + COPTER_X;
+    var pts = [[8, -3], [8, 3], [0, -5], [0, 5], [-10, -1], [-10, 1]];
+    for (var i = 0; i < pts.length; i++) {
+      var px = wx + pts[i][0], py = copter.y + pts[i][1];
+      if (py < ceilAt(px) + 1 || py > floorAt(px) - 1) { crash(g); return; }
+    }
+    // obstacles
+    for (i = obstacles.length - 1; i >= 0; i--) {
+      var o = obstacles[i];
+      if (o.x + 40 < dist) { obstacles.splice(i, 1); continue; }
+      var dx = wx - o.x;
+      if (dx > -o.w / 2 - 12 && dx < o.w / 2 + 12) {
+        for (var k = 0; k < pts.length; k++) {
+          var qx = wx + pts[k][0] - o.x, qy = copter.y + pts[k][1];
+          if (hitObstacle(o, qx, qy)) { crash(g); return; }
+        }
+        var cl = clearance(o, copter.y);
+        if (cl < 7 && dx > -o.w / 2 && dx < o.w / 2) o.close = true;
+      }
+      if (!o.passed && wx - 12 > o.x + o.w / 2) {
+        o.passed = true;
+        if (o.close && !demo) {
+          g.addScore(5);
+          popups.push({ x: COPTER_X, y: copter.y - 12, text: "CLOSE! +5", t: 0, c: C.ice });
+          g.noise({ dur: 0.12, vol: 0.18, filter: 3000, to: 800 });
+        }
+      }
+    }
+    // gems
+    for (i = gems.length - 1; i >= 0; i--) {
+      var gm = gems[i];
+      if (gm.x + 20 < dist) { gems.splice(i, 1); continue; }
+      if (!gm.got && Math.abs(gm.x - wx) < 9 && Math.abs(gm.y - copter.y) < 9) {
+        gm.got = true;
+        gemsGot++;
+        g.burst(COPTER_X + (gm.x - wx), gm.y, { n: 14, colors: ["#ffd23f", "#fff3b0", "#ffffff"], speed: 80, life: 0.5 });
+        if (!demo) {
+          g.addScore(25);
+          g.sfx("coin");
+          popups.push({ x: COPTER_X + 4, y: gm.y - 10, text: "+25", t: 0, c: C.gold });
+        }
+      }
+    }
+    // smoke
+    chopT -= dt;
+    if (chopT <= 0) {
+      chopT = hold ? 0.065 : 0.085;
+      if (!demo) g.noise({ dur: 0.045, vol: hold ? 0.09 : 0.06, filter: hold ? 520 : 380 });
+    }
+    var fr = copterFrames[Math.round(copter.tilt)];
+    var ex = -4 * Math.cos(fr.ang), ey = -4 * Math.sin(fr.ang);
+    if (Math.random() < (hold ? 0.9 : 0.5)) smoke.push({ x: wx + ex - 2, y: copter.y + ey + 1, t: 0, vy: -6 - Math.random() * 8, r: Math.random() });
+    if (smoke.length > 120) smoke.splice(0, smoke.length - 120);
+    updateSmoke(dt);
+    for (i = popups.length - 1; i >= 0; i--) if ((popups[i].t += dt) > 0.9) popups.splice(i, 1);
+  }
+  function hitObstacle(o, qx, qy) {
+    if (o.kind === "block") return qx > -o.w / 2 && qx < o.w / 2 && qy > o.y && qy < o.y + o.h;
+    if (Math.abs(qx) > o.w / 2) return false;
+    var reach = o.len * (1 - Math.abs(qx) / (o.w / 2));
+    if (o.kind === "tite") return qy < o.base + reach;
+    return qy > o.base - reach;
+  }
+  function clearance(o, y) {
+    if (o.kind === "block") return Math.min(Math.abs(y - o.y), Math.abs(y - (o.y + o.h))) - 5;
+    if (o.kind === "tite") return y - 5 - (o.base + o.len);
+    return o.base - o.len - (y + 5);
+  }
+  function updateSmoke(dt) {
+    for (var i = smoke.length - 1; i >= 0; i--) {
+      var s = smoke[i];
+      s.t += dt;
+      s.y += s.vy * dt;
+      if (s.t > 0.9) smoke.splice(i, 1);
+    }
+  }
+
+  // attract: aim for the middle of the free space over the next stretch
+  function corridorAt(x) {
+    var top = ceilAt(x), bot = floorAt(x);
+    for (var i = 0; i < obstacles.length; i++) {
+      var o = obstacles[i];
+      if (Math.abs(o.x - x) > o.w / 2 + 16) continue;
+      if (o.kind === "tite") top = Math.max(top, o.base + o.len);
+      else if (o.kind === "mite") bot = Math.min(bot, o.base - o.len);
+      else if (o.y - top > bot - (o.y + o.h)) bot = Math.min(bot, o.y);
+      else top = Math.max(top, o.y + o.h);
+    }
+    return [top, bot];
+  }
+  function aiHold() {
+    var wx = dist + COPTER_X;
+    var tsum = 0, wsum = 0, hiTop = -1e9, loBot = 1e9;
+    for (var k = 0; k < 5; k++) {
+      var cr = corridorAt(wx + 14 + k * 16 + speed * 0.06);
+      var wgt = 5 - k;
+      tsum += (cr[0] + cr[1]) / 2 * wgt;
+      wsum += wgt;
+      if (k < 3) { hiTop = Math.max(hiTop, cr[0]); loBot = Math.min(loBot, cr[1]); }
+    }
+    var target = clamp(tsum / wsum, hiTop + 10, loBot - 10);
+    // commit early to the gap around the next obstacle
+    for (var i = 0; i < obstacles.length; i++) {
+      var o = obstacles[i];
+      var ahead = o.x - wx;
+      if (ahead < -o.w / 2 - 14 || ahead > 110) continue;
+      var cr2 = corridorAt(o.x);
+      target = (cr2[0] + cr2[1]) / 2;
+      break;
+    }
+    if (demo) target = clamp(target + 12, hiTop + 12, loBot - 12);
+    var predicted = copter.y + copter.vy * 0.17;
+    return predicted > target;
+  }
+
+  // ------------------------------------------------------------------ drawing
+  var colC = new Int16Array(W / COL + 2), colF = new Int16Array(W / COL + 2);
+  function drawCave(g, ctx) {
+    var t = g.clock;
+    var n = W / COL, sx, i;
+    for (i = 0; i < n; i++) {
+      sx = i * COL;
+      colC[i] = Math.round(ceilAt(dist + sx));
+      colF[i] = Math.round(floorAt(dist + sx));
+    }
+    // solid rock everywhere (world-anchored tiles)...
+    var rx = Math.round(dist) % 64;
+    for (var y = 0; y < H; y += 64) for (var x = -rx; x < W; x += 64) ctx.drawImage(rockTex, x, y);
+    // ...then the tunnel interior, clipped to a pixel-aligned stair-step outline
+    ctx.save();
+    ctx.beginPath();
+    ctx.moveTo(0, colC[0]);
+    for (i = 0; i < n; i++) { ctx.lineTo(i * COL, colC[i]); ctx.lineTo(i * COL + COL, colC[i]); }
+    for (i = n - 1; i >= 0; i--) { ctx.lineTo(i * COL + COL, colF[i]); ctx.lineTo(i * COL, colF[i]); }
+    ctx.closePath();
+    ctx.clip();
+    var bx = Math.round(dist * 0.3) % 256;
+    ctx.drawImage(backTex, -bx, 0);
+    ctx.drawImage(backTex, -bx + 256, 0);
+    if (-bx + 512 < W) ctx.drawImage(backTex, -bx + 512, 0);
+    var mx = Math.round(dist * 0.6) % 384;
+    ctx.drawImage(midTex, -mx, 0);
+    if (-mx + 384 < W) ctx.drawImage(midTex, -mx + 384, 0);
+    ctx.restore();
+    ctx.fillStyle = "#a85a2c";
+    ctx.beginPath();
+    for (i = 0; i < n; i++) { sx = i * COL; ctx.rect(sx, colC[i] - 3, COL, 2); ctx.rect(sx, colF[i] + 1, COL, 2); }
+    ctx.fill();
+    ctx.fillStyle = "#e08a4e";
+    ctx.beginPath();
+    for (i = 0; i < n; i++) { sx = i * COL; ctx.rect(sx, colC[i] - 1, COL, 1); ctx.rect(sx, colF[i], COL, 1); }
+    ctx.fill();
+    ctx.fillStyle = "rgba(255,190,130,0.3)";
+    ctx.beginPath();
+    for (i = 0; i < n; i++) { sx = i * COL; ctx.rect(sx, colF[i] - 1, COL, 1); }
+    ctx.fill();
+    // obstacles
+    for (var i = 0; i < obstacles.length; i++) drawObstacle(ctx, obstacles[i]);
+    // best distance flag
+    if (bestDist > 0) {
+      var fxw = bestDist * 8 - dist + COPTER_X;
+      if (fxw > -10 && fxw < W + 10) {
+        var fc = Math.round(ceilAt(bestDist * 8 + COPTER_X)), ff = Math.round(floorAt(bestDist * 8 + COPTER_X));
+        for (var yy = fc; yy < ff; yy += 4) {
+          ctx.fillStyle = "rgba(255,210,63,0.5)";
+          ctx.fillRect(Math.round(fxw), yy, 1, 2);
+        }
+        ctx.fillStyle = C.gold;
+        ctx.fillRect(Math.round(fxw), ff - 14, 1, 14);
+        ctx.fillRect(Math.round(fxw) + 1, ff - 14, 7, 5);
+        g.text("BEST", Math.round(fxw) + 3, ff - 24, { color: C.gold, shadow: C.ink });
+      }
+    }
+    // gems
+    for (i = 0; i < gems.length; i++) {
+      var gm = gems[i];
+      if (gm.got) continue;
+      var gx = Math.round(gm.x - dist), gy = Math.round(gm.y + Math.sin(t * 3 + gm.ph) * 2);
+      if (gx < -10 || gx > W + 10) continue;
+      ctx.globalCompositeOperation = "lighter";
+      glow(ctx, gx, gy, C.gold, 12, 0.55);
+      ctx.globalCompositeOperation = "source-over";
+      ctx.fillStyle = "#5a3d06";
+      ctx.fillRect(gx - 3, gy - 2, 7, 5);
+      ctx.fillRect(gx - 2, gy - 3, 5, 7);
+      ctx.fillStyle = C.gold;
+      ctx.fillRect(gx - 2, gy - 2, 5, 4);
+      ctx.fillRect(gx - 1, gy - 3, 3, 6);
+      ctx.fillStyle = "#fff3b0";
+      ctx.fillRect(gx - 1, gy - 2, 2, 2);
+      if ((t + gm.ph) % 1.6 < 0.15) { ctx.fillStyle = "#ffffff"; ctx.fillRect(gx - 4, gy - 1, 9, 1); ctx.fillRect(gx, gy - 5, 1, 9); }
+    }
+  }
+  function drawObstacle(ctx, o) {
+    var x = o.x - dist;
+    if (x < -30 || x > W + 30) return;
+    if (o.kind === "block") {
+      var bx = Math.round(x - o.w / 2), by = Math.round(o.y), h = Math.round(o.h);
+      ctx.fillStyle = "#2a160a";
+      ctx.fillRect(bx - 1, by - 1, o.w + 2, h + 2);
+      ctx.drawImage(rockTex, 5, 9, o.w, h, bx, by, o.w, h);
+      ctx.fillStyle = "#e08a4e";
+      ctx.fillRect(bx, by, o.w, 1);
+      ctx.fillStyle = "#a85a2c";
+      ctx.fillRect(bx + o.w - 2, by + 1, 2, h - 1);
+      ctx.fillStyle = "#ffb070";
+      ctx.fillRect(bx, by + 1, 1, h - 1);
+      // chain holding the hanging block
+      ctx.fillStyle = "#4a2a18";
+      var top = Math.round(ceilAt(o.x));
+      for (var cy = top; cy < by - 1; cy += 3) ctx.fillRect(Math.round(x), cy, 1, 2);
+      return;
+    }
+    var half = o.w / 2;
+    for (var k = -half; k <= half; k += 1) {
+      var reach = o.len * (1 - Math.abs(k) / half);
+      if (reach < 0.5) continue;
+      var cx = Math.round(x + k);
+      if (o.kind === "tite") {
+        ctx.fillStyle = k < -half * 0.3 ? "#8a502a" : k > half * 0.4 ? "#4a2814" : "#6a3c20";
+        ctx.fillRect(cx, Math.round(o.base) - 2, 1, Math.round(reach) + 2);
+        ctx.fillStyle = "#e08a4e";
+        if (k < 0) ctx.fillRect(cx, Math.round(o.base + reach) - 1, 1, 1);
+      } else {
+        ctx.fillStyle = k < -half * 0.3 ? "#8a502a" : k > half * 0.4 ? "#4a2814" : "#6a3c20";
+        ctx.fillRect(cx, Math.round(o.base - reach), 1, Math.round(reach) + 2);
+        ctx.fillStyle = "#e08a4e";
+        if (k < 0) ctx.fillRect(cx, Math.round(o.base - reach), 1, 1);
+      }
+    }
+    // drip at a stalactite tip
+    if (o.kind === "tite") {
+      var ph = (g0.clock * 0.9 + o.x * 0.01) % 1;
+      ctx.fillStyle = "#7fd4ff";
+      ctx.fillRect(Math.round(x), Math.round(o.base + o.len + ph * 30), 1, 2);
+    }
+  }
+  function drawCopter(g, ctx) {
+    var fr = copterFrames[clamp(Math.round(copter.tilt), 0, 6)];
+    var x = COPTER_X, y = Math.round(copter.y);
+    // smoke behind
+    for (var i = 0; i < smoke.length; i++) {
+      var s = smoke[i];
+      var k = s.t / 0.9;
+      var r = Math.min(4, Math.floor(1 + k * 4 + s.r));
+      ctx.globalAlpha = (1 - k) * 0.75;
+      ctx.drawImage(puffs[r], Math.round(s.x - dist - r - 1), Math.round(s.y - r - 1));
+    }
+    ctx.globalAlpha = 1;
+    if (copter.dead && phaseT > 0.05) {
+      // wreck: blackened, tumbling
+      ctx.globalAlpha = 0.8;
+      ctx.drawImage(fr.img, x - 16, y - 16);
+      ctx.globalAlpha = 1;
+      if (Math.floor(phaseT * 20) % 2) {
+        ctx.fillStyle = "#ff5d5d";
+        ctx.fillRect(x - 2 + ((phaseT * 37) % 6), y - 8 - ((phaseT * 23) % 6), 2, 2);
+      }
+      return;
+    }
+    ctx.globalCompositeOperation = "lighter";
+    glow(ctx, x + 9, y, C.ice, 9, 0.35);
+    ctx.globalCompositeOperation = "source-over";
+    ctx.drawImage(fr.img, x - 16, y - 16);
+    // main rotor: blurred blade that sweeps
+    var mastX = x + 1 + Math.round(Math.sin(fr.ang) * 5), mastY = y - 6 + Math.round(Math.abs(fr.ang) * 2);
+    var ph = copter.rotor % 1;
+    var len = 9 + Math.round(Math.abs(Math.cos(ph * Math.PI * 2)) * 6);
+    ctx.fillStyle = "rgba(220,210,200,0.85)";
+    ctx.fillRect(mastX - len, mastY, len * 2 + 1, 1);
+    ctx.fillStyle = "rgba(255,255,255,0.35)";
+    ctx.fillRect(mastX - 15, mastY - 1, 31, 1);
+    // tail rotor
+    var tx = x - 13 + Math.round(Math.cos(fr.ang) * 0), ty = y - 2 - Math.round(Math.sin(fr.ang) * 12);
+    ctx.fillStyle = "rgba(230,220,210,0.8)";
+    if (Math.floor(copter.rotor * 3) % 2) ctx.fillRect(tx - 2, ty, 5, 1);
+    else ctx.fillRect(tx, ty - 2, 1, 5);
+    // headlight pool ahead of the nose
+    ctx.globalCompositeOperation = "lighter";
+    glow(ctx, x + 34, y + Math.round(fr.ang * 30), "#ffe0b0", 24, 0.16);
+    ctx.globalCompositeOperation = "source-over";
+  }
+
+  function drawHUD(g, ctx) {
+    var m = Math.floor(dist / 8);
+    ctx.fillStyle = "rgba(18,10,6,0.65)";
+    ctx.fillRect(0, 0, W, 11);
+    g.text(m + " M", 5, 2, { color: "#ffffff" });
+    var gx = 64;
+    ctx.fillStyle = C.gold;
+    ctx.fillRect(gx, 3, 4, 5);
+    ctx.fillRect(gx - 1, 4, 6, 3);
+    g.text("×" + gemsGot, gx + 8, 2, { color: "#fff3b0" });
+    g.text("SCORE " + g.score, W / 2 + 10, 2, { align: "center", color: C.rust });
+    g.text("BEST " + bestDist + " M", W - 5, 2, { align: "right", color: C.gold });
+  }
+
+  // ------------------------------------------------------------------ run
+  var g0;
+  Arcade.run({
+    id: "cave-copter",
+    title: "Cave Copter",
+    tagline: "Hold to climb. Let go to live.",
+    accent: "#e08a4e",
+    width: W,
+    height: H,
+    bg: "#120a06",
+    touch: "tap",
+    controls: [["HOLD SPACE/CLICK/TOUCH", "CLIMB"], ["RELEASE", "DROP"]],
+
+    init: function (g) {
+      g0 = g;
+      buildCopter();
+      buildTextures();
+      bestDist = g.load("bestDist", 0) | 0;
+      resetRun(true);
+    },
+    start: function (g) {
+      resetRun(false);
+    },
+    attract: function (g, dt) {
+      if (!copter.dead) ai.hold = aiHold();
+      step(g, dt, ai.hold);
+    },
+    update: function (g, dt) {
+      var i = g.input;
+      step(g, dt, i.a || i.up || i.held("start") || g.pointer.down);
+    },
+    draw: function (g, ctx) {
+      ctx.save();
+      ctx.setTransform(1, 0, 0, 1, 0, 0);
+      ctx.fillStyle = C.ink;
+      ctx.fillRect(0, 0, g.canvas.width, g.canvas.height);
+      ctx.restore();
+      drawCave(g, ctx);
+      drawCopter(g, ctx);
+      for (var i = 0; i < popups.length; i++) {
+        var p = popups[i];
+        g.text(p.text, Math.round(p.x), Math.round(p.y - p.t * 14), { align: "center", color: p.c, alpha: Math.min(1, (0.9 - p.t) * 3), shadow: C.ink });
+      }
+      if (g.state !== "title") drawHUD(g, ctx);
+      if (g.state === "play" && dist < 160 && !copter.dead) {
+        var a = 1 - dist / 160;
+        g.text(g.isTouch ? "HOLD TO CLIMB" : "HOLD SPACE TO CLIMB", W / 2, 150, { align: "center", color: "#ffd23f", shadow: C.ink, alpha: a });
+      }
+    },
+  });
+})();
+</script>
+</body>
+</html>

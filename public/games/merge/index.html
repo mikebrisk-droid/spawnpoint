@@ -1,0 +1,804 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover,user-scalable=no">
+<title>Merge</title>
+</head>
+<body>
+<script src="../_shared/arcade.js"></script>
+<script>
+(function () {
+  "use strict";
+
+  // ------------------------------------------------------------------ layout
+  var W = 480, H = 270;
+  var N = 4, TS = 56, GAP = 6, BW = N * TS + (N + 1) * GAP;
+  var BX = Math.round((W - BW) / 2), BY = Math.round((H - BW) / 2);
+  var SLIDE = 0.1, POP = 0.17, SPAWN = 0.16;
+  var GOAL = 2048;
+
+  var LEFT = { x: 12, w: 90 };
+  var RIGHT = { x: W - 12 - 90, w: 90 };
+  var UNDO_BTN = { x: RIGHT.x, y: 44, w: 90, h: 40 };
+  var NEW_BTN = { x: RIGHT.x, y: 90, w: 90, h: 22 };
+
+  var C = {
+    bg0: "#14100a", bg1: "#2e2416", board: "#3a2d1c", boardEdge: "#5a4630", slot: "#261d11", slotHi: "#2f2516",
+    text: "#fff4dc", label: "#c9a878", dim: "#7d6444", gold: "#ffcf6b", orange: "#ff8f5a", coral: "#ff5a7a", blue: "#6bd0ff",
+  };
+  var TILE = {
+    2: { bg: "#f2e2c0", fg: "#6b5232" },
+    4: { bg: "#f6d697", fg: "#6b5232" },
+    8: { bg: "#ffcf6b", fg: "#5a3a12" },
+    16: { bg: "#ffad5c", fg: "#fff7e8" },
+    32: { bg: "#ff8f5a", fg: "#fff7e8" },
+    64: { bg: "#ff6c4f", fg: "#fff7e8" },
+    128: { bg: "#ff5a7a", fg: "#ffffff", glow: 0.22 },
+    256: { bg: "#f24d95", fg: "#ffffff", glow: 0.28 },
+    512: { bg: "#d14bb5", fg: "#ffffff", glow: 0.34 },
+    1024: { bg: "#6bd0ff", fg: "#10283a", glow: 0.42 },
+    2048: { bg: "#ffcf6b", fg: "#ffffff", glow: 0.6, outline: "#7a2a3a" },
+    4096: { bg: "#9b7bff", fg: "#ffffff", glow: 0.6, outline: "#3a1a6a" },
+    8192: { bg: "#5affc8", fg: "#ffffff", glow: 0.6, outline: "#0c4a3a" },
+  };
+  function legendStops(v) {
+    if (v >= 8192) return ["#5affc8", "#6bd0ff", "#b98cff"];
+    if (v >= 4096) return ["#9b7bff", "#ff5a7a", "#ffcf6b"];
+    return ["#ff5a7a", "#ffcf6b", "#6bd0ff"];
+  }
+  function tileStyle(v) { return TILE[v] || { bg: "#ffffff", fg: "#14100a", glow: 0.7 }; }
+
+  // ------------------------------------------------------------------ helpers
+  var G = null;
+  function rgbOf(hex) { var n = parseInt(hex.slice(1), 16); return [(n >> 16) & 255, (n >> 8) & 255, n & 255]; }
+  function mix(a, b, t) {
+    var A = rgbOf(a), B = rgbOf(b);
+    var r = Math.round(A[0] + (B[0] - A[0]) * t), g = Math.round(A[1] + (B[1] - A[1]) * t), bl = Math.round(A[2] + (B[2] - A[2]) * t);
+    return "#" + ((1 << 24) | (r << 16) | (g << 8) | bl).toString(16).slice(1);
+  }
+  function rgba(hex, a) { var c = rgbOf(hex); return "rgba(" + c[0] + "," + c[1] + "," + c[2] + "," + a + ")"; }
+  function canvas(w, h) { var c = document.createElement("canvas"); c.width = w; c.height = h; return c; }
+  function clamp01(t) { return t < 0 ? 0 : t > 1 ? 1 : t; }
+  function easeOut(t) { t = clamp01(t); return 1 - (1 - t) * (1 - t); }
+  function easeBack(t) { t = clamp01(t); var c1 = 1.9, c3 = c1 + 1; return 1 + c3 * Math.pow(t - 1, 3) + c1 * Math.pow(t - 1, 2); }
+  function inBox(p, b) { return p.x >= b.x && p.x < b.x + b.w && p.y >= b.y && p.y < b.y + b.h; }
+  function log2(v) { return Math.round(Math.log(v) / Math.LN2); }
+
+  // rounded pixel rect (corner radius in steps)
+  function rrect(ctx, X, Y, w, h, r, color) {
+    ctx.fillStyle = color;
+    var insets = r >= 4 ? [3, 2, 1, 1] : r >= 3 ? [2, 1, 1] : r >= 2 ? [1, 1] : r ? [1] : [];
+    for (var i = 0; i < insets.length; i++) {
+      ctx.fillRect(X + insets[i], Y + i, w - insets[i] * 2, 1);
+      ctx.fillRect(X + insets[i], Y + h - 1 - i, w - insets[i] * 2, 1);
+    }
+    ctx.fillRect(X, Y + insets.length, w, h - insets.length * 2);
+  }
+
+  // ------------------------------------------------------------------ art
+  var TILE_IMG = {}, GLOW_IMG = {}, BG = null, BOARD = null;
+
+  function tileImage(v) {
+    if (TILE_IMG[v]) return TILE_IMG[v];
+    var st = tileStyle(v);
+    var c = canvas(TS, TS), x = c.getContext("2d");
+    var base = st.bg;
+    rrect(x, 0, 0, TS, TS, 4, mix(base, "#000000", 0.38)); // bottom bevel
+    rrect(x, 0, 0, TS, TS - 3, 4, base);
+    if (v >= GOAL) {
+      // legendary tiles: diagonal gradient
+      var stops = legendStops(v);
+      x.save();
+      x.globalCompositeOperation = "source-atop";
+      var lg = x.createLinearGradient(0, 0, TS, TS);
+      lg.addColorStop(0, stops[0]);
+      lg.addColorStop(0.5, stops[1]);
+      lg.addColorStop(1, stops[2]);
+      x.fillStyle = lg;
+      x.fillRect(0, 0, TS, TS - 3);
+      x.restore();
+    }
+    // gloss band on the upper half
+    x.save();
+    x.beginPath();
+    x.rect(2, 2, TS - 4, Math.floor(TS * 0.42));
+    x.clip();
+    rrect(x, 0, 0, TS, TS - 3, 4, "rgba(255,255,255,0.22)");
+    x.restore();
+    x.fillStyle = mix(base, "#ffffff", 0.6);
+    x.fillRect(3, 1, TS - 6, 1);
+    x.fillStyle = mix(base, "#000000", 0.12);
+    x.fillRect(2, TS - 5, TS - 4, 1);
+    // shine
+    x.fillStyle = "rgba(255,255,255,0.85)";
+    x.fillRect(5, 4, 5, 1);
+    x.fillRect(4, 5, 2, 1);
+    x.fillRect(4, 6, 1, 2);
+    // number
+    var s = String(v);
+    var sc = s.length <= 2 ? 3 : s.length <= 4 ? 2 : 1;
+    var tw = Arcade.textWidth(s, sc), th = 7 * sc;
+    var tx = Math.round((TS - tw) / 2), ty = Math.round((TS - 3 - th) / 2);
+    if (st.outline) {
+      Arcade.text(x, s, tx, ty, { scale: sc, color: st.fg, outline: st.outline });
+    } else {
+      Arcade.text(x, s, tx, ty + sc, { scale: sc, color: mix(base, "#000000", 0.3) });
+      Arcade.text(x, s, tx, ty, { scale: sc, color: st.fg });
+    }
+    TILE_IMG[v] = c;
+    return c;
+  }
+  function glowImage(color, r, a) {
+    var c = canvas(r * 2, r * 2), x = c.getContext("2d");
+    var gr = x.createRadialGradient(r, r, 0, r, r, r);
+    gr.addColorStop(0, rgba(color, a));
+    gr.addColorStop(1, rgba(color, 0));
+    x.fillStyle = gr;
+    x.fillRect(0, 0, r * 2, r * 2);
+    return c;
+  }
+  function makeBackground() {
+    var c = canvas(W, H), x = c.getContext("2d");
+    var gr = x.createLinearGradient(0, 0, 0, H);
+    gr.addColorStop(0, "#1b140b");
+    gr.addColorStop(1, "#2a1f12");
+    x.fillStyle = gr;
+    x.fillRect(0, 0, W, H);
+    // checker weave
+    for (var yy = 0; yy < H; yy += 12) {
+      for (var xx = ((yy / 12) % 2) * 12; xx < W; xx += 24) {
+        x.fillStyle = "rgba(255,207,107,0.025)";
+        x.fillRect(xx, yy, 12, 12);
+      }
+    }
+    var rg = x.createRadialGradient(W / 2, H / 2, 30, W / 2, H / 2, 280);
+    rg.addColorStop(0, "rgba(255,170,90,0.22)");
+    rg.addColorStop(1, "rgba(255,170,90,0)");
+    x.fillStyle = rg;
+    x.fillRect(0, 0, W, H);
+    var v = x.createRadialGradient(W / 2, H / 2, 160, W / 2, H / 2, 330);
+    v.addColorStop(0, "rgba(0,0,0,0)");
+    v.addColorStop(1, "rgba(0,0,0,0.5)");
+    x.fillStyle = v;
+    x.fillRect(0, 0, W, H);
+    return c;
+  }
+  function makeBoard() {
+    var c = canvas(BW + 8, BW + 10), x = c.getContext("2d");
+    // drop shadow
+    rrect(x, 2, 6, BW + 4, BW + 4, 4, "rgba(0,0,0,0.45)");
+    rrect(x, 4, 4, BW, BW, 4, C.boardEdge);
+    rrect(x, 4, 4, BW, BW - 2, 4, C.board);
+    x.fillStyle = "#6e5638";
+    x.fillRect(8, 4, BW - 8, 1);
+    for (var j = 0; j < N; j++) {
+      for (var i = 0; i < N; i++) {
+        var sx = 4 + GAP + i * (TS + GAP), sy = 4 + GAP + j * (TS + GAP);
+        rrect(x, sx, sy, TS, TS, 3, C.slot);
+        x.fillStyle = "#1d160c";
+        x.fillRect(sx + 2, sy, TS - 4, 2);
+        x.fillStyle = C.slotHi;
+        x.fillRect(sx + 2, sy + TS - 1, TS - 4, 1);
+      }
+    }
+    return c;
+  }
+
+  // ------------------------------------------------------------------ sound
+  var PENTA = [262, 294, 330, 392, 440, 523, 587, 659, 784, 880, 1047, 1175, 1319, 1568, 1760];
+  function snd(fn) { if (S && !S.demo) fn(); }
+  var SFX = {
+    slide: function () { snd(function () { G.noise({ dur: 0.07, vol: 0.07, filter: 1400, to: 500 }); }); },
+    merge: function (v, n) {
+      snd(function () {
+        var k = Math.min(PENTA.length - 1, log2(v) - 1);
+        G.tone({ freq: PENTA[k], dur: 0.12, vol: 0.22, type: "triangle" });
+        G.tone({ freq: PENTA[k] * 2, dur: 0.08, vol: 0.08, type: "square", delay: 0.02 });
+        if (n > 1) G.tone({ freq: PENTA[Math.min(PENTA.length - 1, k + 2)], dur: 0.12, vol: 0.14, type: "triangle", delay: 0.06 });
+      });
+    },
+    spawn: function () { snd(function () { G.tone({ freq: 1200, dur: 0.025, vol: 0.05, type: "sine" }); }); },
+    bump: function () { snd(function () { G.tone({ freq: 110, to: 80, dur: 0.07, vol: 0.18, type: "triangle" }); }); },
+    undo: function () { snd(function () { G.tone({ freq: 880, to: 220, dur: 0.22, vol: 0.18, type: "triangle" }); G.noise({ dur: 0.18, vol: 0.06, filter: 3000, to: 400 }); }); },
+    big: function () { snd(function () { [523, 659, 784, 1047].forEach(function (f, i) { G.tone({ freq: f, dur: 0.12, vol: 0.18, type: "square", delay: i * 0.05 }); }); }); },
+    goal: function () { snd(function () { [523, 659, 784, 1047, 1319, 1568, 2093].forEach(function (f, i) { G.tone({ freq: f, dur: 0.2, vol: 0.2, type: "triangle", delay: i * 0.08 }); }); G.noise({ dur: 0.8, vol: 0.12, filter: 8000, to: 2000, delay: 0.3 }); }); },
+    click: function () { snd(function () { G.tone({ freq: 700, dur: 0.04, vol: 0.15, type: "square" }); }); },
+    stuck: function () { snd(function () { G.tone({ freq: 330, to: 165, dur: 0.35, vol: 0.2, type: "triangle" }); }); },
+  };
+
+  // ------------------------------------------------------------------ core rules
+  function emptyVals() { var v = []; for (var y = 0; y < N; y++) v.push([0, 0, 0, 0]); return v; }
+  function copyVals(v) { return v.map(function (r) { return r.slice(); }); }
+  function lineXY(dir, line, k) {
+    if (dir === 0) return { x: k, y: line };           // left
+    if (dir === 1) return { x: N - 1 - k, y: line };   // right
+    if (dir === 2) return { x: line, y: k };           // up
+    return { x: line, y: N - 1 - k };                  // down
+  }
+  function slide(vals, dir) {
+    var out = emptyVals(), moves = [], merges = [], gained = 0, moved = false;
+    for (var line = 0; line < N; line++) {
+      var cells = [];
+      for (var k = 0; k < N; k++) {
+        var p = lineXY(dir, line, k);
+        if (vals[p.y][p.x]) cells.push({ x: p.x, y: p.y, v: vals[p.y][p.x] });
+      }
+      var pos = 0;
+      for (var i = 0; i < cells.length; i++) {
+        var c = cells[i], tg = lineXY(dir, line, pos);
+        if (i + 1 < cells.length && cells[i + 1].v === c.v) {
+          var nv = c.v * 2, d = cells[i + 1];
+          out[tg.y][tg.x] = nv;
+          moves.push({ fx: c.x, fy: c.y, tx: tg.x, ty: tg.y, v: c.v });
+          moves.push({ fx: d.x, fy: d.y, tx: tg.x, ty: tg.y, v: d.v });
+          merges.push({ x: tg.x, y: tg.y, v: nv });
+          gained += nv;
+          moved = true;
+          i++;
+        } else {
+          out[tg.y][tg.x] = c.v;
+          moves.push({ fx: c.x, fy: c.y, tx: tg.x, ty: tg.y, v: c.v });
+          if (tg.x !== c.x || tg.y !== c.y) moved = true;
+        }
+        pos++;
+      }
+    }
+    return { vals: out, moves: moves, merges: merges, gained: gained, moved: moved };
+  }
+  function canMove(vals) {
+    for (var d = 0; d < 4; d++) if (slide(vals, d).moved) return true;
+    return false;
+  }
+  function empties(vals) {
+    var e = [];
+    for (var y = 0; y < N; y++) for (var x = 0; x < N; x++) if (!vals[y][x]) e.push({ x: x, y: y });
+    return e;
+  }
+  function maxTile(vals) {
+    var m = 0;
+    for (var y = 0; y < N; y++) for (var x = 0; x < N; x++) m = Math.max(m, vals[y][x]);
+    return m;
+  }
+
+  // ------------------------------------------------------------------ state
+  var S = null;
+  var ptrLock = false;
+
+  function newState(demo) {
+    var s = {
+      demo: demo,
+      vals: emptyVals(),
+      fx: [], // per cell { pop, spawn }
+      anim: null, // { t, moves, result }
+      queued: -1,
+      score: 0, moves: 0, best: 0,
+      undo: null, undoLeft: 1,
+      won: false, modal: null,
+      popups: [], bumpT: 0, bumpDir: 0, undoFlash: 0, scoreFlash: 0,
+      aiT: 0, stuckT: 0, newArm: 0, rWas: false,
+      over: false,
+    };
+    for (var y = 0; y < N; y++) { s.fx.push([]); for (var x = 0; x < N; x++) s.fx[y].push({ pop: -1, spawn: -1 }); }
+    return s;
+  }
+  function addRandom(spawnAnim) {
+    var e = empties(S.vals);
+    if (!e.length) return null;
+    var c = e[Math.floor(Math.random() * e.length)];
+    S.vals[c.y][c.x] = Math.random() < 0.9 ? 2 : 4;
+    S.fx[c.y][c.x].spawn = spawnAnim ? 0 : -1;
+    return c;
+  }
+  function resetBoard(s) {
+    S = s;
+    addRandom(true);
+    addRandom(true);
+  }
+  function score() { return S.demo ? S.score : G.score; }
+  function addScore(n) { if (S.demo) S.score += n; else G.addScore(n); }
+
+  function cellXY(x, y) { return { x: BX + GAP + x * (TS + GAP), y: BY + GAP + y * (TS + GAP) }; }
+
+  function tryMove(dir) {
+    if (S.anim) finishSlide();
+    if (S.modal || S.over) return false;
+    var r = slide(S.vals, dir);
+    if (!r.moved) {
+      S.bumpT = 0.14;
+      S.bumpDir = dir;
+      SFX.bump();
+      return false;
+    }
+    if (!S.demo && S.undoLeft > 0) S.undo = { vals: copyVals(S.vals), score: G.score, moves: S.moves };
+    for (var y = 0; y < N; y++) for (var x = 0; x < N; x++) { S.fx[y][x].pop = -1; S.fx[y][x].spawn = -1; }
+    S.anim = { t: 0, moves: r.moves, result: r, dir: dir };
+    S.vals = r.vals;
+    S.moves++;
+    SFX.slide();
+    return true;
+  }
+
+  function finishSlide() {
+    var a = S.anim;
+    if (!a) return;
+    S.anim = null;
+    var r = a.result;
+    var top = 0;
+    for (var i = 0; i < r.merges.length; i++) {
+      var m = r.merges[i];
+      S.fx[m.y][m.x].pop = 0;
+      top = Math.max(top, m.v);
+      var p = cellXY(m.x, m.y);
+      var st = tileStyle(m.v);
+      var n = m.v >= 128 ? 16 : 6;
+      G.burst(p.x + TS / 2, p.y + TS / 2, { n: S.demo ? Math.ceil(n / 2) : n, colors: [st.bg, mix(st.bg, "#ffffff", 0.6), "#ffffff"], speed: m.v >= 128 ? 120 : 70, life: 0.5, size: 2, drag: 0.85 });
+      if (!S.demo) S.popups.push({ text: "+" + m.v, x: p.x + TS / 2, y: p.y + 6, t: 0, color: m.v >= 128 ? "#ffffff" : C.gold });
+    }
+    if (S.popups.length > 10) S.popups.splice(0, S.popups.length - 10);
+    if (r.gained) {
+      addScore(r.gained);
+      S.scoreFlash = 0.35;
+      SFX.merge(top, r.merges.length);
+      if (!S.demo && r.gained > 0) S.popups.push({ text: "+" + r.gained, x: LEFT.x + LEFT.w / 2, y: 88, t: 0, color: C.gold, hud: true });
+      if (top >= 512) G.shake(top >= 2048 ? 5 : 2, 0.2);
+      if (top >= 256 && !S.demo) SFX.big();
+    }
+    var c = addRandom(true);
+    if (c) SFX.spawn();
+    if (!S.demo && top >= GOAL && !S.won) {
+      S.won = true;
+      var gp = cellXY(r.merges[0].x, r.merges[0].y);
+      for (var k = 0; k < r.merges.length; k++) if (r.merges[k].v >= GOAL) gp = cellXY(r.merges[k].x, r.merges[k].y);
+      G.flash("#ffe58a", 0.5, 0.55);
+      G.shake(6, 0.4);
+      G.burst(gp.x + TS / 2, gp.y + TS / 2, { n: 70, colors: ["#ffe58a", "#ffffff", "#ff8f5a", "#6bd0ff", "#ff5a7a"], speed: 220, life: 1.1, size: 2, gravity: 120 });
+      SFX.goal();
+      S.modal = { kind: "win", sel: 0, t: 0 };
+      return;
+    }
+    if (!canMove(S.vals)) {
+      if (S.demo) {
+        S.stuckT = 1.6;
+        return;
+      }
+      SFX.stuck();
+      if (S.undoLeft > 0 && S.undo) S.modal = { kind: "stuck", sel: 0, t: 0 };
+      else endGame();
+    }
+  }
+
+  function doUndo() {
+    if (S.demo || S.over) return false;
+    if (S.anim) finishSlide();
+    if (!S.undo || S.undoLeft <= 0) {
+      SFX.bump();
+      return false;
+    }
+    S.vals = copyVals(S.undo.vals);
+    G.score = S.undo.score;
+    S.moves = S.undo.moves;
+    S.undo = null;
+    S.undoLeft = 0;
+    S.modal = null;
+    for (var y = 0; y < N; y++) for (var x = 0; x < N; x++) { S.fx[y][x].pop = -1; S.fx[y][x].spawn = S.vals[y][x] ? 0.06 : -1; }
+    S.undoFlash = 0.5;
+    SFX.undo();
+    G.toast("UNDO USED");
+    return true;
+  }
+
+  function endGame() {
+    if (S.over) return;
+    S.over = true;
+    S.modal = null;
+    var best = maxTile(S.vals);
+    G.gameOver({
+      win: S.won,
+      message: S.won ? "YOU WIN!" : "NO MOVES LEFT",
+      sub: "BEST TILE " + best + "  ·  " + S.moves + " MOVES",
+    });
+  }
+
+  function newGame() {
+    resetBoard(newState(false));
+    S.rWas = true;
+    G.score = 0;
+    G.time = 0;
+    SFX.click();
+  }
+
+  // ------------------------------------------------------------------ AI (attract)
+  function aiMove() {
+    var prefs = [3, 0, 1, 2];
+    if (Math.random() < 0.15) prefs = [prefs[1], prefs[0], prefs[2], prefs[3]];
+    if (Math.random() < 0.08) prefs = [1, 3, 0, 2];
+    for (var i = 0; i < 4; i++) {
+      if (slide(S.vals, prefs[i]).moved) {
+        tryMove(prefs[i]);
+        return;
+      }
+    }
+  }
+
+  // ------------------------------------------------------------------ modal
+  function modalButtons() {
+    var m = S.modal;
+    var labels = m.kind === "win" ? ["KEEP GOING", "CASH OUT"] : ["UNDO", "FINISH"];
+    var bw = 96, gap = 10, total = bw * 2 + gap;
+    var x0 = Math.round(W / 2 - total / 2), y0 = BY + BW / 2 + 22;
+    return labels.map(function (l, i) { return { label: l, x: x0 + i * (bw + gap), y: y0, w: bw, h: 22 }; });
+  }
+  function modalChoose(i) {
+    var m = S.modal;
+    SFX.click();
+    if (m.kind === "win") {
+      if (i === 0) {
+        S.modal = null;
+        G.toast("ON TO 4096!");
+        if (!canMove(S.vals)) endGame();
+      } else endGame();
+    } else {
+      if (i === 0) doUndo();
+      else endGame();
+    }
+  }
+  function updateModal(dt) {
+    var m = S.modal, inp = G.input, pt = G.pointer;
+    m.t += dt;
+    if (m.t < 0.35) return;
+    if (inp.pressed("left") || inp.pressed("up")) { m.sel = 0; SFX.click(); }
+    if (inp.pressed("right") || inp.pressed("down")) { m.sel = 1; SFX.click(); }
+    var btns = modalButtons();
+    if (pt.moved && pt.type === "mouse") {
+      for (var i = 0; i < btns.length; i++) if (inBox(pt, btns[i])) m.sel = i;
+    }
+    if (!ptrLock && pt.tap) {
+      for (i = 0; i < btns.length; i++) if (inBox(pt, btns[i])) { modalChoose(i); return; }
+    }
+    // (in swipe mode a stray tap also pulses "a": only keys/pad confirm here)
+    if ((inp.pressed("a") || inp.pressed("start")) && !pt.tap) { modalChoose(m.sel); return; }
+    if (m.kind === "stuck" && (inp.pressed("b") || inp.pressed("c"))) doUndo();
+  }
+
+  // ------------------------------------------------------------------ tick
+  function tickFx(dt) {
+    for (var y = 0; y < N; y++) for (var x = 0; x < N; x++) {
+      var f = S.fx[y][x];
+      if (f.pop >= 0) { f.pop += dt; if (f.pop > POP) f.pop = -1; }
+      if (f.spawn >= 0) { f.spawn += dt; if (f.spawn > SPAWN + 0.06) f.spawn = -1; }
+    }
+    for (var i = S.popups.length - 1; i >= 0; i--) {
+      S.popups[i].t += dt;
+      if (S.popups[i].t > 0.8) S.popups.splice(i, 1);
+    }
+    if (S.bumpT > 0) S.bumpT -= dt;
+    if (S.undoFlash > 0) S.undoFlash -= dt;
+    if (S.scoreFlash > 0) S.scoreFlash -= dt;
+    if (S.newArm > 0) S.newArm -= dt;
+    if (S.anim) {
+      S.anim.t += dt;
+      if (S.anim.t >= SLIDE) finishSlide();
+    }
+  }
+
+  function update(g, dt) {
+    var inp = g.input, pt = g.pointer;
+    if (ptrLock) {
+      if (!pt.down && !pt.pressed && !pt.released) ptrLock = false;
+    }
+    tickFx(dt);
+    if (S.over) return;
+    if (S.modal) {
+      updateModal(dt);
+      return;
+    }
+    // buttons
+    var tapped = !ptrLock && pt.tap;
+    if (tapped && inBox(pt, UNDO_BTN)) { doUndo(); return; }
+    if (tapped && inBox(pt, NEW_BTN)) { pressNew(); return; }
+    if (inp.pressed("b") || inp.pressed("c")) { doUndo(); return; }
+    var rk = !!inp.keys.KeyR;
+    if (rk && !S.rWas) pressNew();
+    S.rWas = rk;
+    var dir = -1;
+    if (inp.pressed("left")) dir = 0;
+    else if (inp.pressed("right")) dir = 1;
+    else if (inp.pressed("up")) dir = 2;
+    else if (inp.pressed("down")) dir = 3;
+    if (dir >= 0) tryMove(dir);
+  }
+  function pressNew() {
+    if (S.newArm > 0) {
+      newGame();
+      G.toast("NEW GAME");
+    } else {
+      S.newArm = 2.2;
+      SFX.click();
+    }
+  }
+
+  function attract(g, dt) {
+    tickFx(dt);
+    if (S.stuckT > 0) {
+      S.stuckT -= dt;
+      if (S.stuckT <= 0) resetBoard(newState(true));
+      return;
+    }
+    S.aiT += dt;
+    if (S.aiT > 0.32 && !S.anim) {
+      S.aiT = 0;
+      aiMove();
+    }
+  }
+
+  // ------------------------------------------------------------------ drawing
+  function drawTile(ctx, v, px, py, scale, alpha) {
+    var img = tileImage(v);
+    var st = tileStyle(v);
+    var s = TS * scale;
+    var x = Math.round(px + (TS - s) / 2), y = Math.round(py + (TS - s) / 2);
+    if (st.glow) {
+      var gl = GLOW_IMG[v] || (GLOW_IMG[v] = glowImage(st.bg, 46, st.glow));
+      ctx.globalCompositeOperation = "lighter";
+      ctx.globalAlpha = alpha == null ? 1 : alpha;
+      ctx.drawImage(gl, Math.round(px + TS / 2 - 46), Math.round(py + TS / 2 - 46));
+      ctx.globalCompositeOperation = "source-over";
+    }
+    if (alpha != null) ctx.globalAlpha = alpha;
+    var sz = Math.round(s);
+    ctx.drawImage(img, x, y, sz, sz);
+    ctx.globalAlpha = 1;
+    if (v >= GOAL && scale > 0.9) {
+      // travelling shine on legendary tiles
+      var ph = (G.clock * 0.8) % 1.6;
+      if (ph < 1) {
+        ctx.save();
+        ctx.beginPath();
+        ctx.rect(x + 2, y + 2, sz - 4, sz - 6);
+        ctx.clip();
+        var sx = x - 30 + ph * (TS + 60);
+        ctx.fillStyle = "rgba(255,255,255,0.45)";
+        ctx.beginPath();
+        ctx.moveTo(sx, y);
+        ctx.lineTo(sx + 10, y);
+        ctx.lineTo(sx - 10, y + TS);
+        ctx.lineTo(sx - 20, y + TS);
+        ctx.closePath();
+        ctx.fill();
+        ctx.restore();
+      }
+    }
+  }
+
+  function drawBoard(ctx) {
+    var bx = BX, by = BY;
+    if (S.bumpT > 0) {
+      var k = Math.sin((S.bumpT / 0.14) * Math.PI) * 2;
+      var d = S.bumpDir;
+      bx += d === 0 ? -k : d === 1 ? k : 0;
+      by += d === 2 ? -k : d === 3 ? k : 0;
+    }
+    ctx.drawImage(BOARD, Math.round(bx) - 4, Math.round(by) - 4);
+    var ox = bx - BX, oy = by - BY;
+    if (S.anim) {
+      var e = easeOut(S.anim.t / SLIDE);
+      var ms = S.anim.moves;
+      for (var i = 0; i < ms.length; i++) {
+        var m = ms[i];
+        var a = cellXY(m.fx, m.fy), b = cellXY(m.tx, m.ty);
+        drawTile(ctx, m.v, a.x + (b.x - a.x) * e + ox, a.y + (b.y - a.y) * e + oy, 1);
+      }
+      return;
+    }
+    // static tiles, popping ones drawn last
+    var later = [];
+    for (var y = 0; y < N; y++) {
+      for (var x = 0; x < N; x++) {
+        var v = S.vals[y][x];
+        if (!v) continue;
+        var f = S.fx[y][x];
+        var p = cellXY(x, y);
+        if (f.pop >= 0) { later.push({ v: v, p: p, f: f }); continue; }
+        var sc = 1;
+        if (f.spawn >= 0) {
+          var st = f.spawn - 0.06;
+          if (st < 0) continue;
+          sc = 0.2 + 0.8 * easeBack(st / SPAWN);
+        }
+        drawTile(ctx, v, p.x + ox, p.y + oy, sc);
+      }
+    }
+    for (i = 0; i < later.length; i++) {
+      var L = later[i];
+      var pk = Math.sin(clamp01(L.f.pop / POP) * Math.PI) * 0.2;
+      drawTile(ctx, L.v, L.p.x + ox, L.p.y + oy, 1 + pk);
+    }
+    if (S.undoFlash > 0) {
+      ctx.fillStyle = rgba(C.blue, S.undoFlash * 0.35);
+      ctx.fillRect(BX, BY, BW, BW);
+    }
+  }
+
+  function miniTile(ctx, v, x, y, size) {
+    var st = tileStyle(v);
+    rrect(ctx, x, y, size, size, 3, mix(st.bg, "#000000", 0.38));
+    rrect(ctx, x, y, size, size - 2, 3, st.bg);
+    ctx.fillStyle = mix(st.bg, "#ffffff", 0.55);
+    ctx.fillRect(x + 3, y + 1, size - 6, 1);
+    if (v >= GOAL) {
+      var ls = legendStops(v);
+      var lg = ctx.createLinearGradient(x, y, x + size, y + size);
+      lg.addColorStop(0, ls[0]);
+      lg.addColorStop(0.5, ls[1]);
+      lg.addColorStop(1, ls[2]);
+      ctx.fillStyle = lg;
+      ctx.fillRect(x + 2, y + 2, size - 4, size - 6);
+    }
+    var s = String(v);
+    var sc = s.length <= 3 ? 2 : 1;
+    G.text(s, x + size / 2, y + Math.round((size - 2 - 7 * sc) / 2), { align: "center", scale: sc, color: st.fg, outline: st.outline });
+  }
+  function box(ctx, b, fill, edge) {
+    rrect(ctx, b.x, b.y + 2, b.w, b.h, 3, "rgba(0,0,0,0.35)");
+    rrect(ctx, b.x, b.y, b.w, b.h, 3, edge || C.boardEdge);
+    rrect(ctx, b.x + 1, b.y + 1, b.w - 2, b.h - 2, 3, fill || C.board);
+  }
+
+  function drawButton(ctx, b, label, active, hot, sub) {
+    var fill = !active ? "#2a2116" : hot ? "#ffcf6b" : "#4a3a26";
+    var edge = !active ? "#3a2f20" : hot ? "#fff0c4" : "#7a6040";
+    box(ctx, b, fill, edge);
+    var col = !active ? "#5d4b33" : hot ? "#2a1a06" : C.text;
+    G.text(label, b.x + b.w / 2, b.y + (sub ? 8 : Math.round(b.h / 2 - 3)), { align: "center", color: col });
+    if (sub) G.text(sub, b.x + b.w / 2, b.y + 22, { align: "center", color: !active ? "#4a3b28" : hot ? "#5a3a12" : C.label });
+  }
+
+  // static HUD lettering rendered once (text is the costliest thing we draw)
+  var HUD_TXT = null;
+  function hudText() {
+    if (HUD_TXT) return HUD_TXT;
+    var c = canvas(W, H), x = c.getContext("2d");
+    var T = function (s, px, py, o) { Arcade.text(x, s, px, py, o); };
+    T("MERGE", LEFT.x + LEFT.w / 2, 14, { scale: 3, align: "center", color: C.gold, shadow: C.orange });
+    T("REACH " + GOAL, LEFT.x + LEFT.w / 2, 40, { align: "center", color: C.dim });
+    T("SCORE", LEFT.x + LEFT.w / 2, 63, { align: "center", color: C.label });
+    T("BEST", LEFT.x + LEFT.w / 2, 111, { align: "center", color: C.label });
+    T("TOP TILE", LEFT.x + LEFT.w / 2, 159, { align: "center", color: C.label });
+    T("MOVES", RIGHT.x + RIGHT.w / 2, 14, { align: "center", color: C.label });
+    var hints = IS_TOUCH ? [["SWIPE", "SLIDE"], ["TAP", "BUTTONS"]] : [["ARROWS", "SLIDE"], ["U / Z", "UNDO"], ["R", "NEW GAME"]];
+    for (var i = 0; i < hints.length; i++) {
+      T(hints[i][0], RIGHT.x + 2, 128 + i * 14, { color: C.text });
+      T(hints[i][1], RIGHT.x + RIGHT.w - 2, 128 + i * 14, { color: C.dim, align: "right" });
+    }
+    T("LADDER", RIGHT.x + RIGHT.w / 2, 198, { align: "center", color: C.dim });
+    HUD_TXT = c;
+    return c;
+  }
+
+  function drawHud(g, ctx) {
+    var sb = { x: LEFT.x, y: 56, w: LEFT.w, h: 40 };
+    var bb = { x: LEFT.x, y: 104, w: LEFT.w, h: 40 };
+    var tb = { x: LEFT.x, y: 152, w: LEFT.w, h: 62 };
+    box(ctx, sb, S.scoreFlash > 0 ? mix(C.board, "#ffcf6b", S.scoreFlash) : C.board);
+    box(ctx, bb);
+    box(ctx, tb);
+    ctx.drawImage(hudText(), 0, 0);
+    var ss = String(score());
+    G.text(ss, sb.x + sb.w / 2, sb.y + 19, { align: "center", color: "#ffffff", scale: ss.length <= 6 ? 2 : 1 });
+    var best = String(Math.max(g.best, S.demo ? 0 : g.score));
+    G.text(best, bb.x + bb.w / 2, bb.y + 19, { align: "center", color: C.gold, scale: best.length <= 6 ? 2 : 1 });
+    var mt = maxTile(S.vals);
+    if (mt) miniTile(ctx, mt, tb.x + tb.w / 2 - 20, tb.y + 18, 40);
+    // goal progress bar (log scale)
+    var prog = mt ? Math.min(1, log2(mt) / log2(GOAL)) : 0;
+    ctx.fillStyle = "#1d160c";
+    ctx.fillRect(LEFT.x, 222, LEFT.w, 6);
+    var pg = ctx.createLinearGradient(LEFT.x, 0, LEFT.x + LEFT.w, 0);
+    pg.addColorStop(0, C.gold);
+    pg.addColorStop(0.6, C.orange);
+    pg.addColorStop(1, C.coral);
+    ctx.fillStyle = pg;
+    ctx.fillRect(LEFT.x, 222, Math.round(LEFT.w * prog), 6);
+    ctx.fillStyle = "rgba(255,255,255,0.45)";
+    ctx.fillRect(LEFT.x, 222, Math.round(LEFT.w * prog), 1);
+    G.text(S.won ? "GOAL REACHED!" : Math.round(prog * 100) + "% TO " + GOAL, LEFT.x + LEFT.w / 2, 233, { align: "center", color: S.won ? C.gold : C.dim });
+
+    // right column
+    G.text(String(S.moves), RIGHT.x + RIGHT.w / 2, 24, { align: "center", color: "#ffffff", scale: 2 });
+    var canUndo = !S.demo && S.undoLeft > 0 && !!S.undo && !S.over;
+    var pt = g.pointer;
+    var hotU = canUndo && pt.inside && pt.type === "mouse" && inBox(pt, UNDO_BTN);
+    drawButton(ctx, UNDO_BTN, "← UNDO", canUndo, hotU, S.undoLeft > 0 ? "1 LEFT" : "USED");
+    var hotN = !S.demo && pt.inside && pt.type === "mouse" && inBox(pt, NEW_BTN);
+    drawButton(ctx, NEW_BTN, S.newArm > 0 ? "SURE? AGAIN" : "NEW GAME", !S.demo, hotN || S.newArm > 0);
+    // tile ladder
+    var lx = RIGHT.x + 3, ly = 180;
+    var ladder = [2, 8, 32, 128, 512, 2048];
+    for (var i = 0; i < ladder.length; i++) {
+      var st = tileStyle(ladder[i]);
+      var reached = mt >= ladder[i];
+      rrect(ctx, lx + i * 15, ly, 13, 13, 2, reached ? st.bg : "#2a2116");
+      if (reached) {
+        ctx.fillStyle = "rgba(255,255,255,0.5)";
+        ctx.fillRect(lx + i * 15 + 2, ly + 1, 9, 1);
+      }
+    }
+  }
+
+  function drawModal(ctx) {
+    var m = S.modal;
+    var a = clamp01(m.t / 0.3);
+    ctx.fillStyle = "rgba(20,16,10," + 0.7 * a + ")";
+    ctx.fillRect(BX, BY, BW, BW);
+    var title = m.kind === "win" ? GOAL + "!" : "NO MOVES";
+    var sub = m.kind === "win" ? "YOU MADE IT. KEEP GOING?" : "ONE UNDO LEFT. USE IT?";
+    var drop = Math.round((1 - easeBack(m.t / 0.4)) * -16);
+    G.text(title, W / 2, BY + BW / 2 - 40 + drop, { scale: 4, align: "center", color: m.kind === "win" ? "#ffe58a" : "#ffffff", shadow: m.kind === "win" ? C.orange : C.coral, alpha: a });
+    G.text(sub, W / 2, BY + BW / 2 + 2, { align: "center", color: C.text, alpha: a });
+    if (m.t < 0.35) return;
+    var btns = modalButtons();
+    for (var i = 0; i < btns.length; i++) drawButton(ctx, btns[i], btns[i].label, true, m.sel === i);
+  }
+
+  function drawMotes(ctx, t) {
+    for (var i = 0; i < 34; i++) {
+      var sp = 3 + (i % 5) * 1.6;
+      var x = (i * 131.7 + Math.sin(t * 0.4 + i * 2.1) * 10) % W;
+      var y = H - ((i * 71.3 + t * sp) % (H + 8)) + 4;
+      var a = 0.25 + 0.25 * Math.sin(t * 1.7 + i);
+      ctx.fillStyle = i % 4 === 0 ? "rgba(255,143,90," + a + ")" : "rgba(255,207,107," + a + ")";
+      ctx.fillRect(Math.round(x), Math.round(y), i % 6 === 0 ? 2 : 1, i % 6 === 0 ? 2 : 1);
+    }
+  }
+
+  function draw(g, ctx) {
+    ctx.drawImage(BG, 0, 0);
+    drawMotes(ctx, g.clock);
+    drawBoard(ctx);
+    drawHud(g, ctx);
+    for (var i = 0; i < S.popups.length; i++) {
+      var p = S.popups[i];
+      var e = easeOut(p.t / 0.8);
+      G.text(p.text, p.x, Math.round(p.y - e * (p.hud ? 14 : 18)), { align: "center", color: p.color, alpha: 1 - clamp01((p.t - 0.45) / 0.35), outline: "#2a1a06", scale: p.hud ? 1 : 1 });
+    }
+    if (S.modal) drawModal(ctx);
+  }
+
+  // ------------------------------------------------------------------ boot
+  var IS_TOUCH = false;
+  try {
+    IS_TOUCH = ("ontouchstart" in window || (navigator.maxTouchPoints || 0) > 0) && !!window.matchMedia && window.matchMedia("(pointer: coarse)").matches;
+  } catch (e) { IS_TOUCH = false; }
+
+  Arcade.run({
+    id: "merge",
+    title: "Merge",
+    tagline: "Two become one. Again.",
+    accent: "#ffcf6b",
+    width: W,
+    height: H,
+    bg: "#14100a",
+    touch: "swipe",
+    keys: { KeyU: "b", KeyZ: "b", Backspace: "b" },
+    controls: IS_TOUCH ? [["SWIPE", "SLIDE TILES"], ["TAP UNDO", "ONCE PER GAME"]] : [["ARROWS/WASD", "SLIDE"], ["U", "UNDO (ONCE)"], ["R", "NEW GAME"]],
+
+    init: function (g) {
+      G = g;
+      BG = makeBackground();
+      BOARD = makeBoard();
+      [2, 4, 8, 16, 32, 64, 128, 256, 512, 1024, 2048].forEach(tileImage);
+      resetBoard(newState(true));
+    },
+    start: function (g) {
+      resetBoard(newState(false));
+      ptrLock = true;
+    },
+    attract: attract,
+    update: update,
+    draw: draw,
+  });
+})();
+</script>
+</body>
+</html>

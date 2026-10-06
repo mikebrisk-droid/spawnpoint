@@ -1,0 +1,832 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover,user-scalable=no">
+<title>Air Puck</title>
+</head>
+<body>
+<script src="../_shared/arcade.js"></script>
+<script>
+(function () {
+  "use strict";
+
+  // ------------------------------------------------------------------ table
+  var W = 320, H = 180;
+  var TOP = 26, BOT = 168, LEFT = 14, RIGHT = 306, CENTER = 160;
+  var GOAL_C = 97, GOAL_HALF = 26, GOAL_T = GOAL_C - GOAL_HALF, GOAL_B = GOAL_C + GOAL_HALF;
+  var PR = 6, MR = 10;
+  var MAXV = 560;
+  var WIN = 7;
+  var SUB = 8;
+
+  var C = {
+    ink: "#04121f", deep: "#0e2f4f", blue: "#48c6ff", red: "#ff4f6b", ice: "#e8f6ff", gold: "#ffd23f",
+    blueD: "#1b6fa8", redD: "#a3243b",
+  };
+
+  // ------------------------------------------------------------------ helpers
+  function hexRgb(c) { var n = parseInt(c.slice(1), 16); return [(n >> 16) & 255, (n >> 8) & 255, n & 255]; }
+  function rgba(c, a) { var h = hexRgb(c); return "rgba(" + h[0] + "," + h[1] + "," + h[2] + "," + a + ")"; }
+  function mix(a, b, t) {
+    var A = hexRgb(a), B = hexRgb(b), s = "#";
+    for (var i = 0; i < 3; i++) { var v = Math.round(A[i] + (B[i] - A[i]) * t); s += (v < 16 ? "0" : "") + v.toString(16); }
+    return s;
+  }
+  function mk(w, h) { var c = document.createElement("canvas"); c.width = w; c.height = h; return c; }
+  function glowSprite(color, r, a) {
+    var c = mk(r * 2, r * 2), x = c.getContext("2d");
+    var gr = x.createRadialGradient(r, r, 0, r, r, r);
+    gr.addColorStop(0, rgba(color, a));
+    gr.addColorStop(1, rgba(color, 0));
+    x.fillStyle = gr;
+    x.fillRect(0, 0, r * 2, r * 2);
+    return c;
+  }
+  function addGlow(ctx, spr, x, y, alpha) {
+    if (alpha <= 0.01) return;
+    ctx.globalCompositeOperation = "lighter";
+    ctx.globalAlpha = Math.min(1, alpha);
+    ctx.drawImage(spr, Math.round(x - spr.width / 2), Math.round(y - spr.height / 2));
+    ctx.globalAlpha = 1;
+    ctx.globalCompositeOperation = "source-over";
+  }
+  function clamp(v, a, b) { return v < a ? a : v > b ? b : v; }
+  function disc(x, cx, cy, r, col) {
+    x.fillStyle = col;
+    for (var dy = -Math.ceil(r); dy <= Math.ceil(r); dy++) {
+      var span = r * r - dy * dy;
+      if (span < 0) continue;
+      var hw = Math.floor(Math.sqrt(span));
+      x.fillRect(Math.round(cx - hw), Math.round(cy + dy), hw * 2 + 1, 1);
+    }
+  }
+
+  // ------------------------------------------------------------------ audio
+  var au = { n: null, level: -1 };
+  function audioStart(g) {
+    if (au.n) return;
+    var a = g.audio;
+    if (!a) return;
+    try {
+      var ac = a.ctx, sr = ac.sampleRate, len = Math.floor(sr * 2);
+      var buf = ac.createBuffer(1, len, sr), d = buf.getChannelData(0);
+      for (var i = 0; i < len; i++) d[i] = Math.random() * 2 - 1;
+      var src = ac.createBufferSource();
+      src.buffer = buf;
+      src.loop = true;
+      var lp = ac.createBiquadFilter();
+      lp.type = "lowpass";
+      lp.frequency.value = 260;
+      var gain = ac.createGain();
+      gain.gain.value = 0;
+      src.connect(lp);
+      lp.connect(gain);
+      gain.connect(a.out);
+      src.start();
+      au.n = { ac: ac, gain: gain, buf: buf, out: a.out };
+    } catch (e) {
+      au.n = null;
+    }
+  }
+  function humLevel(v) {
+    if (!au.n || au.level === v) return;
+    au.level = v;
+    try { au.n.gain.gain.setTargetAtTime(v, au.n.ac.currentTime, 0.3); } catch (e) { /* ignore */ }
+  }
+  function cheer(vol, dur) {
+    var n = au.n;
+    if (!n) return;
+    try {
+      var ac = n.ac, t = ac.currentTime;
+      var src = ac.createBufferSource();
+      src.buffer = n.buf;
+      src.loop = true;
+      var bp = ac.createBiquadFilter();
+      bp.type = "bandpass";
+      bp.Q.value = 0.7;
+      bp.frequency.setValueAtTime(800, t);
+      bp.frequency.linearRampToValueAtTime(1500, t + dur * 0.5);
+      var gn = ac.createGain();
+      gn.gain.setValueAtTime(0.0001, t);
+      gn.gain.linearRampToValueAtTime(vol, t + 0.12);
+      gn.gain.setValueAtTime(vol, t + dur * 0.4);
+      gn.gain.exponentialRampToValueAtTime(0.0001, t + dur);
+      src.connect(bp);
+      bp.connect(gn);
+      gn.connect(n.out);
+      src.start(t, Math.random());
+      src.stop(t + dur + 0.05);
+    } catch (e) { /* ignore */ }
+  }
+
+  // ------------------------------------------------------------------ art
+  var tableImg, puckImg, malletBlue, malletRed, glowBlue, glowRed, glowGold, glowIce, trailImgs = [];
+
+  function makeMallet(col, dark) {
+    var c = mk(MR * 2 + 3, MR * 2 + 3), x = c.getContext("2d"), o = MR + 1;
+    disc(x, o + 1, o + 1, MR, "rgba(0,0,0,0.35)");
+    disc(x, o, o, MR, dark);
+    disc(x, o, o, MR - 1, col);
+    disc(x, o, o, MR - 3, dark);
+    disc(x, o, o, MR - 4, mix(col, "#ffffff", 0.1));
+    disc(x, o - 1, o - 1, 4, mix(col, "#ffffff", 0.35));
+    disc(x, o - 2, o - 2, 2, mix(col, "#ffffff", 0.7));
+    x.fillStyle = "#ffffff";
+    x.fillRect(o - 6, o - 6, 2, 1);
+    x.fillRect(o - 7, o - 5, 1, 2);
+    return c;
+  }
+  function makePuck() {
+    var c = mk(PR * 2 + 3, PR * 2 + 3), x = c.getContext("2d"), o = PR + 1;
+    disc(x, o + 1, o + 1, PR, "rgba(0,0,0,0.35)");
+    disc(x, o, o, PR, "#b88a12");
+    disc(x, o, o, PR - 1, C.gold);
+    disc(x, o, o, PR - 3, "#ffe57a");
+    x.fillStyle = "#fff6c8";
+    x.fillRect(o - 3, o - 3, 2, 1);
+    x.fillRect(o - 4, o - 2, 1, 1);
+    return c;
+  }
+
+  function makeTable() {
+    var c = mk(W, H), x = c.getContext("2d");
+    x.fillStyle = C.ink;
+    x.fillRect(0, 0, W, H);
+    // Arcade floor hint under the table.
+    var fg = x.createRadialGradient(160, 100, 40, 160, 100, 220);
+    fg.addColorStop(0, "rgba(72,198,255,0.10)");
+    fg.addColorStop(1, "rgba(0,0,0,0)");
+    x.fillStyle = fg;
+    x.fillRect(0, 0, W, H);
+    // Table body (rail base).
+    x.fillStyle = "#0a2238";
+    x.fillRect(LEFT - 7, TOP - 7, RIGHT - LEFT + 14, BOT - TOP + 14);
+    x.fillStyle = "#123a5e";
+    x.fillRect(LEFT - 6, TOP - 6, RIGHT - LEFT + 12, BOT - TOP + 12);
+    // Playfield: glossy ice blue gradient.
+    for (var y = TOP; y < BOT; y++) {
+      var t = (y - TOP) / (BOT - TOP);
+      x.fillStyle = mix("#b9e6ff", "#7cc9f2", Math.abs(t - 0.35) * 1.4);
+      x.fillRect(LEFT, y, RIGHT - LEFT, 1);
+    }
+    var hl = x.createRadialGradient(130, 60, 10, 140, 70, 190);
+    hl.addColorStop(0, "rgba(255,255,255,0.35)");
+    hl.addColorStop(0.5, "rgba(255,255,255,0.06)");
+    hl.addColorStop(1, "rgba(10,40,80,0.25)");
+    x.fillStyle = hl;
+    x.fillRect(LEFT, TOP, RIGHT - LEFT, BOT - TOP);
+    // Diagonal gloss streaks.
+    x.fillStyle = "rgba(255,255,255,0.10)";
+    for (var i = 0; i < 40; i++) x.fillRect(LEFT + 40 + i, TOP + 4 + i * 2, 18, 1);
+    x.fillStyle = "rgba(255,255,255,0.06)";
+    for (i = 0; i < 30; i++) x.fillRect(LEFT + 180 + i, TOP + 10 + i * 3, 10, 1);
+    // Air holes.
+    x.fillStyle = "rgba(20,70,120,0.28)";
+    for (var hy = TOP + 5; hy < BOT - 2; hy += 7) for (var hx = LEFT + 5 + ((hy / 7) & 1) * 3; hx < RIGHT - 2; hx += 7) x.fillRect(hx, hy, 1, 1);
+    // Markings: center line, circle, creases.
+    x.fillStyle = rgba(C.red, 0.55);
+    for (y = TOP; y < BOT; y += 4) x.fillRect(CENTER - 1, y, 2, 2);
+    function ringPx(cx, cy, r, col, from, to) {
+      x.fillStyle = col;
+      var n = Math.ceil(r * 7);
+      for (var k = 0; k < n; k++) {
+        var a = from + ((to - from) * k) / n;
+        x.fillRect(Math.round(cx + Math.cos(a) * r), Math.round(cy + Math.sin(a) * r), 1, 1);
+      }
+    }
+    ringPx(CENTER, GOAL_C, 22, rgba(C.red, 0.55), 0, Math.PI * 2);
+    ringPx(CENTER, GOAL_C, 21, rgba(C.red, 0.35), 0, Math.PI * 2);
+    ringPx(LEFT, GOAL_C, 34, rgba(C.blueD, 0.7), -Math.PI / 2, Math.PI / 2);
+    ringPx(LEFT, GOAL_C, 33, rgba(C.blueD, 0.4), -Math.PI / 2, Math.PI / 2);
+    ringPx(RIGHT, GOAL_C, 34, rgba(C.redD, 0.7), Math.PI / 2, Math.PI * 1.5);
+    ringPx(RIGHT, GOAL_C, 33, rgba(C.redD, 0.4), Math.PI / 2, Math.PI * 1.5);
+    x.fillStyle = rgba(C.blueD, 0.35);
+    x.fillRect(LEFT + 70, TOP, 1, BOT - TOP);
+    x.fillStyle = rgba(C.redD, 0.35);
+    x.fillRect(RIGHT - 71, TOP, 1, BOT - TOP);
+    // Logo in the center.
+    x.fillStyle = "rgba(14,47,79,0.18)";
+    disc(x, CENTER, GOAL_C, 9, "rgba(14,47,79,0.16)");
+    // Goal pockets.
+    x.fillStyle = "#02080f";
+    x.fillRect(LEFT - 7, GOAL_T, 7, GOAL_B - GOAL_T);
+    x.fillRect(RIGHT, GOAL_T, 7, GOAL_B - GOAL_T);
+    // Rails (inner edge darker lip).
+    x.fillStyle = "#0b2b47";
+    x.fillRect(LEFT, TOP - 1, RIGHT - LEFT, 1);
+    x.fillRect(LEFT, BOT, RIGHT - LEFT, 1);
+    x.fillRect(LEFT - 1, TOP, 1, GOAL_T - TOP);
+    x.fillRect(LEFT - 1, GOAL_B, 1, BOT - GOAL_B);
+    x.fillRect(RIGHT, TOP, 1, GOAL_T - TOP);
+    x.fillRect(RIGHT, GOAL_B, 1, BOT - GOAL_B);
+    // Corner bolts.
+    [[LEFT - 4, TOP - 4], [RIGHT + 3, TOP - 4], [LEFT - 4, BOT + 3], [RIGHT + 3, BOT + 3]].forEach(function (p) {
+      x.fillStyle = "#5d7f9c";
+      x.fillRect(p[0], p[1], 2, 2);
+    });
+    return c;
+  }
+
+  // ------------------------------------------------------------------ state
+  var puck, me, cpu, score, phase, phaseT, serveSide, trail, trailN, demo, rimFlash, pops, banner, hitstop, stall;
+  var ptrMode, lastToucher, bankFlag, streak, rally, stats, lastTier, stallX = 0, stallY = 0;
+
+  function newMallet(side) {
+    return {
+      side: side, x: side < 0 ? LEFT + 40 : RIGHT - 40, y: GOAL_C, vx: 0, vy: 0, px: 0, py: 0,
+      tx: 0, ty: 0, plan: null, planT: 0, dash: 0, dashCd: 0, dashX: 0, dashY: 0,
+    };
+  }
+
+  function reset(g, isDemo) {
+    demo = isDemo;
+    puck = { x: CENTER, y: GOAL_C, vx: 0, vy: 0 };
+    me = newMallet(-1);
+    cpu = newMallet(1);
+    score = [0, 0];
+    trail = [];
+    for (var i = 0; i < 12; i++) trail.push({ x: CENTER, y: GOAL_C });
+    trailN = 0;
+    rimFlash = [];
+    pops = [];
+    banner = null;
+    hitstop = 0;
+    stall = 0;
+    ptrMode = false;
+    lastToucher = 0;
+    bankFlag = false;
+    streak = 0;
+    rally = 0;
+    stats = { maxSpeed: 0 };
+    lastTier = 0;
+    serve(g, g.chance(0.5) ? -1 : 1);
+  }
+
+  function serve(g, side) {
+    serveSide = side;
+    puck.x = CENTER + side * 62;
+    puck.y = GOAL_C;
+    puck.vx = puck.vy = 0;
+    for (var i = 0; i < trail.length; i++) { trail[i].x = puck.x; trail[i].y = puck.y; }
+    phase = "ready";
+    phaseT = 0;
+    stall = 0;
+    stallX = puck.x;
+    stallY = puck.y;
+    bankFlag = false;
+    lastToucher = 0;
+    rally = 0;
+    me.plan = cpu.plan = null;
+  }
+
+  function difficulty() {
+    var lead = score[0] - score[1];
+    return clamp(0.32 + 0.11 * lead + 0.035 * (score[0] + score[1]), 0.2, 1);
+  }
+
+  // ------------------------------------------------------------------ physics
+  function limitMallet(m) {
+    var minX = m.side < 0 ? LEFT + MR : CENTER + MR;
+    var maxX = m.side < 0 ? CENTER - MR : RIGHT - MR;
+    m.x = clamp(m.x, minX, maxX);
+    m.y = clamp(m.y, TOP + MR, BOT - MR);
+  }
+
+  function collideMallet(g, m, h) {
+    var dx = puck.x - m.x, dy = puck.y - m.y, R = PR + MR, d2 = dx * dx + dy * dy;
+    if (d2 >= R * R) return;
+    var d = Math.sqrt(d2) || 0.001, nx = dx / d, ny = dy / d;
+    if (d2 < 1e-6) { nx = m.side < 0 ? 1 : -1; ny = 0; }
+    puck.x = m.x + nx * R;
+    puck.y = m.y + ny * R;
+    var mvx = m.vx, mvy = m.vy;
+    var rvx = puck.vx - mvx, rvy = puck.vy - mvy, vn = rvx * nx + rvy * ny;
+    if (vn < 0) {
+      var e = 0.9;
+      puck.vx -= (1 + e) * vn * nx;
+      puck.vy -= (1 + e) * vn * ny;
+      var sp = Math.hypot(puck.vx, puck.vy);
+      if (sp > MAXV) { puck.vx *= MAXV / sp; puck.vy *= MAXV / sp; sp = MAXV; }
+      var imp = -vn;
+      lastToucher = m.side;
+      bankFlag = false;
+      rally++;
+      if (imp > 40) {
+        var hx = m.x + nx * MR, hy = m.y + ny * MR;
+        g.burst(hx, hy, { n: 4 + Math.min(10, (imp / 50) | 0), colors: [m.side < 0 ? C.blue : C.red, C.ice, C.gold], speed: 60 + imp * 0.2, life: 0.35 });
+        if (!demo) {
+          g.noise({ dur: 0.035, filter: 5200, vol: clamp(imp / 500, 0.08, 0.5) });
+          g.tone({ freq: 620 + imp * 0.8, dur: 0.045, type: "square", vol: clamp(imp / 900, 0.05, 0.25) });
+        }
+        if (imp > 420) {
+          hitstop = 3;
+          g.shake(3, 0.15);
+          if (!demo) g.tone({ freq: 180, to: 90, dur: 0.12, type: "sawtooth", vol: 0.18 });
+        } else if (imp > 250) g.shake(1.5, 0.08);
+      }
+    }
+  }
+
+  function wallHit(g, x, y, imp, side) {
+    if (imp < 30) return;
+    bankFlag = true;
+    rimFlash.push({ x: x, y: y, t: 0, c: side });
+    if (rimFlash.length > 8) rimFlash.shift();
+    if (!demo) {
+      g.tone({ freq: 360 + Math.random() * 60, dur: 0.03, type: "triangle", vol: clamp(imp / 900, 0.05, 0.3) });
+      g.noise({ dur: 0.02, filter: 2500, vol: clamp(imp / 1400, 0.03, 0.2) });
+    }
+  }
+
+  function collidePost(g, px, py) {
+    var dx = puck.x - px, dy = puck.y - py, d2 = dx * dx + dy * dy;
+    if (d2 >= PR * PR || d2 < 1e-6) return;
+    var d = Math.sqrt(d2), nx = dx / d, ny = dy / d;
+    puck.x = px + nx * PR;
+    puck.y = py + ny * PR;
+    var vn = puck.vx * nx + puck.vy * ny;
+    if (vn < 0) {
+      puck.vx -= 1.85 * vn * nx;
+      puck.vy -= 1.85 * vn * ny;
+      wallHit(g, px, py, -vn, px < CENTER ? -1 : 1);
+    }
+  }
+
+  function walls(g) {
+    var e = 0.88, imp;
+    if (puck.y - PR < TOP) { imp = -puck.vy; puck.y = TOP + PR; if (puck.vy < 0) { puck.vy = -puck.vy * e; wallHit(g, puck.x, TOP, imp, puck.x < CENTER ? -1 : 1); } }
+    if (puck.y + PR > BOT) { imp = puck.vy; puck.y = BOT - PR; if (puck.vy > 0) { puck.vy = -puck.vy * e; wallHit(g, puck.x, BOT, imp, puck.x < CENTER ? -1 : 1); } }
+    var inMouth = puck.y > GOAL_T && puck.y < GOAL_B;
+    if (!inMouth) {
+      if (puck.x - PR < LEFT) { imp = -puck.vx; puck.x = LEFT + PR; if (puck.vx < 0) { puck.vx = -puck.vx * e; wallHit(g, LEFT, puck.y, imp, -1); } }
+      if (puck.x + PR > RIGHT) { imp = puck.vx; puck.x = RIGHT - PR; if (puck.vx > 0) { puck.vx = -puck.vx * e; wallHit(g, RIGHT, puck.y, imp, 1); } }
+    } else if (puck.x < LEFT || puck.x > RIGHT) {
+      // Inside the pocket: keep between the pocket walls.
+      puck.y = clamp(puck.y, GOAL_T + PR, GOAL_B - PR);
+    }
+    collidePost(g, LEFT, GOAL_T);
+    collidePost(g, LEFT, GOAL_B);
+    collidePost(g, RIGHT, GOAL_T);
+    collidePost(g, RIGHT, GOAL_B);
+  }
+
+  function moveMallet(m, dt, maxSpeed, accel) {
+    var dx = m.tx - m.x, dy = m.ty - m.y;
+    var dvx = dx * 14, dvy = dy * 14;
+    var sp = Math.hypot(dvx, dvy);
+    if (sp > maxSpeed) { dvx *= maxSpeed / sp; dvy *= maxSpeed / sp; }
+    var ax = dvx - m.vx, ay = dvy - m.vy, al = Math.hypot(ax, ay), lim = accel * dt;
+    if (al > lim) { ax *= lim / al; ay *= lim / al; }
+    m.vx += ax;
+    m.vy += ay;
+  }
+
+  function physics(g, dt) {
+    var h = dt / SUB;
+    for (var s = 0; s < SUB; s++) {
+      // Integrate mallets (velocity used for impulse transfer).
+      for (var k = 0; k < 2; k++) {
+        var m = k ? cpu : me;
+        var ox = m.x, oy = m.y;
+        m.x += m.vx * h;
+        m.y += m.vy * h;
+        limitMallet(m);
+        // effective velocity after clamping
+        m.vx = (m.x - ox) / h;
+        m.vy = (m.y - oy) / h;
+      }
+      puck.x += puck.vx * h;
+      puck.y += puck.vy * h;
+      collideMallet(g, me, h);
+      collideMallet(g, cpu, h);
+      walls(g);
+      // If the puck is pinned against a rail, push the mallet back instead.
+      for (k = 0; k < 2; k++) {
+        m = k ? cpu : me;
+        var dx = puck.x - m.x, dy = puck.y - m.y, R = PR + MR, d2 = dx * dx + dy * dy;
+        if (d2 < R * R - 0.5) {
+          var d = Math.sqrt(d2) || 0.001;
+          m.x = puck.x - (dx / d) * R;
+          m.y = puck.y - (dy / d) * R;
+        }
+      }
+      if (checkGoal(g)) return;
+    }
+    var fr = Math.pow(0.985, dt * 10);
+    puck.vx *= fr;
+    puck.vy *= fr;
+    var sp = Math.hypot(puck.vx, puck.vy);
+    if (sp > MAXV) { puck.vx *= MAXV / sp; puck.vy *= MAXV / sp; }
+    stats.maxSpeed = Math.max(stats.maxSpeed, sp);
+  }
+
+  function checkGoal(g) {
+    var who = 0;
+    if (puck.x < LEFT - PR - 1) who = 1;      // CPU scores in the left goal
+    else if (puck.x > RIGHT + PR + 1) who = -1; // player scores
+    if (!who) return false;
+    var idx = who < 0 ? 0 : 1;
+    score[idx]++;
+    var speed = Math.hypot(puck.vx, puck.vy);
+    phase = "goal";
+    phaseT = 0;
+    var col = who < 0 ? C.blue : C.red;
+    var gx = who < 0 ? RIGHT + 3 : LEFT - 3;
+    g.burst(gx, puck.y, { n: 40, colors: [col, C.ice, C.gold], speed: 160, life: 0.8, angle: who < 0 ? Math.PI : 0, spread: 2.4 });
+    g.shake(5, 0.35);
+    g.flash(col, 0.3, 0.3);
+    var label = "GOAL!", extra = 0, sub = "";
+    if (who < 0) {
+      streak++;
+      if (speed > 430) { label = "SLAPSHOT!"; extra += 50; }
+      if (bankFlag) { sub = "BANK SHOT +25"; extra += 25; }
+      if (streak >= 3) sub = (sub ? sub + "  " : "") + streak + " IN A ROW";
+      if (!demo) {
+        g.addScore(100 + extra + (streak - 1) * 20);
+        pops.push({ x: CENTER, y: 60, t: 0, text: "+" + (100 + extra + (streak - 1) * 20) });
+      }
+    } else {
+      streak = 0;
+      label = "CPU SCORES";
+    }
+    banner = { text: label, sub: sub, color: who < 0 ? C.blue : C.red, t: 0 };
+    if (!demo) {
+      g.tone({ freq: 880, to: 220, dur: 0.6, type: "sawtooth", vol: 0.2 });
+      if (who < 0) {
+        [523, 659, 784, 1047].forEach(function (f, i) { g.tone({ freq: f, dur: 0.1, vol: 0.22, type: "square", delay: 0.12 + i * 0.07 }); });
+        cheer(0.3, 1.8);
+      } else {
+        g.tone({ freq: 300, to: 150, dur: 0.5, type: "triangle", vol: 0.2, delay: 0.1 });
+        cheer(0.1, 1.0);
+      }
+    }
+    serveSide = who < 0 ? 1 : -1; // conceding side serves
+    var tier = difficulty() > 0.8 ? 2 : difficulty() > 0.55 ? 1 : 0;
+    if (!demo && tier > lastTier) banner.sub = tier === 2 ? "CPU GOES FIERCE" : "CPU SHARPENS UP";
+    lastTier = Math.max(lastTier, tier);
+    return true;
+  }
+
+  // ------------------------------------------------------------------ AI
+  function predictY(atX, maxT) {
+    var x = puck.x, y = puck.y, vx = puck.vx, vy = puck.vy;
+    if (Math.abs(vx) < 1) return y;
+    var t = (atX - x) / vx;
+    if (t < 0 || t > maxT) return null;
+    var yy = y + vy * t;
+    var span = BOT - TOP - 2 * PR;
+    var rel = yy - (TOP + PR);
+    var m = ((rel % (2 * span)) + 2 * span) % (2 * span);
+    return TOP + PR + (m > span ? 2 * span - m : m);
+  }
+
+  function aiControl(g, m, dt, skill) {
+    var side = m.side;
+    var mine = side > 0 ? puck.x > CENTER - 4 : puck.x < CENTER + 4;
+    var homeX = side > 0 ? RIGHT - 30 : LEFT + 30;
+    var minX = side > 0 ? CENTER + MR : LEFT + MR, maxX = side > 0 ? RIGHT - MR : CENTER - MR;
+    var coming = side > 0 ? puck.vx > 30 : puck.vx < -30;
+    var speed = Math.hypot(puck.vx, puck.vy);
+    m.planT -= dt;
+    if (!m.plan || m.planT <= 0) {
+      // Pick an aim: straight at goal or a bank off a rail.
+      var r = g.rand();
+      var goalX = side > 0 ? LEFT - 20 : RIGHT + 20;
+      var aimY = GOAL_C + g.rand(-14, 14);
+      if (r < 0.25 * skill) aimY = 2 * TOP - aimY + 40;
+      else if (r < 0.5 * skill) aimY = 2 * BOT - aimY - 40;
+      m.plan = { gx: goalX, gy: aimY, err: (1 - skill) * g.rand(-10, 10) };
+      m.planT = 0.35 + (1 - skill) * 0.35;
+    }
+    var tx = homeX, ty = GOAL_C;
+    if (mine && !(coming && speed > 260 && Math.abs(puck.x - homeX) > 60)) {
+      // Attack: get behind the puck relative to the aim, then drive through it.
+      var lead = 0.05 + 0.05 * skill;
+      var px = puck.x + puck.vx * lead, py = puck.y + puck.vy * lead;
+      var dirs = [[m.plan.gx - px, m.plan.gy + m.plan.err - py], [m.plan.gx - px, GOAL_C - py], [-side * 0.4, -1], [-side * 0.4, 1], [-side, 0.0]];
+      var chosen = null;
+      for (var i = 0; i < dirs.length; i++) {
+        var dl = Math.hypot(dirs[i][0], dirs[i][1]);
+        var ux = dirs[i][0] / dl, uy = dirs[i][1] / dl;
+        var ax = px - ux * (PR + MR + 3), ay = py - uy * (PR + MR + 3);
+        if (ax >= minX - 1 && ax <= maxX + 1 && ay >= TOP + MR - 1 && ay <= BOT - MR + 1) { chosen = [ux, uy, ax, ay]; break; }
+      }
+      if (!chosen) {
+        // Puck is jammed against my back rail: back off and let the air free it.
+        var cx0 = CENTER - puck.x, cy0 = GOAL_C - puck.y, cl = Math.hypot(cx0, cy0) || 1;
+        tx = puck.x + (cx0 / cl) * 34;
+        ty = puck.y + (cy0 / cl) * 34;
+      } else {
+        var relx = m.x - px, rely = m.y - py;
+        var along = relx * chosen[0] + rely * chosen[1];
+        var lat = Math.abs(relx * chosen[1] - rely * chosen[0]);
+        if (along < -(PR + MR) * 0.6 && lat < 6 + 6 * (1 - skill)) {
+          tx = px + chosen[0] * 30;
+          ty = py + chosen[1] * 30;
+        } else {
+          tx = chosen[2];
+          ty = chosen[3];
+          // Don't plough through the puck on the way: sidestep if it's in the path.
+          var bx = tx - m.x, by = ty - m.y, bl = Math.hypot(bx, by) || 1;
+          var cx = puck.x - m.x, cy = puck.y - m.y;
+          var proj = (cx * bx + cy * by) / bl;
+          var perp = Math.abs(cx * by - cy * bx) / bl;
+          if (proj > 0 && proj < bl && perp < PR + MR + 2) {
+            var sx = -by / bl, sy = bx / bl;
+            if ((cx * sx + cy * sy) > 0) { sx = -sx; sy = -sy; }
+            tx = m.x + bx * 0.5 + sx * (PR + MR + 6);
+            ty = m.y + by * 0.5 + sy * (PR + MR + 6);
+          }
+        }
+      }
+    } else if (coming) {
+      var py2 = predictY(homeX, 2.0);
+      ty = py2 == null ? GOAL_C : GOAL_C + (py2 - GOAL_C) * (0.55 + 0.35 * skill);
+      tx = homeX;
+    } else {
+      tx = homeX;
+      ty = GOAL_C + (puck.y - GOAL_C) * 0.35;
+    }
+    m.tx = clamp(tx, minX, maxX);
+    m.ty = clamp(ty, TOP + MR, BOT - MR);
+    moveMallet(m, dt, 250 + 390 * skill, 2600 + 2600 * skill);
+  }
+
+  function goHome(m, dt) {
+    m.tx = m.side > 0 ? RIGHT - 30 : LEFT + 30;
+    m.ty = GOAL_C;
+    moveMallet(m, dt, 300, 3000);
+  }
+
+  // ------------------------------------------------------------------ player
+  function playerControl(g, dt) {
+    var inp = g.input, p = g.pointer;
+    var kx = inp.x, ky = inp.y;
+    if (Math.abs(kx) > 0.15 || Math.abs(ky) > 0.15 || inp.pressed("a")) ptrMode = false;
+    if (p.moved || p.pressed || (p.down && g.isTouch)) ptrMode = true;
+    me.dashCd = Math.max(0, me.dashCd - dt);
+    if (ptrMode) {
+      me.tx = p.x;
+      me.ty = p.y;
+      var dx = me.tx - me.x, dy = me.ty - me.y;
+      var dvx = dx * 30, dvy = dy * 30, sp = Math.hypot(dvx, dvy), max = 1000;
+      if (sp > max) { dvx *= max / sp; dvy *= max / sp; }
+      me.vx += (dvx - me.vx) * Math.min(1, dt * 30);
+      me.vy += (dvy - me.vy) * Math.min(1, dt * 30);
+      return;
+    }
+    if (inp.pressed("a") && me.dashCd <= 0) {
+      var ddx = kx, ddy = ky;
+      if (Math.abs(ddx) < 0.2 && Math.abs(ddy) < 0.2) { ddx = puck.x - me.x; ddy = puck.y - me.y; }
+      var l = Math.hypot(ddx, ddy) || 1;
+      me.dashX = ddx / l;
+      me.dashY = ddy / l;
+      me.dash = 0.13;
+      me.dashCd = 0.45;
+      if (!demo) g.noise({ dur: 0.08, filter: 1800, to: 600, vol: 0.12 });
+    }
+    if (me.dash > 0) {
+      me.dash -= dt;
+      me.vx = me.dashX * 720;
+      me.vy = me.dashY * 720;
+      return;
+    }
+    var maxS = 400, acc = 4200;
+    var tvx = kx * maxS, tvy = ky * maxS;
+    var ax = tvx - me.vx, ay = tvy - me.vy, al = Math.hypot(ax, ay), lim = acc * dt;
+    if (al > lim) { ax *= lim / al; ay *= lim / al; }
+    me.vx += ax;
+    me.vy += ay;
+  }
+
+  // ------------------------------------------------------------------ update
+  function step(g, dt) {
+    phaseT += dt;
+    for (var i = rimFlash.length - 1; i >= 0; i--) { rimFlash[i].t += dt; if (rimFlash[i].t > 0.5) rimFlash.splice(i, 1); }
+    for (i = pops.length - 1; i >= 0; i--) { pops[i].t += dt; if (pops[i].t > 1) pops.splice(i, 1); }
+    if (banner) { banner.t += dt; if (banner.t > 1.6) banner = null; }
+    var skill = difficulty();
+    if (phase === "ready") {
+      // Puck is frozen on its spot; AI mallets return home, the player may reposition.
+      if (demo) goHome(me, dt);
+      else playerControl(g, dt);
+      goHome(cpu, dt);
+      for (var k = 0; k < 2; k++) {
+        var mm = k ? cpu : me;
+        mm.x += mm.vx * dt;
+        mm.y += mm.vy * dt;
+        limitMallet(mm);
+        var dx = mm.x - puck.x, dy = mm.y - puck.y, dd = Math.hypot(dx, dy), R = PR + MR + 1;
+        if (dd < R) {
+          if (dd < 0.01) { dx = mm.side; dy = 0; dd = 1; }
+          mm.x = puck.x + (dx / dd) * R;
+          mm.y = puck.y + (dy / dd) * R;
+          limitMallet(mm);
+        }
+      }
+      if (!demo && phaseT > 0.05 && Math.floor(phaseT * 2.5) !== Math.floor((phaseT - dt) * 2.5) && phaseT < 1.2) g.tone({ freq: 660, dur: 0.05, vol: 0.12 });
+      if (phaseT > 1.2) { phase = "play"; phaseT = 0; if (!demo) g.tone({ freq: 990, dur: 0.1, vol: 0.18 }); }
+      return;
+    }
+    if (phase === "goal") {
+      me.vx *= 0.9; me.vy *= 0.9; cpu.vx *= 0.9; cpu.vy *= 0.9;
+      if (phaseT > 1.5) {
+        if (score[0] >= WIN || score[1] >= WIN) {
+          if (demo) { reset(g, true); return; }
+          phase = "done";
+          var win = score[0] > score[1];
+          if (win) g.addScore(500 + 100 * (score[0] - score[1]));
+          g.gameOver({ win: win, message: win ? "YOU WIN!" : "CPU WINS", sub: "FINAL " + score[0] + "-" + score[1] + "  ·  TOP SPEED " + Math.round(stats.maxSpeed / 4) + " KM/H" });
+          return;
+        }
+        serve(g, serveSide);
+      }
+      return;
+    }
+    if (hitstop > 0) { hitstop--; return; }
+    if (demo) aiControl(g, me, dt, 0.75);
+    else playerControl(g, dt);
+    aiControl(g, cpu, dt, demo ? 0.75 : skill);
+    physics(g, dt);
+    if (phase !== "play") return;
+    // trail
+    trailN = (trailN + 1) % trail.length;
+    trail[trailN].x = puck.x;
+    trail[trailN].y = puck.y;
+    // stall failsafe
+    // Air cushion: a slow puck resting on a rail drifts back into play.
+    var spd = Math.hypot(puck.vx, puck.vy);
+    if (spd < 80) {
+      var push = 70 * dt;
+      if (puck.x - PR < LEFT + 3 && (puck.y < GOAL_T || puck.y > GOAL_B)) puck.vx += push;
+      if (puck.x + PR > RIGHT - 3 && (puck.y < GOAL_T || puck.y > GOAL_B)) puck.vx -= push;
+      if (puck.y - PR < TOP + 3) puck.vy += push;
+      if (puck.y + PR > BOT - 3) puck.vy -= push;
+    }
+    // Stuck detection by position (jitter-proof).
+    if (Math.hypot(puck.x - stallX, puck.y - stallY) > 16) { stallX = puck.x; stallY = puck.y; stall = 0; }
+    else if (demo || puck.x > CENTER) stall += dt;
+    if (stall > 3.5) {
+      if (!demo) g.toast("PUCK RESET");
+      serve(g, puck.x < CENTER ? -1 : 1);
+    }
+  }
+
+  // ------------------------------------------------------------------ drawing
+  function drawRails(ctx, g) {
+    // Neon rails: blue half / red half, brightened near recent hits.
+    var pulse = 0.8 + 0.2 * Math.sin(g.clock * 3);
+    ctx.fillStyle = mix(C.blue, C.ink, 0.15);
+    ctx.fillRect(LEFT - 4, TOP - 4, CENTER - LEFT + 4, 2);
+    ctx.fillRect(LEFT - 4, BOT + 2, CENTER - LEFT + 4, 2);
+    ctx.fillRect(LEFT - 4, TOP - 4, 2, GOAL_T - TOP + 4);
+    ctx.fillRect(LEFT - 4, GOAL_B, 2, BOT - GOAL_B + 6);
+    ctx.fillStyle = mix(C.red, C.ink, 0.15);
+    ctx.fillRect(CENTER, TOP - 4, RIGHT - CENTER + 4, 2);
+    ctx.fillRect(CENTER, BOT + 2, RIGHT - CENTER + 4, 2);
+    ctx.fillRect(RIGHT + 2, TOP - 4, 2, GOAL_T - TOP + 4);
+    ctx.fillRect(RIGHT + 2, GOAL_B, 2, BOT - GOAL_B + 6);
+    ctx.globalCompositeOperation = "lighter";
+    ctx.fillStyle = rgba(C.blue, 0.22 * pulse);
+    ctx.fillRect(LEFT - 6, TOP - 6, CENTER - LEFT + 6, 6);
+    ctx.fillRect(LEFT - 6, BOT, CENTER - LEFT + 6, 6);
+    ctx.fillStyle = rgba(C.red, 0.22 * pulse);
+    ctx.fillRect(CENTER, TOP - 6, RIGHT - CENTER + 6, 6);
+    ctx.fillRect(CENTER, BOT, RIGHT - CENTER + 6, 6);
+    ctx.globalCompositeOperation = "source-over";
+    for (var i = 0; i < rimFlash.length; i++) {
+      var f = rimFlash[i];
+      addGlow(ctx, f.c < 0 ? glowBlue : glowRed, f.x, f.y, 1 - f.t / 0.5);
+    }
+    // goal mouth lights
+    var gl = phase === "goal" && banner ? (Math.floor(g.clock * 10) % 2 ? 1 : 0.4) : 0.5;
+    var scorer = banner && banner.color === C.blue ? 1 : banner ? -1 : 0;
+    addGlow(ctx, glowRed, RIGHT + 3, GOAL_C, scorer > 0 ? gl : 0.35);
+    addGlow(ctx, glowBlue, LEFT - 3, GOAL_C, scorer < 0 ? gl : 0.35);
+    ctx.fillStyle = scorer > 0 && gl > 0.5 ? "#ffffff" : C.red;
+    ctx.fillRect(RIGHT + 5, GOAL_T, 1, GOAL_B - GOAL_T);
+    ctx.fillStyle = scorer < 0 && gl > 0.5 ? "#ffffff" : C.blue;
+    ctx.fillRect(LEFT - 6, GOAL_T, 1, GOAL_B - GOAL_T);
+  }
+
+  function drawPuck(ctx, g) {
+    var sp = Math.hypot(puck.vx, puck.vy);
+    if (phase !== "goal" || phaseT < 0.15) {
+      var n = trail.length;
+      for (var i = 1; i < n; i++) {
+        var idx = (trailN - i + n * 2) % n;
+        var tp = trail[idx];
+        var a = (1 - i / n) * Math.min(1, sp / 300) * 0.55;
+        if (a < 0.04) continue;
+        ctx.globalAlpha = a;
+        ctx.drawImage(trailImgs[Math.min(trailImgs.length - 1, i >> 2)], Math.round(tp.x - PR), Math.round(tp.y - PR));
+      }
+      ctx.globalAlpha = 1;
+    }
+    var inPocket = puck.x < LEFT - 2 || puck.x > RIGHT + 2;
+    if (inPocket) ctx.globalAlpha = 0.5;
+    addGlow(ctx, glowGold, puck.x, puck.y, 0.35 + Math.min(0.5, sp / 900));
+    ctx.drawImage(puckImg, Math.round(puck.x - PR - 1), Math.round(puck.y - PR - 1));
+    ctx.globalAlpha = 1;
+  }
+
+  function drawMallet(ctx, m) {
+    var img = m.side < 0 ? malletBlue : malletRed;
+    addGlow(ctx, m.side < 0 ? glowBlue : glowRed, m.x, m.y, 0.4);
+    ctx.drawImage(img, Math.round(m.x - MR - 1), Math.round(m.y - MR - 1));
+  }
+
+  function drawHUD(ctx, g) {
+    ctx.fillStyle = "rgba(4,18,31,0.9)";
+    ctx.fillRect(0, 0, W, 17);
+    // score digits
+    g.text(String(score[0]), CENTER - 18, 2, { scale: 2, color: C.blue, align: "center", shadow: C.ink });
+    g.text(String(score[1]), CENTER + 18, 2, { scale: 2, color: C.red, align: "center", shadow: C.ink });
+    g.text("-", CENTER, 5, { color: C.ice, align: "center" });
+    g.text("YOU", CENTER - 32, 5, { color: rgba(C.blue, 0.85), align: "right" });
+    g.text("CPU", CENTER + 32, 5, { color: rgba(C.red, 0.85) });
+    // first-to pips
+    for (var i = 0; i < WIN; i++) {
+      ctx.fillStyle = i < score[0] ? C.blue : "#123a5e";
+      ctx.fillRect(6 + i * 7, 7, 5, 3);
+      ctx.fillStyle = i < score[1] ? C.red : "#3a1626";
+      ctx.fillRect(W - 11 - i * 7, 7, 5, 3);
+    }
+  }
+
+  function drawOverlay(ctx, g) {
+    if (phase === "ready" && g.state === "play") {
+      var n = 3 - Math.floor(phaseT * 2.5);
+      if (n > 0) g.text(String(n), puck.x, puck.y - 22, { scale: 2, color: C.ice, align: "center", outline: C.ink });
+      if (phaseT < 0.5 && score[0] + score[1] === 0) g.text("FIRST TO " + WIN, CENTER, 40, { color: C.ink, align: "center" });
+    }
+    for (var i = 0; i < pops.length; i++) {
+      var p = pops[i];
+      g.text(p.text, p.x, p.y - p.t * 12, { color: C.gold, align: "center", outline: C.ink, alpha: 1 - p.t });
+    }
+    if (banner && g.state === "play") {
+      var t = banner.t;
+      var sc = banner.text.length > 6 ? 3 : 4;
+      var bump = t < 0.12 ? 1 : 0;
+      var a = t > 1.3 ? Math.max(0, 1 - (t - 1.3) / 0.3) : 1;
+      g.text(banner.text, CENTER, 76 - bump * 2, { scale: sc + bump, color: banner.color, align: "center", outline: C.ink, alpha: a });
+      if (banner.sub) g.text(banner.sub, CENTER, 76 + (sc + bump) * 7 + 6, { color: C.ink, align: "center", alpha: a });
+    }
+  }
+
+  // ------------------------------------------------------------------ run
+  Arcade.run({
+    id: "air-puck",
+    title: "Air Puck",
+    tagline: "Fast hands win.",
+    accent: "#48c6ff",
+    width: W,
+    height: H,
+    bg: "#04121f",
+    touch: "pointer",
+    controls: [["MOUSE/TOUCH", "DRAG MALLET"], ["ARROWS", "MOVE"], ["SPACE", "DASH"]],
+
+    init: function (g) {
+      tableImg = makeTable();
+      puckImg = makePuck();
+      malletBlue = makeMallet(C.blue, C.blueD);
+      malletRed = makeMallet(C.red, C.redD);
+      glowBlue = glowSprite(C.blue, 18, 0.6);
+      glowRed = glowSprite(C.red, 18, 0.6);
+      glowGold = glowSprite(C.gold, 14, 0.6);
+      glowIce = glowSprite(C.ice, 10, 0.5);
+      for (var i = 0; i < 3; i++) {
+        var c = mk(PR * 2 + 1, PR * 2 + 1), x = c.getContext("2d");
+        disc(x, PR, PR, PR - i * 1.5, i === 0 ? "#ffe57a" : C.gold);
+        trailImgs.push(c);
+      }
+      reset(g, true);
+    },
+    start: function (g) {
+      reset(g, false);
+      audioStart(g);
+      humLevel(0.05);
+    },
+    onPause: function () { humLevel(0); },
+    onResume: function () { humLevel(0.05); },
+    attract: function (g, dt) { step(g, dt); },
+    update: function (g, dt) {
+      if (phase === "done") return;
+      step(g, dt);
+    },
+    draw: function (g, ctx) {
+      if (g.state === "over") humLevel(0.02);
+      ctx.drawImage(tableImg, 0, 0);
+      drawRails(ctx, g);
+      drawPuck(ctx, g);
+      drawMallet(ctx, me);
+      drawMallet(ctx, cpu);
+      drawOverlay(ctx, g);
+      drawHUD(ctx, g);
+    },
+  });
+})();
+</script>
+</body>
+</html>

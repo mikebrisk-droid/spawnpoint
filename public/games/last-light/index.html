@@ -1,0 +1,1240 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover,user-scalable=no">
+<title>Last Light</title>
+</head>
+<body>
+<script src="../_shared/arcade.js"></script>
+<script>
+(function () {
+  "use strict";
+
+  // ------------------------------------------------------------------ setup
+  var W = 384, H = 216;
+  var WW = 720, WH = 420, FX = 360, FY = 210; // world size, campfire position
+  var COL = {
+    night: "#04060a", deep: "#0e1a1c", moss: "#3a5a4a", fire: "#ff8c2b", flame: "#ffd27a", ice: "#9fd8ff",
+    mossL: "#5a7a62", mossD: "#22362e", bark: "#3a2414", barkL: "#5a3a1e", log: "#6a3c1a", logL: "#9a5a26",
+    stone: "#3c4442", stoneL: "#5c6662", skin: "#e8b88a", coat: "#6a2c1c", coatL: "#9a4426", white: "#fff4e0",
+  };
+  var NIGHTS = 5;
+  var TAU = Math.PI * 2;
+  var BAYER = [0, 8, 2, 10, 12, 4, 14, 6, 3, 11, 1, 9, 15, 7, 13, 5];
+
+  function clamp(v, a, b) { return v < a ? a : v > b ? b : v; }
+  function lerp(a, b, t) { return a + (b - a) * t; }
+  function rnd(a, b) { return a + Math.random() * (b - a); }
+  function hexA(hex, a) {
+    var n = parseInt(hex.slice(1), 16);
+    return "rgba(" + (n >> 16) + "," + ((n >> 8) & 255) + "," + (n & 255) + "," + a + ")";
+  }
+  function mk(w, h) {
+    var c = document.createElement("canvas");
+    c.width = w;
+    c.height = h;
+    return c;
+  }
+  function paint(w, h, fn) {
+    var c = mk(w, h);
+    var x = c.getContext("2d");
+    fn(function (px, py, pw, ph, col) { x.fillStyle = col; x.fillRect(px, py, pw, ph); }, x);
+    return c;
+  }
+  function glowTex(color, r, a) {
+    var c = mk(r * 2, r * 2);
+    var x = c.getContext("2d");
+    var gr = x.createRadialGradient(r, r, 0, r, r, r);
+    gr.addColorStop(0, hexA(color, a == null ? 0.6 : a));
+    gr.addColorStop(1, hexA(color, 0));
+    x.fillStyle = gr;
+    x.fillRect(0, 0, r * 2, r * 2);
+    return c;
+  }
+  function hash2(x, y, s) {
+    var h = Math.imul(x, 374761393) + Math.imul(y, 668265263) + Math.imul(s, 1442695041);
+    h = Math.imul(h ^ (h >>> 13), 1274126177);
+    return ((h ^ (h >>> 16)) >>> 0) / 4294967296;
+  }
+  function dist(ax, ay, bx, by) {
+    var dx = bx - ax, dy = by - ay;
+    return Math.sqrt(dx * dx + dy * dy);
+  }
+
+  // ------------------------------------------------------------------ art
+  var GROUND = null, DARK = null, TREE = [], GLOW = {}, SPR = {};
+  var trees = [];
+
+  function buildArt(g) {
+    // forest floor for the whole world
+    GROUND = paint(WW, WH, function (R, x) {
+      var img = x.createImageData(WW, WH);
+      var d = img.data;
+      var pal = [[10, 18, 20], [14, 26, 28], [22, 38, 34], [30, 50, 42]];
+      var tabs = {};
+      function sn(px2, py2, cell, s2) {
+        var t = tabs[cell];
+        var cw = Math.ceil(WW / cell) + 2, ch = Math.ceil(WH / cell) + 2;
+        if (!t) {
+          t = tabs[cell] = new Float32Array(cw * ch);
+          for (var i2 = 0; i2 < cw; i2++) for (var j2 = 0; j2 < ch; j2++) t[j2 * cw + i2] = hash2(i2, j2, s2);
+        }
+        var fx = px2 / cell, fy = py2 / cell, ix = Math.floor(fx), iy = Math.floor(fy), tx = fx - ix, ty = fy - iy;
+        tx = tx * tx * (3 - 2 * tx);
+        ty = ty * ty * (3 - 2 * ty);
+        var a = t[iy * cw + ix], b = t[iy * cw + ix + 1], c = t[(iy + 1) * cw + ix], e = t[(iy + 1) * cw + ix + 1];
+        return (a + (b - a) * tx) * (1 - ty) + (c + (e - c) * tx) * ty;
+      }
+      for (var py = 0; py < WH; py++) {
+        for (var px = 0; px < WW; px++) {
+          var n = sn(px, py, 48, 3) * 0.5 + sn(px, py, 14, 4) * 0.32 + hash2(px, py, 5) * 0.18;
+          var dc = dist(px, py, FX, FY);
+          var clear = clamp(1 - dc / 80, 0, 1);
+          var v = n * 0.8 + (BAYER[(py & 3) * 4 + (px & 3)] / 16 - 0.5) * 0.2 - clear * 0.25;
+          var k = v < 0.3 ? 0 : v < 0.5 ? 1 : v < 0.68 ? 2 : 3;
+          var o = (py * WW + px) * 4;
+          if (clear > 0.35) {
+            // trampled dirt in the clearing
+            var dv = hash2(px >> 1, py >> 1, 9) + (BAYER[(py & 3) * 4 + (px & 3)] / 16 - 0.5) * 0.4;
+            var dirt = dv < 0.4 ? [34, 30, 24] : dv < 0.75 ? [42, 36, 28] : [52, 44, 32];
+            d[o] = dirt[0]; d[o + 1] = dirt[1]; d[o + 2] = dirt[2];
+          } else {
+            d[o] = pal[k][0]; d[o + 1] = pal[k][1]; d[o + 2] = pal[k][2];
+          }
+          d[o + 3] = 255;
+        }
+      }
+      x.putImageData(img, 0, 0);
+      // grass tufts, needles, stones
+      for (var i = 0; i < 900; i++) {
+        var gx = Math.floor(hash2(i, 1, 7) * WW), gy = Math.floor(hash2(i, 2, 7) * WH);
+        if (dist(gx, gy, FX, FY) < 40) continue;
+        var k2 = i % 6;
+        if (k2 < 3) {
+          R(gx, gy, 1, 2, COL.moss);
+          R(gx + 1, gy - 1, 1, 3, COL.mossL);
+          R(gx + 2, gy, 1, 2, COL.moss);
+        } else if (k2 < 5) {
+          R(gx, gy, 2, 1, COL.barkL);
+        } else {
+          R(gx, gy, 3, 2, COL.stone);
+          R(gx, gy, 2, 1, COL.stoneL);
+        }
+      }
+      // ring of stones around the fire pit
+      for (var s = 0; s < 14; s++) {
+        var a = (s / 14) * TAU;
+        var sx = Math.round(FX + Math.cos(a) * 11), sy = Math.round(FY + 2 + Math.sin(a) * 7);
+        R(sx - 2, sy - 1, 4, 3, COL.night);
+        R(sx - 2, sy - 2, 4, 3, COL.stone);
+        R(sx - 1, sy - 2, 2, 1, COL.stoneL);
+      }
+      R(FX - 8, FY - 3, 16, 9, "#141010");
+    });
+    // pine trees (3/4 view), three sizes
+    for (var t = 0; t < 3; t++) TREE.push(makeTree(14 + t * 5, t));
+    GLOW.fire = glowTex(COL.fire, 64, 0.35);
+    GLOW.flame = glowTex(COL.flame, 16, 0.6);
+    GLOW.ice = glowTex(COL.ice, 6, 0.7);
+    GLOW.torch = glowTex(COL.fire, 24, 0.4);
+    GLOW.white = glowTex("#ffffff", 12, 0.8);
+    DARK = mk(W, H);
+    SPR.log = g.sprite(["..kkkkk.", ".kLLlLLk", "kLlLLlLk", "kllllllk", ".kkkkkk."], { k: COL.night, L: COL.logL, l: COL.log });
+    SPR.heart = g.sprite([".rr.rr.", "rRRrrrr", "rRrrrrr", ".rrrrr.", "..rrr..", "...r..."], { r: "#e0402a", R: "#ffb08a" });
+    SPR.heartE = g.sprite([".kk.kk.", "k..k..k", "k.....k", ".k...k.", "..k.k..", "...k..."], { k: "#5a3a3a" });
+  }
+
+  function makeTree(h, seed) {
+    var w = Math.round(h * 0.95);
+    return paint(w + 2, h + 8, function (R, x) {
+      var cx = (w + 2) / 2;
+      R(Math.round(cx) - 1, h + 1, 3, 6, COL.bark);
+      R(Math.round(cx) - 1, h + 1, 1, 6, COL.barkL);
+      var tiers = 3;
+      for (var t = 0; t < tiers; t++) {
+        var top = Math.round(t * h * 0.27);
+        var bot = Math.round(top + h * 0.5);
+        for (var y = top; y <= bot; y++) {
+          var k = (y - top) / (bot - top);
+          var half = Math.round(k * (w / 2) * (0.62 + t * 0.19));
+          R(Math.round(cx - half), y + 1, half * 2 + 1, 1, COL.night);
+          R(Math.round(cx - half) + 1, y, Math.max(1, half * 2 - 1), 1, COL.mossD);
+          // lit left flank
+          R(Math.round(cx - half) + 1, y, Math.max(1, Math.round(half * 0.7)), 1, k > 0.2 ? COL.moss : COL.mossD);
+          if ((y + seed) % 3 === 0 && half > 2) R(Math.round(cx - half) + 2, y, 1, 1, COL.mossL);
+        }
+      }
+    });
+  }
+
+  function placeTrees() {
+    trees = [];
+    var n = 0, guard = 0;
+    while (n < 95 && guard++ < 4000) {
+      var x = rnd(10, WW - 10), y = rnd(14, WH - 4);
+      if (dist(x, y, FX, FY) < 78) continue;
+      var ok = true;
+      for (var i = 0; i < trees.length; i++) if (dist(x, y, trees[i].x, trees[i].y) < 22) { ok = false; break; }
+      if (!ok) continue;
+      trees.push({ x: x, y: y, k: (Math.random() * 3) | 0 });
+      n++;
+    }
+  }
+
+  // ------------------------------------------------------------------ state
+  var S = null;
+  var music = { next: 0, step: 0 };
+
+  function nightLen(n) { return 40 + n * 6; }
+
+  function newGame(g, demo) {
+    S = {
+      demo: demo, t: 0, night: 1, nt: 0, phase: "dusk", phaseT: 0, fuel: 70, fireOut: false,
+      p: { x: FX + 24, y: FY + 14, face: 0, hp: 3, inv: 0, carry: 0, swing: 0, cool: 0, walk: 0, moving: false },
+      foes: [], logs: [], parts: [], fx: [], pops: [], cam: { x: FX - W / 2, y: FY - H / 2 },
+      spawnT: 3, logT: 0, shakeQ: 0, hitstop: 0, over: false, banner: null, banished: 0, warnT: 0, growlT: 2,
+    };
+    placeTrees();
+    for (var i = 0; i < 9; i++) spawnLog(true);
+    startNight(g, 1);
+  }
+
+  function startNight(g, n) {
+    S.night = n;
+    S.nt = 0;
+    S.phase = "dusk";
+    S.phaseT = 0;
+    S.foes.length = 0;
+    S.spawnT = 4;
+    banner("NIGHT " + n, n === NIGHTS ? "THE LAST NIGHT" : "KEEP THE FIRE BURNING", 2.8, COL.flame);
+  }
+
+  function banner(text, sub, dur, color) {
+    S.banner = { text: text, sub: sub || "", t: 0, dur: dur || 2, color: color || COL.white };
+  }
+
+  function fireRadius() {
+    if (S.fuel <= 0) return 0;
+    return 24 + S.fuel * 0.92;
+  }
+  function burnRate() {
+    return 1.7 + S.night * 0.45;
+  }
+  // 0..1 brightness of the campfire light at a point
+  function fireLight(x, y) {
+    var r = fireRadius();
+    if (r <= 0) return 0;
+    var d = dist(x, y, FX, FY);
+    return clamp((r - d) / (r * 0.35), 0, 1);
+  }
+  function torchLight(x, y) {
+    var d = dist(x, y, S.p.x, S.p.y - 6);
+    return clamp((36 - d) / 16, 0, 1);
+  }
+
+  // ------------------------------------------------------------------ world
+  function treeBlocked(x, y, r) {
+    for (var i = 0; i < trees.length; i++) {
+      var t = trees[i];
+      var dx = x - t.x, dy = (y - t.y) * 1.6;
+      if (dx * dx + dy * dy < (r + 4) * (r + 4)) return t;
+    }
+    return null;
+  }
+
+  function spawnLog(init) {
+    if (S.logs.length >= 10) return;
+    for (var i = 0; i < 40; i++) {
+      var a = rnd(0, TAU), d = rnd(init ? 70 : 100, 300);
+      var x = FX + Math.cos(a) * d * 1.25, y = FY + Math.sin(a) * d * 0.75;
+      if (x < 16 || y < 16 || x > WW - 16 || y > WH - 10) continue;
+      if (treeBlocked(x, y, 6)) continue;
+      S.logs.push({ x: x, y: y, t: rnd(0, 6) });
+      return;
+    }
+  }
+
+  function spawnFoe() {
+    var stalkP = S.night >= 2 ? Math.min(0.45, 0.12 + S.night * 0.07) : 0;
+    var type = Math.random() < stalkP ? "stalker" : "wisp";
+    for (var i = 0; i < 30; i++) {
+      var a = rnd(0, TAU), d = rnd(170, 300);
+      var x = FX + Math.cos(a) * d * 1.3, y = FY + Math.sin(a) * d * 0.8;
+      x = clamp(x, 8, WW - 8);
+      y = clamp(y, 8, WH - 8);
+      if (dist(x, y, S.p.x, S.p.y) < 110) continue;
+      S.foes.push({
+        type: type, x: x, y: y, vx: 0, vy: 0, hp: type === "stalker" ? 3 : 1, t: rnd(0, 5), state: "prowl",
+        lunge: rnd(1.5, 3), flee: 0, flash: 0, blink: rnd(2, 5), drainFx: 0, fade: 0, orbit: Math.random() < 0.5 ? 1 : -1,
+      });
+      return;
+    }
+  }
+
+  // ------------------------------------------------------------------ fx
+  function part(x, y, vx, vy, life, kind, size) {
+    if (S.parts.length >= 500) return;
+    S.parts.push({ x: x, y: y, vx: vx, vy: vy, life: life, max: life, kind: kind, size: size || 1 });
+  }
+  // kinds: 0 ember (glows), 1 smoke, 2 shadow wisp, 3 spark, 4 leaf/dust
+  function pop(x, y, text, color) {
+    if (S.pops.length > 8) S.pops.shift();
+    S.pops.push({ x: x, y: y, text: text, color: color || COL.white, t: 0 });
+  }
+
+  function banish(g, f) {
+    S.banished++;
+    for (var i = 0; i < 18; i++) part(f.x, f.y - 5, rnd(-60, 60), rnd(-70, 20), rnd(0.4, 0.9), 2, 2);
+    for (i = 0; i < 6; i++) part(f.x, f.y - 5, rnd(-40, 40), rnd(-60, -10), rnd(0.3, 0.6), 0, 1);
+    S.fx.push({ kind: "ring", x: f.x, y: f.y - 5, t: 0, dur: 0.35, r: 16, c: COL.ice });
+    if (!S.demo && !S.over) {
+      var sc = f.type === "stalker" ? 150 : 50;
+      g.addScore(sc);
+      pop(f.x, f.y - 14, "+" + sc, COL.ice);
+      g.tone({ freq: 900, to: 120, dur: 0.35, vol: 0.18, type: "sawtooth" });
+      g.noise({ dur: 0.3, vol: 0.2, filter: 6000, to: 800 });
+    }
+  }
+
+  // ------------------------------------------------------------------ player
+  function swing(g) {
+    var p = S.p;
+    if (p.cool > 0) return;
+    p.cool = 0.42;
+    p.swing = 0.22;
+    S.fx.push({ kind: "swing", x: p.x, y: p.y - 6, a: p.face, t: 0, dur: 0.22 });
+    for (var i = 0; i < 10; i++) {
+      var a = p.face + rnd(-1, 1);
+      part(p.x + Math.cos(a) * 14, p.y - 6 + Math.sin(a) * 10, Math.cos(a) * rnd(30, 80), Math.sin(a) * rnd(30, 80) - 20, rnd(0.2, 0.5), 0, 1);
+    }
+    if (!S.demo) {
+      g.noise({ dur: 0.18, vol: 0.25, filter: 2400, to: 700 });
+      g.tone({ freq: 220, to: 420, dur: 0.12, vol: 0.08, type: "sawtooth" });
+    }
+    var hit = 0;
+    for (var k = 0; k < S.foes.length; k++) {
+      var f = S.foes[k];
+      if (f.fade > 0) continue;
+      var dx = f.x - p.x, dy = (f.y - p.y) * 1.2, d = Math.sqrt(dx * dx + dy * dy);
+      if (d > 34) continue;
+      var da = Math.atan2(dy, dx) - p.face;
+      da = Math.atan2(Math.sin(da), Math.cos(da));
+      if (Math.abs(da) > 1.3 && d > 12) continue;
+      f.hp--;
+      f.flash = 0.12;
+      f.flee = 1.4;
+      var kb = f.type === "stalker" ? 120 : 220;
+      f.vx = (dx / (d + 0.1)) * kb;
+      f.vy = (dy / (d + 0.1)) * kb;
+      hit++;
+      if (f.hp <= 0) {
+        f.fade = 0.01;
+        banish(g, f);
+      } else if (!S.demo) g.noise({ dur: 0.15, vol: 0.25, filter: 5000, to: 900 });
+    }
+    if (hit) {
+      S.hitstop = 0.05;
+      S.shakeQ = Math.max(S.shakeQ, 2);
+    }
+    // scare everything nearby
+    for (k = 0; k < S.foes.length; k++) {
+      var o = S.foes[k];
+      if (dist(o.x, o.y, p.x, p.y) < 70) o.flee = Math.max(o.flee, 0.6);
+    }
+  }
+
+  function hurtPlayer(g, f) {
+    var p = S.p;
+    if (p.inv > 0 || S.over) return;
+    if (S.demo) {
+      p.inv = 1;
+      return;
+    }
+    p.hp--;
+    p.inv = 1.6;
+    S.hitstop = 0.1;
+    S.shakeQ = 6;
+    g.flash("#2a0a1a", 0.35, 0.6);
+    g.tone({ freq: 140, to: 50, dur: 0.35, vol: 0.4, type: "square" });
+    g.noise({ dur: 0.3, vol: 0.35, filter: 900, to: 200 });
+    var dx = p.x - f.x, dy = p.y - f.y, d = Math.sqrt(dx * dx + dy * dy) + 0.1;
+    p.kx = (dx / d) * 160;
+    p.ky = (dy / d) * 160;
+    if (p.carry > 0) {
+      p.carry--;
+      S.logs.push({ x: p.x + rnd(-10, 10), y: p.y + rnd(4, 10), t: 0 });
+      pop(p.x, p.y - 20, "DROPPED WOOD", COL.fire);
+    }
+    f.flee = 1.2;
+    if (p.hp <= 0) {
+      S.over = true;
+      for (var i = 0; i < 30; i++) part(p.x, p.y - 6, rnd(-50, 50), rnd(-60, 10), rnd(0.6, 1.2), 2, 2);
+      g.gameOver({ message: "TAKEN BY THE DARK", sub: "NIGHT " + S.night + " OF " + NIGHTS });
+    }
+  }
+
+  function demoInput() {
+    var p = S.p, tx = FX, ty = FY + 14;
+    var threat = null, td = 1e9, i;
+    for (i = 0; i < S.foes.length; i++) {
+      var f = S.foes[i];
+      if (f.fade > 0) continue;
+      var d = dist(f.x, f.y, p.x, p.y);
+      if (d < td) { td = d; threat = f; }
+    }
+    var swingNow = false;
+    if (threat && td < 30) {
+      p.face = Math.atan2(threat.y - p.y, threat.x - p.x);
+      swingNow = true;
+    }
+    if (p.carry >= 2 || S.fuel < 30) {
+      tx = FX;
+      ty = FY + 12;
+    } else {
+      var best = null, bd = 1e9;
+      for (i = 0; i < S.logs.length; i++) {
+        var l = S.logs[i];
+        var dl = dist(l.x, l.y, p.x, p.y) + dist(l.x, l.y, FX, FY) * 0.5;
+        if (dl < bd) { bd = dl; best = l; }
+      }
+      if (best) { tx = best.x; ty = best.y; }
+    }
+    var dx = tx - p.x, dy = ty - p.y, dd = Math.sqrt(dx * dx + dy * dy);
+    if (dd < 6) return { x: 0, y: 0, swing: swingNow };
+    var ux = dx / dd, uy = dy / dd;
+    // steer around tree trunks
+    for (var tries = 0; tries < 5; tries++) {
+      var ax = p.x + ux * 9, ay = p.y + uy * 9, bx2 = p.x + ux * 4, by2 = p.y + uy * 4;
+      if (!treeBlocked(ax, ay, 4) && !treeBlocked(bx2, by2, 4) && dist(ax, ay, FX, FY) > 14 && dist(bx2, by2, FX, FY) > 13) break;
+      var rot = (tries % 2 ? -1 : 1) * (0.7 + Math.floor(tries / 2) * 0.5) * (p.side || 1);
+      var c = Math.cos(rot), s2 = Math.sin(rot);
+      var nx = ux * c - uy * s2, ny = ux * s2 + uy * c;
+      ux = nx;
+      uy = ny;
+    }
+    if (Math.random() < 0.002) p.side = -(p.side || 1);
+    return { x: ux, y: uy, swing: swingNow };
+  }
+
+  function updatePlayer(g, dt) {
+    var p = S.p;
+    if (p.inv > 0) p.inv -= dt;
+    if (p.cool > 0) p.cool -= dt;
+    if (p.swing > 0) p.swing -= dt;
+    var ix, iy, sw;
+    if (S.demo || S.bot) {
+      var ai = demoInput();
+      ix = ai.x;
+      iy = ai.y;
+      sw = ai.swing;
+    } else {
+      ix = g.input.x;
+      iy = g.input.y;
+      sw = g.input.pressed("a") || g.input.pressed("b");
+      if (g.pointer.pressed && !g.isTouch) {
+        // mouse: swing toward the cursor
+        sw = true;
+        p.face = Math.atan2(g.pointer.y + S.cam.y - (p.y - 6), g.pointer.x + S.cam.x - p.x);
+        p.aimT = 0.3;
+      }
+    }
+    var len = Math.sqrt(ix * ix + iy * iy);
+    if (len > 1) { ix /= len; iy /= len; }
+    var sp = 74 * (p.carry ? 1 - p.carry * 0.08 : 1);
+    var vx = ix * sp + (p.kx || 0), vy = iy * sp + (p.ky || 0);
+    if (p.kx) {
+      p.kx *= Math.pow(0.02, dt);
+      p.ky *= Math.pow(0.02, dt);
+      if (Math.abs(p.kx) + Math.abs(p.ky) < 2) p.kx = p.ky = 0;
+    }
+    p.moving = len > 0.15;
+    if (p.aimT > 0) p.aimT -= dt;
+    else if (p.moving && !S.demo && !S.bot) p.face = Math.atan2(iy, ix);
+    else if (p.moving && (S.demo || S.bot) && p.swing <= 0) p.face = Math.atan2(iy, ix);
+    var nx = clamp(p.x + vx * dt, 6, WW - 6), ny = clamp(p.y + vy * dt, 10, WH - 4);
+    if (!treeBlocked(nx, p.y, 3) && dist(nx, p.y, FX, FY) > 12) p.x = nx;
+    if (!treeBlocked(p.x, ny, 3) && dist(p.x, ny, FX, FY) > 12) p.y = ny;
+    if (p.moving) {
+      p.walk += dt * 9;
+      if (Math.random() < 0.08) part(p.x, p.y, rnd(-10, 10), rnd(-6, 0), 0.4, 4, 1);
+    }
+    if (sw) swing(g);
+    var tp = torchPos(p);
+    p.torchX = tp[0];
+    p.torchY = tp[1];
+    if (Math.random() < 0.3) part(tp[0], tp[1] - 2, rnd(-6, 6), rnd(-30, -10), rnd(0.3, 0.7), 0, 1);
+    // pick up wood
+    for (var i = S.logs.length - 1; i >= 0; i--) {
+      var l = S.logs[i];
+      if (p.carry < 3 && dist(l.x, l.y, p.x, p.y) < 10) {
+        S.logs.splice(i, 1);
+        p.carry++;
+        if (!S.demo) {
+          g.tone({ freq: 180, dur: 0.07, vol: 0.25, type: "square" });
+          g.tone({ freq: 260, dur: 0.07, vol: 0.2, type: "square", delay: 0.06 });
+        }
+        pop(p.x, p.y - 22, "WOOD " + p.carry + "/3", COL.flame);
+      }
+    }
+    // feed the fire
+    if (p.carry > 0 && dist(p.x, p.y, FX, FY) < 24) {
+      var added = p.carry;
+      S.fuel = Math.min(100, S.fuel + added * 19);
+      p.carry = 0;
+      for (var k = 0; k < 24 * added; k++) part(FX + rnd(-6, 6), FY - 4, rnd(-30, 30), rnd(-110, -30), rnd(0.5, 1.4), 0, Math.random() < 0.3 ? 2 : 1);
+      S.fx.push({ kind: "ring", x: FX, y: FY - 4, t: 0, dur: 0.5, r: 40, c: COL.flame });
+      S.shakeQ = Math.max(S.shakeQ, 2);
+      if (!S.demo) {
+        g.addScore(20 * added);
+        pop(FX, FY - 30, "+" + added * 19 + " FUEL", COL.flame);
+        g.noise({ dur: 0.6, vol: 0.4, filter: 1800, to: 5000 });
+        g.tone({ freq: 196, dur: 0.3, vol: 0.2, type: "triangle" });
+        g.tone({ freq: 294, dur: 0.3, vol: 0.18, type: "triangle", delay: 0.08 });
+        g.tone({ freq: 392, dur: 0.4, vol: 0.16, type: "triangle", delay: 0.16 });
+      }
+    }
+  }
+
+  // ------------------------------------------------------------------ creatures
+  function updateFoes(g, dt) {
+    var p = S.p, i;
+    var dawnK = dawnFactor();
+    for (i = 0; i < S.foes.length; i++) {
+      var f = S.foes[i];
+      f.t += dt;
+      if (f.flash > 0) f.flash -= dt;
+      if (f.flee > 0) f.flee -= dt;
+      if (f.fade > 0) {
+        f.fade += dt;
+        continue;
+      }
+      var fl = fireLight(f.x, f.y), tl = torchLight(f.x, f.y);
+      // the fire burns away anything that lingers in its glow
+      if (fl > 0.75) {
+        f.burn = (f.burn || 0) + dt;
+        if (Math.random() < 0.4) part(f.x + rnd(-4, 4), f.y - 6, rnd(-10, 10), rnd(-30, -10), 0.5, 2, 2);
+        if (f.burn > 0.6) {
+          f.fade = 0.01;
+          banish(g, f);
+          continue;
+        }
+      } else f.burn = 0;
+      var sp = f.type === "stalker" ? 26 + S.night * 2 : 46 + S.night * 4;
+      var tx, ty, ax = 0, ay = 0;
+      if (dawnK > 0 || f.flee > 0) {
+        // flee away from the player / fire
+        var ox = f.flee > 0 ? p.x : FX, oy = f.flee > 0 ? p.y : FY;
+        var d0 = dist(f.x, f.y, ox, oy) + 0.1;
+        ax = ((f.x - ox) / d0) * sp * 1.6;
+        ay = ((f.y - oy) / d0) * sp * 1.6;
+        if (dawnK > 0.6) f.fade = 0.01;
+      } else if (f.type === "stalker") {
+        // creep toward the fire and smother its edge
+        var dF = dist(f.x, f.y, FX, FY) + 0.1;
+        if (fl < 0.3) {
+          ax = ((FX - f.x) / dF) * sp;
+          ay = ((FY - f.y) / dF) * sp;
+          f.state = "creep";
+        } else {
+          f.state = "smother";
+          S.fuel = Math.max(0, S.fuel - dt * 2.2);
+          f.drainFx -= dt;
+          if (f.drainFx <= 0) {
+            f.drainFx = 0.08;
+            part(f.x + rnd(-6, 6), f.y - 4, (FX - f.x) * 0.4, (FY - f.y) * 0.4, 0.6, 2, 2);
+          }
+          ax = ((f.x - FX) / dF) * sp * (fl - 0.3) * 3;
+          ay = ((f.y - FY) / dF) * sp * (fl - 0.3) * 3;
+        }
+      } else {
+        // wisp: stalk the player, circle the torch light, lunge in
+        var d = dist(f.x, f.y, p.x, p.y) + 0.1;
+        var playerSafe = fireLight(p.x, p.y) > 0.5;
+        tx = p.x;
+        ty = p.y;
+        if (d > 170) {
+          ax = ((tx - f.x) / d) * sp * 0.7;
+          ay = ((ty - f.y) / d) * sp * 0.7;
+        } else {
+          f.lunge -= dt;
+          if (f.lunge <= 0 && !playerSafe && d < 70) {
+            f.state = "lunge";
+            f.lungeT = 0.45;
+            f.lunge = rnd(1.4, 3) / (1 + S.night * 0.1);
+            if (!S.demo) g.tone({ freq: 120, to: 320, dur: 0.2, vol: 0.12, type: "sawtooth" });
+          }
+          if (f.state === "lunge" && f.lungeT > 0) {
+            f.lungeT -= dt;
+            ax = ((tx - f.x) / d) * sp * 3.2;
+            ay = ((ty - f.y) / d) * sp * 3.2;
+            if (f.lungeT <= 0) f.state = "prowl";
+          } else {
+            // orbit at the edge of the torch light
+            var want = playerSafe ? 90 : 42;
+            var radial = (d - want) / Math.max(10, want);
+            ax = ((tx - f.x) / d) * sp * clamp(radial, -1, 1);
+            ay = ((ty - f.y) / d) * sp * clamp(radial, -1, 1);
+            ax += (-(ty - f.y) / d) * sp * 0.6 * f.orbit;
+            ay += ((tx - f.x) / d) * sp * 0.6 * f.orbit;
+          }
+        }
+        if (d < 8 && !playerSafe) hurtPlayer(g, f);
+      }
+      // steer out of the fire glow
+      if (fl > 0.2 && f.flee <= 0) {
+        var dFx = dist(f.x, f.y, FX, FY) + 0.1;
+        ax += ((f.x - FX) / dFx) * sp * fl * 2;
+        ay += ((f.y - FY) / dFx) * sp * fl * 2;
+      }
+      // torch glare slows them
+      var slow = 1 - tl * 0.5;
+      f.vx += (ax * slow - f.vx) * Math.min(1, dt * 4);
+      f.vy += (ay * slow - f.vy) * Math.min(1, dt * 4);
+      var nx = clamp(f.x + f.vx * dt, 4, WW - 4), ny = clamp(f.y + f.vy * dt, 4, WH - 4);
+      if (!treeBlocked(nx, f.y, 2)) f.x = nx;
+      else f.vx *= -0.5;
+      if (!treeBlocked(f.x, ny, 2)) f.y = ny;
+      else f.vy *= -0.5;
+      f.blink -= dt;
+      if (f.blink < -0.12) f.blink = rnd(2, 5);
+      if (Math.random() < dt * 4) part(f.x + rnd(-5, 5), f.y - rnd(2, 10), rnd(-8, 8), rnd(-14, -4), rnd(0.4, 0.8), 2, 1);
+    }
+    var j = 0;
+    for (i = 0; i < S.foes.length; i++) if (S.foes[i].fade < 0.5) S.foes[j++] = S.foes[i];
+    S.foes.length = j;
+  }
+
+  function dawnFactor() {
+    if (S.phase === "dawn") return 1;
+    var L = nightLen(S.night);
+    return clamp((S.nt - (L - 8)) / 8, 0, 1);
+  }
+
+  // ------------------------------------------------------------------ flow
+  function updateNight(g, dt) {
+    S.phaseT += dt;
+    if (S.phase === "dusk") {
+      S.nt += dt;
+      if (S.phaseT > 2) {
+        S.phase = "night";
+        S.phaseT = 0;
+      }
+    } else if (S.phase === "night") {
+      S.nt += dt;
+      var L = nightLen(S.night);
+      var df = dawnFactor();
+      S.spawnT -= dt;
+      var maxFoes = 3 + S.night * 2;
+      if (S.spawnT <= 0 && df <= 0) {
+        S.spawnT = Math.max(1.1, 3.6 - S.night * 0.45) * rnd(0.7, 1.3);
+        if (S.foes.length < maxFoes) spawnFoe();
+      }
+      if (S.nt >= L) {
+        S.phase = "dawn";
+        S.phaseT = 0;
+        var bonus = 1000 * S.night + Math.round(S.fuel) * 10;
+        if (!S.demo) {
+          g.addScore(bonus);
+          [262, 330, 392, 523, 659].forEach(function (f, i) { g.tone({ freq: f, dur: 0.6, vol: 0.14, type: "triangle", delay: i * 0.12 }); });
+        }
+        S.p.hp = Math.min(3, S.p.hp + 1);
+        banner("DAWN", "NIGHT " + S.night + " SURVIVED  +" + bonus, 3.4, COL.flame);
+        for (var i = 0; i < S.foes.length; i++) if (!S.foes[i].fade) S.foes[i].fade = 0.01;
+      }
+    } else if (S.phase === "dawn") {
+      if (S.phaseT > 4.2) {
+        if (S.night >= NIGHTS) {
+          if (S.demo) newGame(g, true);
+          else if (!S.over) {
+            S.over = true;
+            g.gameOver({ win: true, message: "YOU SAW THE SUN", sub: "ALL " + NIGHTS + " NIGHTS SURVIVED" });
+          }
+          return;
+        }
+        S.fuel = Math.max(S.fuel, 55);
+        startNight(g, S.night + 1);
+      }
+    }
+    // fire burns down
+    if (S.phase !== "dawn") {
+      S.fuel -= burnRate() * dt * (S.phase === "dusk" ? 0.3 : 1);
+      if (S.demo && S.fuel < 25) S.fuel = 25;
+    }
+    if (S.fuel <= 0 && !S.fireOut) {
+      S.fuel = 0;
+      S.fireOut = true;
+      if (!S.demo && !S.over) {
+        S.over = true;
+        for (var k = 0; k < 40; k++) part(FX + rnd(-6, 6), FY - 4, rnd(-20, 20), rnd(-60, -10), rnd(0.8, 1.6), 1, 3);
+        g.noise({ dur: 1.2, vol: 0.4, filter: 900, to: 80 });
+        g.gameOver({ message: "THE FIRE DIED", sub: "NIGHT " + S.night + " OF " + NIGHTS });
+      }
+    }
+    // low fire heartbeat
+    if (!S.demo && S.fuel < 22 && S.phase === "night") {
+      S.warnT -= dt;
+      if (S.warnT <= 0) {
+        S.warnT = 0.4 + S.fuel / 30;
+        g.tone({ freq: 70, to: 50, dur: 0.12, vol: 0.35, type: "sine" });
+        g.tone({ freq: 70, to: 50, dur: 0.1, vol: 0.25, type: "sine", delay: 0.16 });
+      }
+    }
+    // wood regrowth
+    S.logT -= dt;
+    if (S.logT <= 0) {
+      S.logT = 2.2;
+      if (S.logs.length < 7) spawnLog(false);
+    }
+    // crackles + far growls
+    if (!S.demo && Math.random() < dt * 5) g.noise({ dur: 0.03, vol: 0.05 + S.fuel / 1500, filter: 4000 + Math.random() * 3000 });
+    S.growlT -= dt;
+    if (S.growlT <= 0) {
+      S.growlT = rnd(4, 9);
+      if (!S.demo && S.foes.length && S.phase === "night") g.tone({ freq: rnd(50, 70), to: rnd(35, 45), dur: 0.9, vol: 0.16, type: "sawtooth" });
+    }
+    // embers from the fire
+    if (S.fuel > 0 && Math.random() < dt * (6 + S.fuel / 8)) part(FX + rnd(-4, 4), FY - 6, rnd(-8, 8), rnd(-50, -20), rnd(0.8, 2.2), 0, 1);
+  }
+
+  function updateFx(dt) {
+    var i, j = 0;
+    for (i = 0; i < S.parts.length; i++) {
+      var q = S.parts[i];
+      q.life -= dt;
+      if (q.life <= 0) continue;
+      var f = Math.pow(q.kind === 0 ? 0.6 : q.kind === 2 ? 0.3 : 0.1, dt);
+      q.vx *= f;
+      q.vy *= f;
+      if (q.kind === 0) q.vx += Math.sin(q.life * 6 + q.x) * 12 * dt;
+      q.x += q.vx * dt;
+      q.y += q.vy * dt;
+      S.parts[j++] = q;
+    }
+    S.parts.length = j;
+    j = 0;
+    for (i = 0; i < S.fx.length; i++) {
+      S.fx[i].t += dt;
+      if (S.fx[i].t < S.fx[i].dur) S.fx[j++] = S.fx[i];
+    }
+    S.fx.length = j;
+    j = 0;
+    for (i = 0; i < S.pops.length; i++) {
+      S.pops[i].t += dt;
+      if (S.pops[i].t < 1.1) S.pops[j++] = S.pops[i];
+    }
+    S.pops.length = j;
+    for (i = 0; i < S.logs.length; i++) S.logs[i].t += dt;
+    if (S.banner) {
+      S.banner.t += dt;
+      if (S.banner.t > S.banner.dur) S.banner = null;
+    }
+  }
+
+  function updateCamera(dt) {
+    var p = S.p;
+    var tx = clamp(p.x - W / 2, 0, WW - W), ty = clamp(p.y - 8 - H / 2, 0, WH - H);
+    S.cam.x += (tx - S.cam.x) * Math.min(1, dt * 5);
+    S.cam.y += (ty - S.cam.y) * Math.min(1, dt * 5);
+  }
+
+  function step(g, dt) {
+    if (S.hitstop > 0) {
+      S.hitstop -= dt;
+      return;
+    }
+    S.t += dt;
+    if (S.shakeQ > 0) {
+      g.shake(S.shakeQ, 0.25);
+      S.shakeQ = 0;
+    }
+    updateNight(g, dt);
+    if (!S.over) updatePlayer(g, dt);
+    updateFoes(g, dt);
+    updateFx(dt);
+    updateCamera(dt);
+  }
+
+  // ------------------------------------------------------------------ music: sparse, cold arpeggios
+  function musicTick(g) {
+    var au = g.audio;
+    if (!au) return;
+    var now = au.ctx.currentTime;
+    if (music.next < now - 0.2 || music.next > now + 1) music.next = now + 0.1;
+    var notes = [110, 130.8, 164.8, 146.8, 110, 130.8, 174.6, 164.8];
+    while (music.next < now + 0.3) {
+      var st = music.step, d = music.next - now;
+      if (S.phase === "night") {
+        if (st % 2 === 0) g.tone({ freq: notes[(st / 2) % 8] * 2, dur: 1.4, vol: 0.05, type: "sine", delay: d, attack: 0.08 });
+        if (st % 8 === 0) g.tone({ freq: notes[(st / 2) % 8] / 2, dur: 2.6, vol: 0.08, type: "triangle", delay: d, attack: 0.3 });
+      }
+      music.next += 0.42;
+      music.step++;
+    }
+  }
+
+  // ------------------------------------------------------------------ draw
+  function drawWorld(ctx, g) {
+    var cx = Math.round(S.cam.x), cy = Math.round(S.cam.y);
+    ctx.drawImage(GROUND, cx, cy, W, H, 0, 0, W, H);
+    // logs on the ground
+    for (var i = 0; i < S.logs.length; i++) {
+      var l = S.logs[i];
+      ctx.drawImage(SPR.log, Math.round(l.x - 4 - cx), Math.round(l.y - 3 - cy));
+    }
+    drawFire(ctx, g, cx, cy);
+    // y-sorted actors and trees
+    var list = [];
+    for (i = 0; i < trees.length; i++) {
+      var t = trees[i];
+      if (t.x - cx < -20 || t.x - cx > W + 20 || t.y - cy < -4 || t.y - cy > H + 40) continue;
+      list.push({ y: t.y, k: 0, o: t });
+    }
+    for (i = 0; i < S.foes.length; i++) list.push({ y: S.foes[i].y, k: 1, o: S.foes[i] });
+    if (!(S.over && S.p.hp <= 0)) list.push({ y: S.p.y, k: 2, o: S.p });
+    list.sort(function (a, b) { return a.y - b.y; });
+    for (i = 0; i < list.length; i++) {
+      var e = list[i];
+      if (e.k === 0) {
+        var img = TREE[e.o.k];
+        ctx.drawImage(img, Math.round(e.o.x - img.width / 2 - cx), Math.round(e.o.y - img.height + 2 - cy));
+      } else if (e.k === 1) drawFoeBody(ctx, g, e.o, cx, cy);
+      else drawPlayer(ctx, g, cx, cy);
+    }
+    // smoke + dust (drawn under the darkness)
+    for (i = 0; i < S.parts.length; i++) {
+      var q = S.parts[i];
+      if (q.kind !== 1 && q.kind !== 2 && q.kind !== 4) continue;
+      var k = q.life / q.max;
+      ctx.globalAlpha = q.kind === 4 ? k * 0.5 : k * 0.75;
+      ctx.fillStyle = q.kind === 2 ? (k > 0.5 ? "#000000" : COL.deep) : q.kind === 1 ? "#2a2a2a" : COL.stoneL;
+      var s = q.size + (q.kind === 1 ? Math.round((1 - k) * 4) : 0);
+      ctx.fillRect(Math.round(q.x - cx - s / 2), Math.round(q.y - cy - s / 2), s, s);
+    }
+    ctx.globalAlpha = 1;
+  }
+
+  function drawFire(ctx, g, cx, cy) {
+    var x = FX - cx, y = FY - cy;
+    // logs in the pit
+    ctx.fillStyle = COL.night;
+    ctx.fillRect(x - 8, y - 1, 16, 5);
+    ctx.fillStyle = COL.log;
+    ctx.fillRect(x - 7, y - 1, 14, 3);
+    ctx.fillStyle = COL.logL;
+    ctx.fillRect(x - 7, y - 1, 14, 1);
+    ctx.fillStyle = "#4a2a12";
+    ctx.fillRect(x - 3, y - 3, 6, 6);
+    if (S.fuel <= 0) {
+      ctx.fillStyle = "#2a2a2a";
+      ctx.fillRect(x - 5, y - 2, 10, 2);
+      return;
+    }
+    var size = 0.5 + S.fuel / 100;
+    var t = g.clock;
+    for (var i = 0; i < 7; i++) {
+      var fx = x + (i - 3) * 2;
+      var h = Math.max(2, Math.round((5 + Math.sin(t * 13 + i * 2.1) * 2 + (3 - Math.abs(i - 3)) * 2.4) * size));
+      ctx.fillStyle = COL.fire;
+      ctx.fillRect(Math.round(fx) - 1, Math.round(y - h), 3, h);
+      ctx.fillStyle = COL.flame;
+      ctx.fillRect(Math.round(fx), Math.round(y - h * 0.7), 1, Math.round(h * 0.7));
+    }
+    ctx.fillStyle = "#ffffff";
+    ctx.fillRect(x - 1, Math.round(y - 4 * size), 2, Math.round(3 * size));
+  }
+
+  function drawPlayer(ctx, g, cx, cy) {
+    var p = S.p;
+    if (p.inv > 0 && !S.demo && Math.floor(g.clock * 14) % 2) return;
+    var x = Math.round(p.x - cx), y = Math.round(p.y - cy);
+    var bob = p.moving ? Math.round(Math.abs(Math.sin(p.walk)) * 1) : 0;
+    var right = Math.cos(p.face) >= 0;
+    // shadow
+    ctx.fillStyle = "rgba(0,0,0,0.45)";
+    ctx.fillRect(x - 4, y - 1, 9, 2);
+    // legs
+    var step = p.moving ? Math.round(Math.sin(p.walk) * 2) : 0;
+    ctx.fillStyle = "#1c1410";
+    ctx.fillRect(x - 3, y - 5 - bob + 1, 2, 5 + Math.max(0, step));
+    ctx.fillRect(x + 1, y - 5 - bob + 1, 2, 5 + Math.max(0, -step));
+    // coat
+    ctx.fillStyle = COL.night;
+    ctx.fillRect(x - 4, y - 13 - bob, 9, 9);
+    ctx.fillStyle = COL.coat;
+    ctx.fillRect(x - 3, y - 12 - bob, 7, 8);
+    ctx.fillStyle = COL.coatL;
+    ctx.fillRect(right ? x - 3 : x + 1, y - 12 - bob, 3, 7);
+    // wood on the back
+    for (var w = 0; w < p.carry; w++) {
+      ctx.fillStyle = COL.log;
+      ctx.fillRect(x - 5 + (right ? -1 : 2), y - 15 - bob + w * 2, 8, 2);
+      ctx.fillStyle = COL.logL;
+      ctx.fillRect(x - 5 + (right ? -1 : 2), y - 15 - bob + w * 2, 8, 1);
+    }
+    // head + hood
+    ctx.fillStyle = COL.night;
+    ctx.fillRect(x - 3, y - 19 - bob, 7, 7);
+    ctx.fillStyle = "#3a1a12";
+    ctx.fillRect(x - 2, y - 18 - bob, 5, 5);
+    ctx.fillStyle = COL.skin;
+    ctx.fillRect(right ? x : x - 2, y - 16 - bob, 3, 3);
+    ctx.fillStyle = COL.night;
+    ctx.fillRect(right ? x + 2 : x - 2, y - 15 - bob, 1, 1);
+    // torch arm
+    var tp = torchPos(p);
+    var hx = tp[0] - cx, hy = tp[1] - cy + 3;
+    ctx.fillStyle = COL.barkL;
+    ctx.fillRect(Math.round(hx) - 1, Math.round(hy) - 1, 2, 5);
+    var fx = Math.round(hx), fy = Math.round(hy) - 3;
+    var fl = Math.floor(g.clock * 20) % 3;
+    ctx.fillStyle = COL.fire;
+    ctx.fillRect(fx - 1, fy - 2 - fl, 3, 3 + fl);
+    ctx.fillStyle = COL.flame;
+    ctx.fillRect(fx, fy - 1 - fl, 1, 2 + fl);
+  }
+
+  function torchPos(p) {
+    var right = Math.cos(p.face) >= 0;
+    var bob = p.moving ? Math.round(Math.abs(Math.sin(p.walk)) * 1) : 0;
+    var ta = p.swing > 0 ? p.face + (p.swing / 0.22 - 0.5) * 2.4 : p.face - 0.6 * (right ? 1 : -1);
+    return [Math.round(p.x + Math.cos(ta) * 6), Math.round(p.y - 10 - bob + Math.sin(ta) * 4) - 3];
+  }
+
+  function drawFoeBody(ctx, g, f, cx, cy) {
+    var x = Math.round(f.x - cx), y = Math.round(f.y - cy);
+    var a = f.fade > 0 ? 1 - f.fade * 2 : 1;
+    if (a <= 0) return;
+    ctx.globalAlpha = a;
+    var big = f.type === "stalker";
+    var wob = Math.sin(f.t * 8) * 1.2;
+    var col = f.flash > 0 ? COL.ice : "#000000";
+    // body: a ragged shadow column
+    var hgt = big ? 22 : 12, wid = big ? 12 : 8;
+    for (var r = 0; r < hgt; r++) {
+      var k = r / hgt;
+      var half = Math.round((wid / 2) * (0.5 + Math.sin(k * Math.PI) * 0.6) + Math.sin(f.t * 6 + r * 0.7) * 1.1);
+      ctx.fillStyle = col;
+      ctx.fillRect(x - half + Math.round(Math.sin(f.t * 3 + r * 0.3) * wob * 0.5), y - r, half * 2 + 1, 1);
+    }
+    // wispy tendrils at the base
+    ctx.fillStyle = col;
+    for (var i = 0; i < 4; i++) {
+      var tx = x + (i - 1.5) * (wid / 3) + Math.sin(f.t * 5 + i) * 2;
+      ctx.fillRect(Math.round(tx), y, 1, 2 + ((i + Math.floor(f.t * 6)) % 3));
+    }
+    if (big) {
+      // hunched shoulders + claws
+      ctx.fillRect(x - 8, y - 16, 4, 2);
+      ctx.fillRect(x + 5, y - 16, 4, 2);
+      ctx.fillRect(x - 9, y - 15, 1, 4);
+      ctx.fillRect(x + 9, y - 15, 1, 4);
+    }
+    ctx.globalAlpha = 1;
+  }
+
+  function lightCut(d, x, y, r, s) {
+    if (r <= 1) return;
+    var gr = d.createRadialGradient(x, y, 0, x, y, r);
+    // stepped falloff: hard bands read as pixel-art lighting
+    var st = [[0, 1], [0.52, 1], [0.52, 0.82], [0.68, 0.82], [0.68, 0.55], [0.82, 0.55], [0.82, 0.25], [0.93, 0.25], [0.93, 0.08], [1, 0]];
+    for (var i = 0; i < st.length; i++) gr.addColorStop(st[i][0], "rgba(0,0,0," + st[i][1] * s + ")");
+    d.fillStyle = gr;
+    d.fillRect(Math.floor(x - r), Math.floor(y - r), Math.ceil(r * 2), Math.ceil(r * 2));
+  }
+
+  function drawDarkness(ctx, g) {
+    var cx = S.cam.x, cy = S.cam.y;
+    var d = DARK.getContext("2d");
+    var dawnK = dawnFactor();
+    var dawnFade = S.phase === "dawn" ? clamp(S.phaseT / 1.5, 0, 1) : 0;
+    var NA = 0.88;
+    var nightA = S.phase === "dusk" ? lerp(0.55, NA, clamp(S.phaseT / 2, 0, 1)) : NA;
+    if (S.phase === "dawn" && S.phaseT > 3.2) nightA = lerp(0, NA, clamp((S.phaseT - 3.2) / 1, 0, 1));
+    var alpha = nightA * (1 - dawnK * 0.45) * (1 - dawnFade * (S.phaseT > 3.2 ? 0 : 1));
+    d.globalCompositeOperation = "source-over";
+    d.clearRect(0, 0, W, H);
+    d.fillStyle = "rgba(5,8,16," + alpha.toFixed(3) + ")";
+    d.fillRect(0, 0, W, H);
+    d.globalCompositeOperation = "destination-out";
+    var fr = fireRadius();
+    var flick = Math.round(Math.sin(g.clock * 11) * 1.5 + Math.sin(g.clock * 23) * 1);
+    lightCut(d, FX - cx, FY - 4 - cy, fr + flick, 1);
+    var p = S.p;
+    var tr = 36 + (p.swing > 0 ? 14 : 0) + Math.round(Math.sin(g.clock * 17) * 1);
+    if (!(S.over && p.hp <= 0)) lightCut(d, (p.torchX || p.x) - cx, (p.torchY || p.y - 10) - cy, tr, 0.95);
+    // swing flash
+    for (var i = 0; i < S.fx.length; i++) {
+      var f = S.fx[i];
+      if (f.kind === "swing") lightCut(d, f.x + Math.cos(f.a) * 14 - cx, f.y + Math.sin(f.a) * 10 - cy, 26 * (1 - f.t / f.dur), 0.8);
+    }
+    // embers punch tiny holes
+    for (i = 0; i < S.parts.length; i++) {
+      var q = S.parts[i];
+      if (q.kind === 0 && q.life > 0.3) lightCut(d, q.x - cx, q.y - cy, 5, 0.35);
+    }
+    d.globalCompositeOperation = "source-over";
+    ctx.drawImage(DARK, 0, 0);
+    // sunrise wash
+    var sun = S.phase === "dawn" ? clamp(S.phaseT / 1.2, 0, 1) * clamp((4.2 - S.phaseT) / 1, 0, 1) : dawnK * 0.4;
+    if (sun > 0) {
+      var sg = ctx.createLinearGradient(0, 0, 0, H);
+      sg.addColorStop(0, "rgba(255,140,43," + (0.32 * sun).toFixed(3) + ")");
+      sg.addColorStop(0.5, "rgba(255,210,122," + (0.12 * sun).toFixed(3) + ")");
+      sg.addColorStop(1, "rgba(159,216,255," + (0.06 * sun).toFixed(3) + ")");
+      ctx.globalCompositeOperation = "lighter";
+      ctx.fillStyle = sg;
+      ctx.fillRect(0, 0, W, H);
+      ctx.globalCompositeOperation = "source-over";
+    }
+    // warm colour wash from the fire and torch
+    ctx.globalCompositeOperation = "lighter";
+    if (fr > 0) {
+      var wr = fr * 1.25 + flick;
+      ctx.drawImage(GLOW.fire, Math.round(FX - cx - wr), Math.round(FY - 6 - cy - wr), Math.round(wr * 2), Math.round(wr * 2));
+      ctx.drawImage(GLOW.flame, Math.round(FX - cx - 14), Math.round(FY - 12 - cy - 14), 28, 28);
+    }
+    if (!(S.over && p.hp <= 0)) ctx.drawImage(GLOW.torch, Math.round((p.torchX || p.x) - cx - 24), Math.round((p.torchY || p.y) - cy - 24), 48, 48);
+    ctx.globalCompositeOperation = "source-over";
+  }
+
+  function drawGlowing(ctx, g) {
+    var cx = S.cam.x, cy = S.cam.y, i;
+    // creature eyes burn through the dark
+    for (i = 0; i < S.foes.length; i++) {
+      var f = S.foes[i];
+      if (f.fade > 0 && f.fade > 0.3) continue;
+      if (f.blink < 0) continue;
+      var x = Math.round(f.x - cx), y = Math.round(f.y - cy) - (f.type === "stalker" ? 18 : 10);
+      var dx = clamp((S.p.x - f.x) / 60, -1, 1);
+      var ex = x + Math.round(dx * 1.5);
+      var lunging = f.state === "lunge" || f.state === "smother";
+      ctx.globalCompositeOperation = "lighter";
+      ctx.drawImage(GLOW.ice, ex - 6, y - 5, 13, 10);
+      ctx.globalCompositeOperation = "source-over";
+      ctx.fillStyle = lunging ? "#ffffff" : COL.ice;
+      var gap = f.type === "stalker" ? 3 : 2;
+      ctx.fillRect(ex - gap - 1, y, 2, lunging ? 2 : 1);
+      ctx.fillRect(ex + gap, y, 2, lunging ? 2 : 1);
+    }
+    // embers and sparks
+    ctx.globalCompositeOperation = "lighter";
+    for (i = 0; i < S.parts.length; i++) {
+      var q = S.parts[i];
+      if (q.kind !== 0 && q.kind !== 3) continue;
+      var k = q.life / q.max;
+      ctx.fillStyle = k > 0.6 ? COL.flame : k > 0.3 ? COL.fire : "#8a3a12";
+      ctx.fillRect(Math.round(q.x - cx), Math.round(q.y - cy), q.size, q.size);
+    }
+    ctx.globalCompositeOperation = "source-over";
+    // fx
+    for (i = 0; i < S.fx.length; i++) {
+      var e = S.fx[i];
+      var t = e.t / e.dur;
+      if (e.kind === "ring") {
+        ctx.globalAlpha = 1 - t;
+        ctx.fillStyle = e.c;
+        var rr = e.r * (0.3 + t * 0.7), n = Math.max(12, Math.ceil(rr * 4));
+        for (var s = 0; s < n; s++) {
+          var a = (s / n) * TAU;
+          ctx.fillRect(Math.round(e.x - cx + Math.cos(a) * rr), Math.round(e.y - cy + Math.sin(a) * rr * 0.7), 1, 1);
+        }
+        ctx.globalAlpha = 1;
+      } else if (e.kind === "swing") {
+        // flame arc
+        var arcA = e.a - 1.2 + t * 2.4;
+        for (var k2 = 0; k2 < 6; k2++) {
+          var aa = arcA - k2 * 0.18;
+          var r2 = 16 + k2 * 0.5;
+          ctx.fillStyle = k2 < 2 ? "#ffffff" : k2 < 4 ? COL.flame : COL.fire;
+          ctx.globalAlpha = 1 - k2 / 7;
+          ctx.fillRect(Math.round(e.x - cx + Math.cos(aa) * r2) - 1, Math.round(e.y - cy + Math.sin(aa) * r2 * 0.75) - 1, 3, 3);
+        }
+        ctx.globalAlpha = 1;
+      }
+    }
+    // a faint glint on firewood lost in the dark
+    for (i = 0; i < S.logs.length; i++) {
+      var l = S.logs[i];
+      if ((l.t % 3) < 0.25) {
+        ctx.fillStyle = COL.flame;
+        ctx.globalAlpha = 0.8;
+        ctx.fillRect(Math.round(l.x - cx), Math.round(l.y - 4 - cy), 1, 1);
+        ctx.fillRect(Math.round(l.x - cx) - 1, Math.round(l.y - 3 - cy), 3, 1);
+        ctx.fillRect(Math.round(l.x - cx), Math.round(l.y - 2 - cy), 1, 1);
+        ctx.globalAlpha = 1;
+      }
+    }
+    for (i = 0; i < S.pops.length; i++) {
+      var pp = S.pops[i];
+      g.text(pp.text, pp.x - cx, pp.y - cy - pp.t * 14, { align: "center", color: pp.color, outline: COL.night, alpha: pp.t < 0.8 ? 1 : 1 - (pp.t - 0.8) / 0.3 });
+    }
+  }
+
+  function drawHud(ctx, g) {
+    var p = S.p;
+    for (var i = 0; i < 3; i++) ctx.drawImage(i < p.hp ? SPR.heart : SPR.heartE, 6 + i * 9, 6);
+    for (i = 0; i < 3; i++) {
+      ctx.globalAlpha = i < p.carry ? 1 : 0.25;
+      ctx.drawImage(SPR.log, 6 + i * 10, 16);
+    }
+    ctx.globalAlpha = 1;
+    // fire gauge
+    var fx = W - 76, fy = 6;
+    var low = S.fuel < 22;
+    g.text("FIRE", fx, fy, { color: low && Math.floor(g.clock * 4) % 2 ? "#ff4a2a" : COL.fire, outline: COL.night });
+    ctx.fillStyle = COL.night;
+    ctx.fillRect(fx + 26, fy, 44, 7);
+    ctx.fillStyle = "#3a1a0a";
+    ctx.fillRect(fx + 27, fy + 1, 42, 5);
+    var fw = Math.round(42 * clamp(S.fuel / 100, 0, 1));
+    ctx.fillStyle = low ? "#ff4a2a" : COL.fire;
+    ctx.fillRect(fx + 27, fy + 1, fw, 5);
+    ctx.fillStyle = COL.flame;
+    ctx.fillRect(fx + 27, fy + 1, fw, 1);
+    // night clock: moon travelling toward the sunrise
+    var L = nightLen(S.night);
+    var k = S.phase === "dawn" ? 1 : clamp(S.nt / L, 0, 1);
+    var bx = W / 2 - 50, by = 9;
+    g.text("NIGHT " + S.night + "/" + NIGHTS, W / 2, 3, { align: "center", color: COL.ice, outline: COL.night });
+    ctx.fillStyle = COL.night;
+    ctx.fillRect(bx, by + 4, 100, 3);
+    ctx.fillStyle = COL.moss;
+    ctx.fillRect(bx + 1, by + 5, 98, 1);
+    ctx.fillStyle = COL.flame;
+    ctx.fillRect(bx + 1, by + 5, Math.round(98 * k), 1);
+    var mx = Math.round(bx + k * 98);
+    ctx.fillStyle = k > 0.85 ? COL.flame : "#dfe8f0";
+    ctx.fillRect(mx - 2, by + 2, 4, 6);
+    ctx.fillRect(mx - 3, by + 3, 6, 4);
+    ctx.fillStyle = COL.fire;
+    ctx.fillRect(bx + 99, by + 3, 4, 4);
+    if (!S.demo) g.text(String(g.score), 6, H - 11, { color: COL.flame, outline: COL.night });
+    // campfire direction when it is off screen
+    var sx = FX - S.cam.x, sy = FY - S.cam.y;
+    if (sx < 0 || sx > W || sy < 0 || sy > H) {
+      var a = Math.atan2(sy - H / 2, sx - W / 2);
+      var ax = clamp(W / 2 + Math.cos(a) * (W / 2 - 14), 10, W - 10), ay = clamp(H / 2 + Math.sin(a) * (H / 2 - 14), 26, H - 10);
+      ctx.fillStyle = COL.fire;
+      for (var q = 0; q < 4; q++) ctx.fillRect(Math.round(ax + Math.cos(a) * q - 1), Math.round(ay + Math.sin(a) * q - 1), 3 - Math.floor(q / 2), 3 - Math.floor(q / 2));
+      if (Math.floor(g.clock * 3) % 2) {
+        ctx.fillStyle = COL.flame;
+        ctx.fillRect(Math.round(ax + Math.cos(a) * 3), Math.round(ay + Math.sin(a) * 3), 1, 1);
+      }
+    }
+  }
+
+  function drawBanner(ctx, g) {
+    var bn = S.banner;
+    if (!bn) return;
+    var k = bn.t / bn.dur;
+    var a = k < 0.15 ? k / 0.15 : k > 0.8 ? (1 - k) / 0.2 : 1;
+    var o = { scale: 4, align: "center", color: COL.night, alpha: a };
+    g.text(bn.text, W / 2 + 2, 72, o);
+    g.text(bn.text, W / 2 - 1, 70, o);
+    g.text(bn.text, W / 2 + 1, 70, o);
+    g.text(bn.text, W / 2, 69, o);
+    g.text(bn.text, W / 2, 71, o);
+    g.text(bn.text, W / 2, 70, { scale: 4, align: "center", color: bn.color, alpha: a });
+    ctx.save();
+    ctx.beginPath();
+    ctx.rect(0, 70 + 18, W, 12);
+    ctx.clip();
+    g.text(bn.text, W / 2, 70, { scale: 4, align: "center", color: COL.fire, alpha: a });
+    ctx.restore();
+    if (bn.sub) g.text(bn.sub, W / 2, 104, { align: "center", color: COL.white, outline: COL.night, alpha: a });
+  }
+
+  function promptText(g) {
+    if (g.gamepad) return "PRESS A TO START";
+    if (g.isTouch) return "TAP TO START";
+    return "PRESS ENTER TO START";
+  }
+
+  function drawTitle(ctx, g) {
+    var t = g.clock;
+    var y0 = 36 + Math.round(Math.sin(t * 1.3) * 1.5);
+    var flick = Math.sin(t * 9) * 0.5 + Math.sin(t * 17) * 0.5;
+    ctx.globalCompositeOperation = "lighter";
+    ctx.globalAlpha = 0.6 + flick * 0.1;
+    ctx.drawImage(GLOW.fire, W / 2 - 110, y0 - 50, 220, 130);
+    ctx.globalAlpha = 1;
+    ctx.globalCompositeOperation = "source-over";
+    g.text("LAST", W / 2, y0, { scale: 4, align: "center", color: COL.white, shadow: "#7a2a0a" });
+    g.text("LIGHT", W / 2, y0 + 32, { scale: 5, align: "center", color: COL.flame, shadow: "#7a2a0a" });
+    // a candle flame dancing on the I of LIGHT
+    var lw = g.textWidth("LIGHT", 5);
+    var ix = Math.round(W / 2 - lw / 2 + 30 + 12), iy = y0 + 31;
+    var fh = 5 + Math.round(flick * 1.5);
+    ctx.globalCompositeOperation = "lighter";
+    ctx.drawImage(GLOW.flame, ix - 9, iy - fh - 8, 20, 20);
+    ctx.globalCompositeOperation = "source-over";
+    ctx.fillStyle = COL.fire;
+    ctx.fillRect(ix - 1, iy - fh, 3, fh);
+    ctx.fillRect(ix, iy - fh - 2, 1, 2);
+    ctx.fillStyle = COL.flame;
+    ctx.fillRect(ix, iy - fh + 2, 1, fh - 2);
+    g.text("KEEP THE FIRE BURNING.", W / 2, y0 + 76, { align: "center", color: COL.white, outline: COL.night });
+    if (Math.floor(t * 2.2) % 2 === 0) g.text(promptText(g), W / 2, y0 + 96, { align: "center", color: COL.fire, outline: COL.night });
+    if (g.best > 0) g.text("BEST " + g.best, W / 2, y0 + 108, { align: "center", color: COL.ice, outline: COL.night });
+    var ctl = g.isTouch ? "PAD MOVE   TORCH SWING   SURVIVE 5 NIGHTS" : "ARROWS MOVE   SPACE SWING TORCH   SURVIVE 5 NIGHTS";
+    g.text(ctl, W / 2, H - 14, { align: "center", color: COL.ice, outline: COL.night });
+  }
+
+  // ------------------------------------------------------------------ run
+  Arcade.run({
+    id: "last-light",
+    title: "Last Light",
+    tagline: "Keep the fire burning.",
+    accent: "#ff8c2b",
+    width: W,
+    height: H,
+    bg: "#04060a",
+    touch: "dpad",
+    touchButtons: [{ id: "a", label: "TORCH" }],
+    controls: [["ARROWS", "MOVE"], ["SPACE", "SWING TORCH"]],
+    customTitle: true,
+
+    init: function (g) {
+      buildArt(g);
+      newGame(g, true);
+      window.__ll = {
+        state: function () { return S; },
+        night: function (n) { startNight(g, n); },
+        skip: function () { S.nt = nightLen(S.night) - 1; },
+        bot: function () { S.bot = true; },
+      };
+    },
+    start: function (g) {
+      newGame(g, false);
+      music.next = 0;
+      music.step = 0;
+    },
+    attract: function (g, dt) {
+      step(g, dt);
+      if (S.t > 80) newGame(g, true);
+    },
+    update: function (g, dt) {
+      step(g, dt);
+      if (!S.over) musicTick(g);
+    },
+    overUpdate: function (g, dt) {
+      S.t += dt;
+      updateFoes(g, dt);
+      updateFx(dt);
+    },
+    draw: function (g, ctx) {
+      drawWorld(ctx, g);
+      drawDarkness(ctx, g);
+      drawGlowing(ctx, g);
+      if (g.state === "title") drawTitle(ctx, g);
+      else {
+        drawHud(ctx, g);
+        drawBanner(ctx, g);
+      }
+    },
+  });
+})();
+</script>
+</body>
+</html>

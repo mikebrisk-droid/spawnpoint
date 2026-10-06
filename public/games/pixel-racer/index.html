@@ -1,0 +1,1212 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover,user-scalable=no">
+<title>Pixel Racer</title>
+</head>
+<body>
+<script src="../_shared/arcade.js"></script>
+<script src="art.js"></script>
+<script>
+(function () {
+  "use strict";
+
+  var A = window.PixelRacerArt;
+  var W = A.W, H = A.H, HORIZON = A.HORIZON;
+
+  // ------------------------------------------------------------ tuning
+  var SEG = 200, RUMBLE = 3, ROAD_W = 1000, LANES = 3;
+  var CAM_H = 1000;
+  var CAM_DEPTH = 1 / Math.tan((50 * Math.PI) / 180);
+  var PLAYER_Z = CAM_H * CAM_DEPTH;
+  var DRAW = 170, FOG_DENSITY = 3.6, FOG_LEVELS = 24;
+  var MAX_SPEED = SEG * 60, KMH = 293;
+  var ACCEL = MAX_SPEED / 3.6, BRAKE = MAX_SPEED * 1.2, DECEL = MAX_SPEED / 7;
+  var OFF_DECEL = MAX_SPEED / 1.2, OFF_LIMIT = MAX_SPEED / 3.6;
+  var CENTRIFUGAL = 0.15, STEER = 2.4;
+  var CAR_HALF = 0.19;
+  var CAR_IMG_WORLD = CAR_HALF * 2 * ROAD_W * (64 / 60);
+  var STAGE_LEN = 1400, STAGES = 6, GATE_OFF = 26, START_LINE = 7;
+  var N = STAGES * STAGE_LEN, TRACK_LEN = N * SEG;
+  var LANE_X = [-2 / 3, 0, 2 / 3];
+  var MAX_CARS = 20;
+  var START_TIME = 50;
+
+  var C = A.C;
+
+  // ------------------------------------------------------------ helpers
+  function clamp(v, a, b) { return v < a ? a : v > b ? b : v; }
+  function approach(v, t, d) { return v < t ? Math.min(t, v + d) : Math.max(t, v - d); }
+  function wrapZ(z) { z %= TRACK_LEN; return z < 0 ? z + TRACK_LEN : z; }
+  function wrapDiff(d) {
+    if (d > TRACK_LEN / 2) d -= TRACK_LEN;
+    else if (d < -TRACK_LEN / 2) d += TRACK_LEN;
+    return d;
+  }
+  function easeIn(a, b, p) { return a + (b - a) * p * p; }
+  function easeIO(a, b, p) { return a + (b - a) * (-Math.cos(p * Math.PI) / 2 + 0.5); }
+  function pad(n, d) { n = String(Math.max(0, Math.floor(n))); while (n.length < d) n = "0" + n; return n; }
+  // World units → km, consistent with the speedometer (MAX_SPEED ≙ KMH).
+  function kmOf(d) { return ((d * KMH) / 3.6 / MAX_SPEED / 1000).toFixed(1); }
+
+  // ------------------------------------------------------------ track
+  var curveA = new Float32Array(N);
+  var yA = new Float32Array(N + 1);
+  var sprA = new Array(N);
+
+  function buildTrack() {
+    var rnd = A.mulberry(7341);
+    var cs = [], ys = [];
+    function lastY() { return ys.length ? ys[ys.length - 1] : 0; }
+    function add(c, y) { cs.push(c); ys.push(y); }
+    function road(enter, hold, leave, c, hill) {
+      var y0 = lastY(), y1 = y0 + hill * SEG, tot = enter + hold + leave, i;
+      for (i = 0; i < enter; i++) add(easeIn(0, c, i / enter), easeIO(y0, y1, (i + 1) / tot));
+      for (i = 0; i < hold; i++) add(c, easeIO(y0, y1, (enter + i + 1) / tot));
+      for (i = 0; i < leave; i++) add(easeIO(c, 0, (i + 1) / leave), easeIO(y0, y1, (enter + hold + i + 1) / tot));
+    }
+    // c0..c1 curve strength, h hill size, st straight chance, sb s-bend chance
+    var themes = [
+      { c0: 1.6, c1: 3.4, h: 16, st: 0.3, sb: 0.15 },
+      { c0: 2.2, c1: 4.2, h: 42, st: 0.22, sb: 0.15 },
+      { c0: 3.2, c1: 5.6, h: 20, st: 0.12, sb: 0.45 },
+      { c0: 3.6, c1: 6.2, h: 48, st: 0.12, sb: 0.25 },
+      { c0: 2.0, c1: 4.6, h: 62, st: 0.3, sb: 0.15 },
+      { c0: 4.0, c1: 6.8, h: 44, st: 0.08, sb: 0.35 },
+    ];
+    road(0, 50, 0, 0, 0);
+    var dir = 1;
+    for (var s = 0; s < STAGES; s++) {
+      var th = themes[s];
+      var end = (s + 1) * STAGE_LEN - (s === STAGES - 1 ? 240 : 0);
+      for (;;) {
+        var rem = end - cs.length;
+        if (rem < 80) break;
+        var tot = Math.min(rem - 10, 70 + Math.floor(rnd() * 110));
+        var e = Math.floor(tot * 0.28), l = Math.floor(tot * 0.28), hold = tot - e - l;
+        var y = lastY();
+        var hill = (rnd() * 2 - 1) * th.h;
+        if (y + hill * SEG > 11000) hill = -Math.abs(hill);
+        else if (y + hill * SEG < -11000) hill = Math.abs(hill);
+        if (rnd() < 0.25) hill = 0;
+        if (rnd() < 0.72) dir = -dir;
+        var cv = dir * (th.c0 + rnd() * (th.c1 - th.c0));
+        var k = rnd();
+        if (k < th.st) road(e, hold, l, 0, hill);
+        else if (k < th.st + th.sb && tot >= 100) {
+          var half = Math.floor(tot / 2);
+          var e2 = Math.floor(half * 0.3), l2 = Math.floor(half * 0.3);
+          road(e2, half - e2 - l2, l2, cv, hill / 2);
+          road(e2, tot - half - e2 - l2, l2, -cv, hill / 2);
+        } else road(e, hold, l, cv, hill);
+      }
+      while (cs.length < end) add(0, lastY());
+    }
+    var rest = N - cs.length;
+    road(70, rest - 140, 70, 0, -lastY() / SEG);
+    while (cs.length < N) add(0, 0);
+    yA[0] = 0;
+    for (var i = 0; i < N; i++) { curveA[i] = cs[i]; yA[i + 1] = ys[i]; }
+    yA[N] = 0;
+    yA[N - 1] = yA[N - 1] * 0.5;
+  }
+
+  var K = A.K, SPR = A.SPR;
+
+  function put(i, k, x) { (sprA[i] || (sprA[i] = [])).push({ k: k, x: x }); }
+  function placeSprites() {
+    var rnd = A.mulberry(99);
+    var i;
+    for (i = 0; i < N; i++) sprA[i] = null;
+    for (i = 0; i < STAGES; i++) put(i * STAGE_LEN + GATE_OFF, i === 0 ? K.GATE_START : K.GATE_CP, 0);
+    // start grid: a couple of banners + spectators' flags
+    put(GATE_OFF - 10, K.BOARD0, -1.9);
+    put(GATE_OFF - 4, K.BOARD2, 1.9);
+    for (i = 2; i < N - 2; i++) {
+      var stage = Math.floor(i / STAGE_LEN);
+      var g = (((i - GATE_OFF) % STAGE_LEN) + STAGE_LEN) % STAGE_LEN;
+      if (g < 8 || g > STAGE_LEN - 8) continue;
+      if (i < GATE_OFF + 6) continue;
+      var c = curveA[i];
+      var side = rnd() < 0.5 ? -1 : 1;
+      if (Math.abs(c) > 2.7 && i % 6 === 0) put(i, c > 0 ? K.CHEV_R : K.CHEV_L, c > 0 ? -1.24 : 1.24);
+      else {
+        var dense = stage === 0 || stage === 4 ? 6 : 8;
+        if (i % dense === 0) put(i, rnd() < 0.5 ? K.PALM_A : K.PALM_B, -(1.36 + rnd() * 1.1));
+        if (i % dense === Math.floor(dense / 2)) put(i, rnd() < 0.5 ? K.PALM_A : K.PALM_B, 1.36 + rnd() * 1.1);
+      }
+      if (i % 170 === 85) put(i, K.BOARD0 + (Math.floor(i / 170) % 4), (Math.floor(i / 170) % 2 ? 1 : -1) * 2.05);
+      if ((stage === 3 || stage === 5) && i % 19 === 7) put(i, K.ROCK, side * (1.45 + rnd() * 1.6));
+      if (stage === 4 && i % 12 === 3) put(i, K.LAMP_L, -1.32);
+      if (stage === 4 && i % 12 === 9) put(i, K.LAMP_R, 1.32);
+      if (i % 4 === 2 && rnd() < 0.6) put(i, K.TUFT, side * (1.3 + rnd() * 2.8));
+    }
+  }
+
+  // ------------------------------------------------------------ colours (fogged)
+  var FOG_COL = C.fog;
+  var ROADC = {
+    grassL: "#3f1a5c", grassD: "#351652",
+    roadL: "#4c4266", roadD: "#463c5e",
+    rumbleL: "#fff0f4", rumbleD: "#ff4f7b",
+    lane: "#ffe66d", edge: "#cfc4e6",
+  };
+  var COL = {};
+  Object.keys(ROADC).forEach(function (k) {
+    COL[k] = [];
+    for (var i = 0; i < FOG_LEVELS; i++) COL[k].push(A.mix(ROADC[k], FOG_COL, i / (FOG_LEVELS - 1)));
+  });
+  var fogIdx = new Uint8Array(DRAW + 1);
+  for (var fi = 0; fi <= DRAW; fi++) {
+    var dd = fi / DRAW;
+    var vis = Math.exp(-dd * dd * FOG_DENSITY);
+    fogIdx[fi] = Math.round((1 - vis) * (FOG_LEVELS - 1));
+  }
+
+  // ------------------------------------------------------------ state
+  var S = {};
+  var cars = [];
+  for (var ci = 0; ci < MAX_CARS; ci++) cars.push({ on: false });
+  var parts = [];
+  for (var pi = 0; pi < 90; pi++) parts.push({ on: false });
+  var partNext = 0;
+  var pops = [];
+  var banner = null;
+  var aiLane = 1;
+  var ex = new Float32Array(DRAW + 2), ey = new Float32Array(DRAW + 2), ew = new Float32Array(DRAW + 2), es = new Float32Array(DRAW + 2);
+  var clip = new Float32Array(DRAW + 2);
+  var bucket = [];
+  for (var bi = 0; bi <= DRAW; bi++) bucket.push([]);
+  var speedLines = [];
+  (function () {
+    var r = A.mulberry(5);
+    for (var i = 0; i < 26; i++) {
+      var a;
+      var q = r();
+      if (q < 0.45) a = -Math.PI + 0.12 + r() * (Math.PI - 0.24);
+      else if (q < 0.72) a = -0.12 + r() * 0.5;
+      else a = Math.PI - 0.38 + r() * 0.5;
+      speedLines.push({ a: a, ph: r(), sp: 0.8 + r() * 0.7, w: r() < 0.3 ? 2 : 1 });
+    }
+  })();
+
+  function playerSeg() { return Math.floor((S.pos + PLAYER_Z) / SEG) % N; }
+  function relZ(c) { return wrapDiff(c.z - wrapZ(S.pos + PLAYER_Z)); }
+  function cpZ(k) { return (k * STAGE_LEN + GATE_OFF) * SEG; }
+
+  function resetRace(g, demo) {
+    S.demo = demo;
+    S.pos = demo ? Math.floor(Math.random() * N) * SEG : 0;
+    S.x = demo ? 0 : 0;
+    S.speed = demo ? MAX_SPEED * 0.75 : 0;
+    S.dist = S.pos;
+    S.stage = 1;
+    S.lap = 1;
+    S.time = START_TIME;
+    S.phase = demo ? "race" : "count";
+    S.countT = 3.4;
+    S.lastCount = 4;
+    S.crashT = 0;
+    S.spin = 0;
+    S.bumpT = 0;
+    S.hitStop = 0;
+    S.steerVis = 0;
+    S.offroad = false;
+    S.gear = 1;
+    S.rpm = 0.25;
+    S.throttle = 0;
+    S.gasPrev = false;
+    S.gasT = 99;
+    S.heading = 0;
+    S.lastWarn = 99;
+    S.overT = 0;
+    S.screechT = 0;
+    S.flameT = 0;
+    S.timeFlash = 0;
+    S.dusk = 0;
+    S.scoreAcc = 0;
+    S.passes = 0;
+    S.closes = 0;
+    S.crashes = 0;
+    S.nextCp = 1;
+    while (cpZ(S.nextCp) <= S.dist + PLAYER_Z) S.nextCp++;
+    S.smokeT = 0;
+    aiLane = 1;
+    pops.length = 0;
+    banner = null;
+    for (var i = 0; i < parts.length; i++) parts[i].on = false;
+    for (i = 0; i < cars.length; i++) cars[i].on = false;
+    var want = carTarget();
+    for (i = 0; i < want; i++) spawnCar(cars[i], false, i, want);
+  }
+
+  function carTarget() {
+    if (S.demo) return 11;
+    return Math.min(MAX_CARS, 6 + S.stage * 2 + (S.lap - 1) * 3);
+  }
+
+  function spawnCar(c, far, i, count) {
+    var tries = 0, lane, ahead, z;
+    do {
+      ahead = far ? DRAW - 12 - Math.random() * 40 : 16 + ((i + Math.random() * 0.8) / Math.max(1, count)) * (DRAW - 30);
+      lane = Math.floor(Math.random() * 3);
+      z = wrapZ(S.pos + PLAYER_Z + ahead * SEG);
+      tries++;
+    } while (tries < 8 && laneBusy(lane, z, c, 7));
+    var type = Math.floor(Math.random() * A.TRAFFIC.length);
+    var spec = A.TRAFFIC[type];
+    c.on = true;
+    c.z = z;
+    c.lane = lane;
+    c.x = c.tx = LANE_X[lane];
+    c.type = type;
+    c.half = spec.half;
+    c.cruise = MAX_SPEED * (spec.van ? 0.26 + Math.random() * 0.14 : 0.32 + Math.random() * 0.24);
+    c.speed = c.cruise;
+    c.blink = 0;
+    c.laneT = 2 + Math.random() * 6;
+    c.prev = ahead * SEG;
+    c.hitT = 0;
+  }
+  function laneBusy(lane, z, self, segs) {
+    for (var j = 0; j < cars.length; j++) {
+      var o = cars[j];
+      if (!o.on || o === self) continue;
+      if (Math.abs(o.tx - LANE_X[lane]) < 0.3 || Math.abs(o.x - LANE_X[lane]) < 0.3) {
+        if (Math.abs(wrapDiff(o.z - z)) < segs * SEG) return true;
+      }
+    }
+    return false;
+  }
+
+  // ------------------------------------------------------------ particles (screen space)
+  function emit(x, y, vx, vy, life, s0, s1, col, grav) {
+    var p = parts[partNext];
+    partNext = (partNext + 1) % parts.length;
+    p.on = true; p.x = x; p.y = y; p.vx = vx; p.vy = vy; p.life = p.max = life;
+    p.s0 = s0; p.s1 = s1; p.col = col; p.g = grav || 0;
+  }
+  function updateParts(dt) {
+    for (var i = 0; i < parts.length; i++) {
+      var p = parts[i];
+      if (!p.on) continue;
+      p.life -= dt;
+      if (p.life <= 0) { p.on = false; continue; }
+      p.vx *= 1 - dt * 1.5;
+      p.vy = p.vy * (1 - dt * 1.5) + p.g * dt;
+      p.x += p.vx * dt;
+      p.y += p.vy * dt;
+    }
+  }
+  function drawParts(ctx) {
+    for (var i = 0; i < parts.length; i++) {
+      var p = parts[i];
+      if (!p.on) continue;
+      var k = p.life / p.max;
+      var s = Math.max(1, Math.round(p.s1 + (p.s0 - p.s1) * k));
+      ctx.globalAlpha = Math.min(1, k * 1.6) * 0.8;
+      ctx.fillStyle = p.col;
+      ctx.fillRect(Math.round(p.x - s / 2), Math.round(p.y - s / 2), s, s);
+    }
+    ctx.globalAlpha = 1;
+  }
+
+  function popup(text, color, scale, y) {
+    if (pops.length >= 5) pops.shift();
+    // stack on top of popups that are still fresh so they never overlap
+    var yy = y || 130;
+    for (var i = 0; i < pops.length; i++) if (pops[i].t < 0.6) yy = Math.min(yy, pops[i].y - pops[i].t * 16 - 9 * (pops[i].scale || 1));
+    pops.push({ text: text, color: color, scale: scale || 1, y: yy, t: 0 });
+  }
+  function showBanner(text, sub, color) {
+    banner = { text: text, sub: sub || "", color: color || C.yellow, t: 0 };
+  }
+
+  // ------------------------------------------------------------ sound
+  var eng = null;
+  function engineInit(g) {
+    if (eng) return;
+    var au = g.audio;
+    if (!au) return;
+    try {
+      var ac = au.ctx;
+      var o1 = ac.createOscillator(), o2 = ac.createOscillator(), o3 = ac.createOscillator();
+      var f = ac.createBiquadFilter(), gn = ac.createGain(), g2 = ac.createGain(), g3 = ac.createGain();
+      o1.type = "sawtooth"; o2.type = "square"; o3.type = "triangle";
+      o1.frequency.value = 60; o2.frequency.value = 30; o3.frequency.value = 120;
+      g2.gain.value = 0.45; g3.gain.value = 0.25;
+      f.type = "lowpass"; f.frequency.value = 500; f.Q.value = 3;
+      gn.gain.value = 0;
+      o1.connect(f); o2.connect(g2); g2.connect(f); o3.connect(g3); g3.connect(f);
+      f.connect(gn); gn.connect(au.out);
+      o1.start(); o2.start(); o3.start();
+      var len = ac.sampleRate, buf = ac.createBuffer(1, len, ac.sampleRate), d = buf.getChannelData(0);
+      for (var i = 0; i < len; i++) d[i] = Math.random() * 2 - 1;
+      var ns = ac.createBufferSource();
+      ns.buffer = buf; ns.loop = true;
+      var nf = ac.createBiquadFilter();
+      nf.type = "bandpass"; nf.frequency.value = 900; nf.Q.value = 0.6;
+      var ng = ac.createGain();
+      ng.gain.value = 0;
+      ns.connect(nf); nf.connect(ng); ng.connect(au.out);
+      ns.start();
+      eng = { ac: ac, o1: o1, o2: o2, o3: o3, f: f, g: gn, nf: nf, ng: ng, k: 0 };
+    } catch (e) {
+      eng = null;
+    }
+  }
+  function engineTick(g) {
+    if (!eng) return;
+    if ((eng.k++ & 1) === 1) return;
+    var active = g.state === "play" && S.phase !== "timeup" || (g.state === "play" && S.speed > 200);
+    var t = eng.ac.currentTime;
+    var fr = 46 + S.rpm * 128;
+    try {
+      eng.o1.frequency.setTargetAtTime(fr, t, 0.03);
+      eng.o2.frequency.setTargetAtTime(fr * 0.5, t, 0.03);
+      eng.o3.frequency.setTargetAtTime(fr * 2.01, t, 0.03);
+      eng.f.frequency.setTargetAtTime(320 + S.rpm * 1500 + S.throttle * 800, t, 0.05);
+      eng.g.gain.setTargetAtTime(active ? 0.09 + S.throttle * 0.06 : 0, t, active ? 0.05 : 0.06);
+      var sp = S.speed / MAX_SPEED;
+      eng.ng.gain.setTargetAtTime(active ? sp * 0.06 + (S.offroad && S.speed > 300 ? 0.16 : 0) : 0, t, 0.08);
+      eng.nf.frequency.setTargetAtTime(S.offroad ? 240 : 700 + sp * 1600, t, 0.1);
+    } catch (e) { /* ignore */ }
+  }
+
+  // Subtle synthwave bass + hats, scheduled a little ahead.
+  var music = { next: 0, step: 0 };
+  var BPM = 118, STEP16 = 60 / BPM / 4;
+  var ROOTS = [57, 53, 48, 55];
+  function mtof(m) { return 440 * Math.pow(2, (m - 69) / 12); }
+  function musicTick(g) {
+    var au = g.audio;
+    if (!au) return;
+    var now = au.ctx.currentTime;
+    if (music.next < now - 0.25 || music.next > now + 1) music.next = now + 0.06;
+    var guard = 0;
+    while (music.next < now + 0.18 && guard++ < 8) {
+      var s = music.step++, k = s % 16, bar = Math.floor(s / 16) % 4;
+      var root = ROOTS[bar] - 12;
+      var dl = Math.max(0, music.next - now);
+      if (k % 2 === 0) {
+        var nt = root + (k === 6 || k === 14 ? 12 : k === 10 ? 7 : 0);
+        g.tone({ freq: mtof(nt), dur: STEP16 * 1.7, type: "triangle", vol: 0.32, delay: dl });
+      }
+      if (k % 4 === 2) g.noise({ dur: 0.035, vol: 0.06, filter: 9000, delay: dl });
+      if (k === 0 || k === 8) g.noise({ dur: 0.09, vol: 0.12, filter: 260, delay: dl });
+      if (bar === 3 && k === 12) g.tone({ freq: mtof(root + 24 + 7), dur: 0.12, type: "square", vol: 0.05, delay: dl });
+      music.next += STEP16;
+    }
+  }
+
+  function sndCrash(g) {
+    g.noise({ dur: 0.7, vol: 0.9, filter: 2200, to: 90 });
+    g.tone({ freq: 140, to: 38, dur: 0.55, type: "sawtooth", vol: 0.45 });
+    g.tone({ freq: 900, to: 300, dur: 0.18, type: "square", vol: 0.12, delay: 0.03 });
+  }
+  function sndBump(g) {
+    g.noise({ dur: 0.16, vol: 0.6, filter: 2600, to: 500 });
+    g.tone({ freq: 210, to: 80, dur: 0.14, type: "square", vol: 0.3 });
+  }
+  function sndPass(g, close) {
+    g.noise({ dur: 0.22, vol: close ? 0.35 : 0.18, filter: 3200, to: 500 });
+    if (close) {
+      g.tone({ freq: 880, dur: 0.06, vol: 0.25 });
+      g.tone({ freq: 1320, dur: 0.1, vol: 0.25, delay: 0.06 });
+    }
+  }
+  function sndCheckpoint(g) {
+    [659, 784, 988, 1319, 1568].forEach(function (f, i) {
+      g.tone({ freq: f, dur: 0.12, vol: 0.32, type: "triangle", delay: i * 0.07 });
+    });
+    g.tone({ freq: 1976, dur: 0.3, vol: 0.18, type: "square", delay: 0.36 });
+  }
+
+  // ------------------------------------------------------------ attract AI
+  function aiDrive() {
+    var bestL = aiLane, bestS = -1e9, i, c, dz;
+    for (var l = 0; l < 3; l++) {
+      var free = 70 * SEG, lx = LANE_X[l];
+      for (i = 0; i < cars.length; i++) {
+        c = cars[i];
+        if (!c.on) continue;
+        dz = relZ(c);
+        if (dz < -SEG || dz > 70 * SEG) continue;
+        if (Math.abs(c.x - lx) < 0.44 && dz < free) free = Math.max(0, dz);
+      }
+      var sc = free - Math.abs(lx - S.x) * 9 * SEG + (l === aiLane ? 10 * SEG : 0);
+      if (sc > bestS) { bestS = sc; bestL = l; }
+    }
+    aiLane = bestL;
+    var sp = S.speed / MAX_SPEED, cv = curveA[playerSeg()];
+    var steer = clamp((LANE_X[aiLane] - S.x) * 5 + cv * sp * CENTRIFUGAL, -1, 1);
+    var gas = true, brake = false;
+    for (i = 0; i < cars.length; i++) {
+      c = cars[i];
+      if (!c.on) continue;
+      dz = relZ(c);
+      if (dz > 0 && dz < 10 * SEG && Math.abs(c.x - S.x) < 0.4 && S.speed > c.speed) {
+        gas = false;
+        if (dz < 4 * SEG) brake = true;
+      }
+    }
+    if (Math.abs(cv) * sp * CENTRIFUGAL > 0.9) gas = false;
+    return { s: steer, g: gas, b: brake };
+  }
+
+  // ------------------------------------------------------------ simulation
+  function stepRace(g, dt, demo) {
+    updateParts(dt);
+    var i;
+    for (i = pops.length - 1; i >= 0; i--) {
+      pops[i].t += dt;
+      if (pops[i].t > 1.1) pops.splice(i, 1);
+    }
+    if (banner) {
+      banner.t += dt;
+      if (banner.t > 2.2) banner = null;
+    }
+    if (S.timeFlash > 0) S.timeFlash -= dt;
+    if (S.hitStop > 0) {
+      S.hitStop -= dt;
+      return;
+    }
+    var inp = g.input;
+    var steer = 0, gas = false, brake = false;
+    if (demo) {
+      var a = aiDrive();
+      steer = a.s; gas = a.g; brake = a.b;
+    } else {
+      steer = clamp(inp.x, -1, 1);
+      gas = inp.up || inp.a;
+      brake = inp.down || inp.b;
+    }
+
+    if (S.phase === "count") {
+      S.countT -= dt;
+      var n = Math.ceil(S.countT - 0.4);
+      if (n !== S.lastCount && n >= 1 && n <= 3) {
+        S.lastCount = n;
+        g.tone({ freq: 440, dur: 0.16, vol: 0.4, type: "square" });
+        showBanner(String(n), "", C.white);
+      }
+      if (gas && !S.gasPrev) S.gasT = S.countT;
+      if (!gas) S.gasT = 99;
+      S.gasPrev = gas;
+      S.throttle = approach(S.throttle, gas ? 1 : 0, dt * 5);
+      S.rpm = approach(S.rpm, gas ? 0.95 : 0.22, dt * (gas ? 2.6 : 1.4));
+      if (S.countT <= 0.4) {
+        S.phase = "race";
+        g.tone({ freq: 880, dur: 0.45, vol: 0.45, type: "square" });
+        g.tone({ freq: 1760, dur: 0.3, vol: 0.18, type: "square", delay: 0.02 });
+        showBanner("GO!", "", C.yellow);
+        // Rocket start: hit the gas just before the lights go green.
+        if (gas && S.gasT < 0.4 + 0.45) {
+          S.speed = MAX_SPEED * 0.22;
+          popup("ROCKET START!", C.cyan, 1, 132);
+        }
+      }
+      S.steerVis = approach(S.steerVis, 0, dt * 6);
+      return;
+    }
+
+    var timeup = S.phase === "timeup";
+    if (timeup) { steer = 0; gas = false; brake = false; }
+    if (S.crashT > 0) {
+      S.crashT -= dt;
+      steer = 0;
+      gas = false;
+      S.spin += dt * 14 * Math.max(0.2, S.crashT);
+      S.x = approach(S.x, clamp(S.x, -0.8, 0.8), dt * 1.4);
+    }
+    if (S.bumpT > 0) S.bumpT -= dt;
+
+    var sp = S.speed / MAX_SPEED;
+    var pseg = playerSeg();
+    var cv = curveA[pseg];
+    var dx = dt * STEER * sp;
+    S.x += steer * dx;
+    S.x -= dx * sp * cv * CENTRIFUGAL;
+    S.heading += cv * sp * dt * 7;
+    S.heading *= 1 - dt * 0.1;
+
+    S.throttle = approach(S.throttle, gas ? 1 : 0, dt * 6);
+    if (gas) S.speed += ACCEL * dt * (1 - sp * 0.62);
+    else if (brake) S.speed -= BRAKE * dt;
+    else S.speed -= DECEL * dt;
+    if (timeup) S.speed -= MAX_SPEED * 0.22 * dt;
+    if (S.crashT > 0) S.speed -= MAX_SPEED * 0.3 * dt;
+
+    S.offroad = Math.abs(S.x) > 1.12;
+    if (S.offroad && S.speed > OFF_LIMIT) S.speed = Math.max(OFF_LIMIT, S.speed - OFF_DECEL * dt);
+    S.speed = clamp(S.speed, 0, MAX_SPEED);
+    S.x = clamp(S.x, -2.7, 2.7);
+
+    var d = S.speed * dt;
+    S.pos = wrapZ(S.pos + d);
+    S.dist += d;
+
+    if (S.crashT <= 0 && Math.abs(S.x) > 1.0) checkSpriteHits(g, demo);
+    updateCars(g, dt, demo);
+    if (S.crashT <= 0 && S.bumpT <= 0) checkCarHits(g, demo);
+
+    // gears & rpm
+    sp = S.speed / MAX_SPEED;
+    var GEARS = [0, 0.14, 0.3, 0.48, 0.68, 1.0001];
+    var gear = 1;
+    while (gear < 5 && sp >= GEARS[gear]) gear++;
+    var lo = GEARS[gear - 1], hi = GEARS[gear];
+    var rpmT = 0.3 + 0.68 * clamp((sp - lo) / (hi - lo), 0, 1);
+    if (S.offroad && gas) rpmT = Math.min(1, rpmT + 0.15);
+    if (gear > S.gear && !demo) g.noise({ dur: 0.06, vol: 0.18, filter: 1400 });
+    S.gear = gear;
+    S.rpm = approach(S.rpm, rpmT, dt * 3.2);
+    if (S.gasPrev && !gas && S.rpm > 0.72 && sp > 0.45 && S.crashT <= 0) {
+      S.flameT = 0.16;
+      if (!demo) {
+        g.noise({ dur: 0.07, vol: 0.45, filter: 900 });
+        g.tone({ freq: 90, to: 50, dur: 0.08, type: "square", vol: 0.25, delay: 0.05 });
+      }
+    }
+    S.gasPrev = gas;
+    if (S.flameT > 0) S.flameT -= dt;
+
+    // effects
+    S.steerVis = approach(S.steerVis, sp > 0.02 ? steer : 0, dt * 7);
+    S.smokeT -= dt;
+    if (S.smokeT <= 0) {
+      S.smokeT = 0.03;
+      var bx = W / 2, by = H - 7;
+      if (S.offroad && S.speed > 400) {
+        for (i = -1; i <= 1; i += 2) emit(bx + i * 24, by, i * (20 + Math.random() * 50), 10 + Math.random() * 30, 0.5, 3, 9, Math.random() < 0.5 ? "#c2507a" : "#7a2e6a", 0);
+      }
+      var drift = Math.abs(cv) * sp > 2.6 && Math.abs(steer) > 0.6 && sp > 0.6 && !S.offroad;
+      if (drift) {
+        for (i = -1; i <= 1; i += 2) emit(bx + i * 24, by, i * (10 + Math.random() * 30), 6 + Math.random() * 16, 0.55, 3, 10, "#f2e8f0", 0);
+        S.screechT -= 0.03;
+        if (S.screechT <= 0 && !demo) {
+          S.screechT = 0.14;
+          g.tone({ freq: 1150 + Math.random() * 200, to: 950, dur: 0.11, type: "sawtooth", vol: 0.05 });
+        }
+      }
+      if (gas && sp < 0.4 && Math.random() < 0.4) emit(bx + (Math.random() < 0.5 ? -12 : 12), by - 1, (Math.random() - 0.5) * 16, 14, 0.45, 2, 6, "#8a7a9a", 0);
+      if (S.crashT > 0) emit(bx + (Math.random() - 0.5) * 40, by - 10, (Math.random() - 0.5) * 40, -10 - Math.random() * 20, 0.8, 4, 12, Math.random() < 0.5 ? "#4a3a5a" : "#2a1a3a", -10);
+    }
+
+    // score, time, checkpoints
+    if (!demo && S.phase === "race") {
+      S.scoreAcc += sp * KMH * dt * 0.6;
+      if (S.scoreAcc >= 1) {
+        var add = Math.floor(S.scoreAcc);
+        S.scoreAcc -= add;
+        g.addScore(add);
+      }
+      S.time -= dt;
+      var ceilT = Math.ceil(S.time);
+      if (S.time < 10.5 && ceilT !== S.lastWarn && ceilT > 0) {
+        S.lastWarn = ceilT;
+        g.tone({ freq: 1050, dur: 0.07, vol: 0.32, type: "square" });
+      }
+      if (S.time <= 0) {
+        S.time = 0;
+        S.phase = "timeup";
+        S.overT = 0;
+        showBanner("TIME UP", "", C.pink);
+        g.tone({ freq: 523, to: 130, dur: 0.9, type: "sawtooth", vol: 0.3 });
+      }
+    }
+    if (S.phase === "timeup") {
+      S.overT += dt;
+      if (S.overT > 2.6 && (S.speed < 30 || S.overT > 4)) {
+        if (!demo) {
+          var km = kmOf(S.dist);
+          g.gameOver({ message: "TIME UP", sub: "STAGE " + S.stage + "  ·  " + km + " KM", silent: true });
+        }
+      }
+    }
+    if (S.dist + PLAYER_Z >= cpZ(S.nextCp)) {
+      var k = S.nextCp++;
+      if (!demo && S.phase === "race") {
+        var bonus = Math.max(20, 34 - (k - 1) * 2);
+        S.time = Math.min(99, S.time + bonus);
+        S.stage = k + 1;
+        S.timeFlash = 1.2;
+        S.lastWarn = 99;
+        g.addScore(1000 * k);
+        if (k % STAGES === 0) {
+          S.lap++;
+          showBanner("LAP " + S.lap, "+" + bonus + " SEC", C.cyan);
+        } else showBanner("CHECKPOINT", "+" + bonus + " SEC", C.yellow);
+        g.flash(C.cyan, 0.3, 0.28);
+        sndCheckpoint(g);
+        g.burst(W / 2, 40, { n: 40, colors: [C.yellow, C.pink, C.cyan, "#ffffff"], speed: 160, life: 1.1, gravity: 120, size: 2 });
+      }
+    }
+    S.dusk = approach(S.dusk, demo ? 0.25 : Math.min(1, (S.stage - 1) / 5), dt * 0.05);
+  }
+
+  function checkSpriteHits(g, demo) {
+    var pz = S.pos + PLAYER_Z;
+    var i0 = Math.floor(pz / SEG) % N;
+    for (var k = 0; k < 2; k++) {
+      var arr = sprA[(i0 + k) % N];
+      if (!arr) continue;
+      for (var j = 0; j < arr.length; j++) {
+        var s = arr[j], d = SPR[s.k];
+        if (d.gate) {
+          if (Math.abs(Math.abs(S.x) - d.pylon) < CAR_HALF + 0.05) { crash(g, demo); return; }
+          continue;
+        }
+        if (!d.cw) continue;
+        if (Math.abs(S.x - s.x) < CAR_HALF + d.cw) { crash(g, demo); return; }
+      }
+    }
+  }
+
+  function crash(g, demo) {
+    S.crashT = 1.0;
+    S.hitStop = 0.08;
+    S.spin = 0;
+    S.speed = Math.min(S.speed * 0.25, MAX_SPEED * 0.1);
+    S.crashes++;
+    g.shake(demo ? 3 : 7, 0.45);
+    if (!demo) {
+      g.flash("#ff4f7b", 0.2, 0.35);
+      sndCrash(g);
+      popup("CRASH!", C.pink, 2, 118);
+    }
+    g.burst(W / 2 + (S.x > 0 ? 20 : -20), H - 22, { n: 30, colors: [C.yellow, C.orange, "#ffffff", C.pink], speed: 150, life: 0.6, gravity: 200, size: 2 });
+    for (var i = 0; i < 10; i++) emit(W / 2 + (Math.random() - 0.5) * 50, H - 14, (Math.random() - 0.5) * 120, -20 - Math.random() * 40, 0.9, 5, 14, "#3a2a4a", -5);
+  }
+
+  function checkCarHits(g, demo) {
+    for (var i = 0; i < cars.length; i++) {
+      var c = cars[i];
+      if (!c.on) continue;
+      var dz = relZ(c);
+      if (dz < -SEG * 0.5 || dz > SEG * 0.85) continue;
+      var lim = (CAR_HALF + c.half) * 0.9;
+      var ddx = S.x - c.x;
+      if (Math.abs(ddx) >= lim) continue;
+      S.bumpT = 0.5;
+      S.hitStop = 0.05;
+      c.hitT = 0.5;
+      if (dz > SEG * 0.1 && S.speed > c.speed) {
+        S.speed = c.speed * 0.6;
+        c.speed = Math.min(MAX_SPEED * 0.7, c.speed + MAX_SPEED * 0.12);
+      } else {
+        S.speed *= 0.82;
+      }
+      S.x += (ddx >= 0 ? 1 : -1) * 0.1;
+      g.shake(demo ? 2 : 5, 0.3);
+      var hx = W / 2 - ddx * 80, hy = H - 26;
+      g.burst(hx, hy, { n: 22, colors: [C.yellow, "#ffffff", C.orange], speed: 140, life: 0.45, gravity: 150, size: 1 });
+      if (!demo) {
+        sndBump(g);
+        g.flash("#ffffff", 0.08, 0.25);
+        popup("BUMP!", C.orange, 1, 136);
+      }
+      return;
+    }
+  }
+
+  function updateCars(g, dt, demo) {
+    var want = carTarget();
+    var active = 0, i, j, c;
+    for (i = 0; i < cars.length; i++) if (cars[i].on) active++;
+    for (i = 0; i < cars.length; i++) {
+      c = cars[i];
+      if (!c.on) {
+        if (active < want && S.speed > MAX_SPEED * 0.2) {
+          spawnCar(c, true, 0, 1);
+          active++;
+        }
+        continue;
+      }
+      var limit = c.cruise;
+      for (j = 0; j < cars.length; j++) {
+        var o = cars[j];
+        if (j === i || !o.on) continue;
+        var dz = wrapDiff(o.z - c.z);
+        if (dz > 0 && dz < SEG * 6 && Math.abs(o.x - c.x) < 0.36) limit = Math.min(limit, o.speed * (dz < SEG * 3 ? 0.85 : 1));
+      }
+      c.speed = approach(c.speed, limit, MAX_SPEED * 0.35 * dt);
+      c.z = wrapZ(c.z + c.speed * dt);
+      if (c.hitT > 0) c.hitT -= dt;
+      var pdz = relZ(c);
+      if (c.blink > 0) {
+        c.blink -= dt;
+        if (c.blink <= 0) c.tx = LANE_X[c.lane];
+      } else {
+        c.laneT -= dt;
+        if (c.laneT <= 0) {
+          c.laneT = 3 + Math.random() * 6;
+          if (pdz > SEG * 26) {
+            var nl = c.lane + (Math.random() < 0.5 ? -1 : 1);
+            if (nl < 0 || nl > 2) nl = c.lane * 2 - nl;
+            if (nl >= 0 && nl <= 2 && !laneBusy(nl, c.z, c, 8)) {
+              c.lane = nl;
+              c.blink = 1.1;
+            }
+          }
+        }
+      }
+      c.x = approach(c.x, c.tx, dt * 0.55);
+      if (!demo && S.phase === "race" && c.prev > 0 && pdz <= 0 && pdz > -SEG * 4) passCar(g, c);
+      c.prev = pdz;
+      if (pdz < -SEG * 12 || pdz > SEG * (DRAW + 40)) {
+        if (active > want) { c.on = false; active--; }
+        else spawnCar(c, true, 0, 1);
+      }
+    }
+  }
+
+  function passCar(g, c) {
+    var close = Math.abs(S.x - c.x) < CAR_HALF + c.half + 0.16 && S.speed > MAX_SPEED * 0.5;
+    S.passes++;
+    if (close) {
+      S.closes++;
+      g.addScore(500);
+      popup("CLOSE! +500", C.yellow, 1, 136);
+    } else {
+      g.addScore(100);
+      popup("+100", "#ffffff", 1, 138);
+    }
+    sndPass(g, close);
+  }
+
+  // ------------------------------------------------------------ rendering
+  function blit(ctx, img, cx, by, dw, clipY) {
+    var dh = (dw * img.height) / img.width;
+    var x0 = Math.round(cx - dw / 2), y0 = Math.round(by - dh), w = Math.round(dw), h = Math.round(dh);
+    if (w < 1 || h < 1 || x0 > W || x0 + w < 0 || y0 > H) return;
+    var vis = Math.min(h, Math.round(clipY) - y0);
+    if (vis <= 0) return;
+    if (vis < h) ctx.drawImage(img, 0, 0, img.width, Math.max(1, (img.height * vis) / h), x0, y0, w, vis);
+    else ctx.drawImage(img, x0, y0, w, h);
+  }
+
+  function renderWorld(g, ctx) {
+    var t = g.clock;
+    A.drawBackground(ctx, t, S.heading, S.dusk);
+
+    var base = Math.floor(S.pos / SEG) % N;
+    var basePct = (S.pos - Math.floor(S.pos / SEG) * SEG) / SEG;
+    var pz = S.pos + PLAYER_Z;
+    var ps = Math.floor(pz / SEG) % N, pp = pz / SEG - Math.floor(pz / SEG);
+    var py = yA[ps] + (yA[ps + 1] - yA[ps]) * pp;
+    var camY = py + CAM_H, camX = S.x * ROAD_W;
+    var xacc = 0, dxacc = -curveA[base] * basePct;
+    var n, idx;
+    for (n = 0; n <= DRAW; n++) {
+      var abs = base + n;
+      idx = abs % N;
+      var zr = abs * SEG - S.pos;
+      var sc = zr > 0.5 ? CAM_DEPTH / zr : 0;
+      ex[n] = W / 2 + sc * (xacc - camX) * (W / 2);
+      ey[n] = HORIZON + sc * (camY - yA[idx]) * (H - HORIZON);
+      ew[n] = sc * ROAD_W * (W / 2);
+      es[n] = sc;
+      xacc += dxacc;
+      dxacc += curveA[idx];
+    }
+
+    // Road, front to back, one scanline at a time for crisp pixels.
+    var maxy = H;
+    for (n = 0; n < DRAW; n++) {
+      clip[n] = maxy;
+      if (es[n] === 0) continue;
+      var fy = ey[n + 1], ny = ey[n];
+      if (fy >= ny) continue;
+      var yTop = Math.max(0, Math.round(fy));
+      if (yTop >= maxy) continue;
+      var yBot = Math.min(maxy, Math.round(ny));
+      idx = (base + n) % N;
+      if (yTop < yBot) drawRows(ctx, n, idx, yTop, yBot);
+      maxy = yTop;
+    }
+
+    // Sprites and traffic, back to front.
+    for (n = 0; n <= DRAW; n++) bucket[n].length = 0;
+    var off = basePct * SEG;
+    for (var i = 0; i < cars.length; i++) {
+      var c = cars[i];
+      if (!c.on) continue;
+      var zc = relZ(c) + PLAYER_Z + off;
+      var cn = Math.floor(zc / SEG);
+      if (cn < 1 || cn >= DRAW) continue;
+      c.n = cn;
+      c.p = zc / SEG - cn;
+      bucket[cn].push(c);
+    }
+    for (n = DRAW - 1; n >= 1; n--) {
+      if (es[n] === 0) continue;
+      idx = (base + n) % N;
+      var cl = clip[n];
+      var arr = sprA[idx];
+      if (arr) {
+        for (var j = 0; j < arr.length; j++) {
+          var s = arr[j], d = SPR[s.k];
+          var dw = d.w * es[n] * (W / 2);
+          if (dw < 0.8) continue;
+          var sx = ex[n] + es[n] * s.x * ROAD_W * (W / 2);
+          blit(ctx, d.img, sx, ey[n], dw, cl);
+        }
+      }
+      var bk = bucket[n];
+      for (var q = 0; q < bk.length; q++) drawTraffic(ctx, bk[q], n, cl, t);
+    }
+  }
+
+  function drawRows(ctx, n, idx, yTop, yBot) {
+    var fx = ex[n + 1], fw = ew[n + 1], fy = ey[n + 1];
+    var nx = ex[n], nw = ew[n], ny = ey[n];
+    var light = Math.floor(idx / RUMBLE) % 2 === 0;
+    var f = fogIdx[n];
+    ctx.fillStyle = light ? COL.grassL[f] : COL.grassD[f];
+    ctx.fillRect(0, yTop, W, yBot - yTop);
+    var rc = light ? COL.rumbleL[f] : COL.rumbleD[f];
+    var rd = light ? COL.roadL[f] : COL.roadD[f];
+    var lc = COL.lane[f], ec = COL.edge[f];
+    var startLine = idx === START_LINE || idx === START_LINE + 1;
+    var inv = 1 / (ny - fy);
+    for (var y = yTop; y < yBot; y++) {
+      var t = (y + 0.5 - fy) * inv;
+      var cx = fx + (nx - fx) * t, w = fw + (nw - fw) * t;
+      var r = w / 6;
+      var a = Math.round(cx - w - r), b = Math.round(cx + w + r);
+      if (b < 0 || a > W) continue;
+      ctx.fillStyle = rc;
+      ctx.fillRect(a, y, b - a, 1);
+      var a2 = Math.round(cx - w), b2 = Math.round(cx + w);
+      ctx.fillStyle = rd;
+      ctx.fillRect(a2, y, b2 - a2, 1);
+      if (w > 24) {
+        var e = Math.max(1, Math.round(w / 70));
+        ctx.fillStyle = ec;
+        ctx.fillRect(Math.round(cx - w * 0.955), y, e, 1);
+        ctx.fillRect(Math.round(cx + w * 0.955) - e, y, e, 1);
+      }
+      if (startLine) {
+        var sq = 12, sw = (2 * w) / sq;
+        ctx.fillStyle = "#fff4f8";
+        for (var k = 0; k < sq; k++) if ((k + idx) % 2 === 0) ctx.fillRect(Math.round(cx - w + k * sw), y, Math.max(1, Math.round(sw)), 1);
+      } else if (light && w > 6) {
+        var lw = Math.max(1, Math.round(w / 34));
+        ctx.fillStyle = lc;
+        for (var ln = 1; ln < LANES; ln++) {
+          var lx = cx - w + (2 * w * ln) / LANES;
+          ctx.fillRect(Math.round(lx - lw / 2), y, lw, 1);
+        }
+      }
+    }
+  }
+
+  function drawTraffic(ctx, c, n, cl, t) {
+    var p = c.p;
+    var sc = es[n] + (es[n + 1] - es[n]) * p;
+    if (sc <= 0) return;
+    var wob = c.hitT > 0 ? Math.sin(c.hitT * 40) * c.hitT * 0.05 : 0;
+    var cx = ex[n] + (ex[n + 1] - ex[n]) * p + sc * (c.x + wob) * ROAD_W * (W / 2);
+    var cy = ey[n] + (ey[n + 1] - ey[n]) * p;
+    var spec = A.TRAFFIC[c.type];
+    var dw = CAR_IMG_WORLD * sc * (W / 2);
+    var img = dw > 30 && Math.floor(S.dist / 90 + c.z / 37) % 2 ? spec.img2 : spec.img;
+    blit(ctx, img, cx, cy, dw, cl);
+    var k = dw / 64;
+    // tail-light glow
+    if (dw > 6) {
+      var ty = cy - spec.lightY * k;
+      var gl = A.glowSm;
+      var gs = Math.max(3, 12 * k);
+      ctx.globalCompositeOperation = "lighter";
+      ctx.globalAlpha = 0.65;
+      if (ty < cl) {
+        ctx.drawImage(gl, cx - spec.lightX * k - gs / 2, ty - gs / 2, gs, gs);
+        ctx.drawImage(gl, cx + spec.lightX * k - gs / 2, ty - gs / 2, gs, gs);
+      }
+      // blinker
+      if (c.blink > 0 && Math.floor(t * 6) % 2 === 0 && ty < cl) {
+        var side = LANE_X[c.lane] > c.x ? 1 : -1;
+        var bs = Math.max(4, 16 * k);
+        ctx.globalAlpha = 1;
+        ctx.drawImage(A.glowAmber, cx + side * (spec.lightX + 5) * k - bs / 2, ty - bs / 2, bs, bs);
+      }
+      ctx.globalAlpha = 1;
+      ctx.globalCompositeOperation = "source-over";
+    }
+  }
+
+  function drawPlayer(g, ctx) {
+    var t = g.clock;
+    var sp = S.speed / MAX_SPEED;
+    var frame = 1;
+    if (S.steerVis < -0.35) frame = 0;
+    else if (S.steerVis > 0.35) frame = 2;
+    var phase = Math.floor(S.dist / 70) % 2;
+    var bounce = 0;
+    if (S.speed > 50) {
+      if (S.offroad) bounce = Math.floor(t * 30) % 2;
+      else if (sp > 0.5 && Math.floor(t * 9 + S.dist * 0.001) % 7 === 0) bounce = 1;
+    }
+    var hop = 0;
+    var cx = W / 2, by = H - 2 - bounce;
+    var img = A.player[frame * 2 + phase];
+    if (S.crashT > 0) {
+      var sf = Math.floor(S.spin) % 4;
+      img = A.player[(sf === 0 ? 0 : sf === 2 ? 4 : 2) + phase];
+      hop = Math.round(Math.sin(Math.min(1, (1 - S.crashT) * 2) * Math.PI) * 8);
+      by -= hop;
+    }
+    var dx = Math.round(cx - img.width / 2);
+    var dy = Math.round(by - img.height);
+    ctx.drawImage(img, dx, dy);
+    // Tail lights.
+    var brake = (g.input.down || g.input.b) && g.state === "play" && S.phase === "race";
+    var lo = frame === 0 ? -2 : frame === 2 ? 2 : 0;
+    var lightY = dy + 16;
+    var pulse = 0.85 + Math.sin(t * 9) * 0.06;
+    var gs = brake ? 30 : 20;
+    ctx.globalCompositeOperation = "lighter";
+    ctx.globalAlpha = (brake ? 0.95 : 0.6) * pulse;
+    ctx.drawImage(A.glowRed, dx + 12 + lo - gs / 2, lightY - gs / 2, gs, gs);
+    ctx.drawImage(A.glowRed, dx + 52 + lo - gs / 2, lightY - gs / 2, gs, gs);
+    if (brake) {
+      ctx.globalAlpha = 0.5;
+      ctx.drawImage(A.glowRed, dx + 32 - 40, lightY - 14, 80, 28);
+    }
+    // Backfire flames.
+    if (S.flameT > 0) {
+      ctx.globalAlpha = 1;
+      var fl = Math.floor(t * 30) % 2 ? A.flameA : A.flameB;
+      ctx.drawImage(fl, dx + 17 - 3, dy + 25);
+      ctx.drawImage(fl, dx + 46 - 3, dy + 25);
+      ctx.drawImage(A.glowAmber, dx + 32 - 30, dy + 14, 60, 30);
+    }
+    ctx.globalAlpha = 1;
+    ctx.globalCompositeOperation = "source-over";
+  }
+
+  function drawSpeedLines(g, ctx) {
+    var sp = S.speed / MAX_SPEED;
+    var k = (sp - 0.78) / 0.22;
+    if (k <= 0 || S.crashT > 0) return;
+    var t = g.clock;
+    for (var i = 0; i < speedLines.length; i++) {
+      var L = speedLines[i];
+      var u = (L.ph + t * L.sp * (0.8 + sp)) % 1;
+      var r0 = 30 + u * u * 260;
+      var len = 4 + u * 34;
+      var ca = Math.cos(L.a), sa = Math.sin(L.a);
+      var alpha = k * Math.min(1, u * 2.2) * 0.55;
+      if (alpha < 0.03) continue;
+      ctx.globalAlpha = alpha;
+      ctx.fillStyle = i % 3 === 0 ? "#ffd0e0" : "#ffffff";
+      for (var s = 0; s < len; s += 1) {
+        var x = W / 2 + ca * (r0 + s), y = HORIZON - 6 + sa * (r0 + s) * 0.62;
+        if (x < 0 || x >= W || y < 0 || y >= H) break;
+        ctx.fillRect(Math.round(x), Math.round(y), L.w, 1);
+      }
+    }
+    ctx.globalAlpha = 1;
+  }
+
+  function drawHUD(g, ctx) {
+    var t = g.clock;
+    var ink = C.ink;
+    // Time
+    g.text("TIME", 8, 5, { color: C.cyan, shadow: ink });
+    var tl = Math.ceil(S.time);
+    var low = S.time < 10 && S.phase !== "count";
+    var tcol = S.timeFlash > 0 ? (Math.floor(t * 12) % 2 ? "#ffffff" : C.cyan) : low ? (Math.floor(t * 4) % 2 ? C.pink : "#ffffff") : C.yellow;
+    g.text(String(tl), 8, 14, { scale: 3, color: tcol, shadow: ink });
+    // Score
+    g.text("SCORE", W - 8, 5, { color: C.cyan, shadow: ink, align: "right" });
+    g.text(pad(g.score, 7), W - 8, 14, { scale: 2, color: "#ffffff", shadow: ink, align: "right" });
+    // Stage + progress to next checkpoint
+    g.text("STAGE " + S.stage, W / 2, 5, { color: C.yellow, shadow: ink, align: "center" });
+    var prev = cpZ(S.nextCp - 1), next = cpZ(S.nextCp);
+    var prog = clamp((S.dist + PLAYER_Z - prev) / (next - prev), 0, 1);
+    if (S.phase === "count") prog = 0;
+    var bw = 84, bx = Math.round(W / 2 - bw / 2), byy = 15;
+    ctx.fillStyle = ink;
+    ctx.fillRect(bx - 1, byy - 1, bw + 2, 5);
+    ctx.fillStyle = "#3a1c5c";
+    ctx.fillRect(bx, byy, bw, 3);
+    var fw = Math.round(bw * prog);
+    ctx.fillStyle = C.pink;
+    ctx.fillRect(bx, byy, fw, 3);
+    ctx.fillStyle = C.yellow;
+    ctx.fillRect(bx, byy, fw, 1);
+    // little car marker + flag
+    ctx.fillStyle = "#ffffff";
+    ctx.fillRect(bx + fw - 1, byy - 2, 2, 7);
+    ctx.fillStyle = Math.floor(t * 4) % 2 ? C.yellow : "#ffffff";
+    ctx.fillRect(bx + bw + 3, byy - 3, 1, 8);
+    ctx.fillRect(bx + bw + 4, byy - 3, 4, 3);
+    // Speed
+    var kmh = Math.round((S.speed / MAX_SPEED) * KMH);
+    g.text(String(kmh), 52, H - 25, { scale: 2, color: "#ffffff", shadow: ink, align: "right" });
+    g.text("KM/H", 56, H - 18, { color: C.cyan, shadow: ink });
+    var segs = 16, lit = Math.round(S.rpm * segs);
+    for (var i = 0; i < segs; i++) {
+      var on = i < lit;
+      var col = i < 9 ? C.cyan : i < 13 ? C.yellow : C.pink;
+      ctx.fillStyle = ink;
+      ctx.fillRect(8 + i * 5, H - 9, 5, 5);
+      ctx.fillStyle = on ? col : "#2a1645";
+      ctx.fillRect(9 + i * 5, H - 8, 3, 3 );
+    }
+    g.text("GEAR " + S.gear, 92, H - 9, { color: "#c8b8e8", shadow: ink });
+    // Start lights: red, red, red ... green.
+    if (S.phase === "count" || (S.phase === "race" && banner && banner.text === "GO!" && banner.t < 1)) {
+      var lit = S.phase === "count" ? clamp(4 - Math.ceil(S.countT - 0.4), 1, 3) : 4;
+      for (var li = 0; li < 3; li++) {
+        var lx = W / 2 - 20 + li * 20, ly = 31;
+        ctx.fillStyle = ink;
+        ctx.fillRect(lx - 7, ly - 7, 14, 14);
+        var on = lit === 4 || li < lit;
+        var lc = lit === 4 ? "#5dff9a" : "#ff3040";
+        disc(ctx, lx, ly, 5, on ? lc : "#2a1645");
+        if (on) {
+          disc(ctx, lx - 1, ly - 1, 2, "#ffffff");
+          ctx.globalCompositeOperation = "lighter";
+          ctx.drawImage(lit === 4 ? A.glowGreen : A.glowRed, lx - 14, ly - 14, 28, 28);
+          ctx.globalCompositeOperation = "source-over";
+        }
+      }
+      if (S.phase === "count") g.text("HIT GAS ON GREEN FOR A ROCKET START", W / 2, 128, { align: "center", color: "#ffd2e0", shadow: ink });
+    }
+    // Distance
+    var km = kmOf(S.dist);
+    g.text(km + " KM", W - 8, H - 11, { color: "#ffd2e0", shadow: ink, align: "right" });
+  }
+
+  function disc(ctx, cx, cy, r, col) {
+    ctx.fillStyle = col;
+    for (var dy = -r; dy <= r; dy++) {
+      var span = Math.floor(Math.sqrt(r * r - dy * dy));
+      ctx.fillRect(cx - span, cy + dy, span * 2 + 1, 1);
+    }
+  }
+
+  function drawPops(g) {
+    for (var i = 0; i < pops.length; i++) {
+      var p = pops[i];
+      var a = p.t < 0.8 ? 1 : 1 - (p.t - 0.8) / 0.3;
+      g.text(p.text, W / 2, p.y - p.t * 16, { align: "center", color: p.color, scale: p.scale, shadow: C.ink, alpha: Math.max(0, a) });
+    }
+  }
+
+  // Big text with a crisp 1px outline and a 2px drop shadow (the runtime's
+  // outline option offsets by a whole glyph pixel, too heavy at big scales).
+  function bigText(g, str, x, y, sc, color, alpha) {
+    var o = { scale: sc, align: "center", color: C.ink, alpha: alpha };
+    g.text(str, x + 2, y + 3, o);
+    g.text(str, x - 1, y, o);
+    g.text(str, x + 1, y, o);
+    g.text(str, x, y - 1, o);
+    g.text(str, x, y + 1, o);
+    o.color = color;
+    g.text(str, x, y, o);
+  }
+
+  function drawBanner(g) {
+    if (!banner) return;
+    var b = banner;
+    var a = b.t < 1.6 ? 1 : 1 - (b.t - 1.6) / 0.6;
+    if (a <= 0) return;
+    var big = b.text.length <= 3;
+    var pop = b.t < 0.14 ? Math.round((0.14 - b.t) * 14) : 0;
+    var sc = (big ? 6 : 3) + pop;
+    var y = (big ? 47 : 50) - pop * 2;
+    bigText(g, b.text, W / 2, y, sc, b.color, Math.max(0, a));
+    if (b.sub) bigText(g, b.sub, W / 2, y + 7 * sc + 6, 2, "#ffffff", Math.max(0, a));
+  }
+
+  function promptText(g) {
+    if (g.gamepad) return "PRESS A TO START";
+    if (g.isTouch) return "TAP TO START";
+    return "PRESS ENTER TO START";
+  }
+
+  function drawTitle(g, ctx) {
+    var t = g.clock;
+    ctx.drawImage(A.titleShade, 0, 0);
+    var logo = A.logo;
+    var bob = Math.round(Math.sin(t * 1.6) * 1.5);
+    var lx = Math.round(W / 2 - logo.width / 2), ly = 12 + bob;
+    ctx.globalCompositeOperation = "lighter";
+    ctx.globalAlpha = 0.35 + Math.sin(t * 2.2) * 0.1;
+    ctx.drawImage(A.glowPink, W / 2 - 150, ly - 20, 300, 80);
+    ctx.globalAlpha = 1;
+    ctx.globalCompositeOperation = "source-over";
+    ctx.drawImage(logo, lx, ly);
+    // shine sweep
+    var sw = (t * 0.45) % 2.4;
+    if (sw < 1) A.drawShine(ctx, lx, ly, sw);
+    g.text("SUNSET. OPEN ROAD. NO BRAKES.", W / 2, ly + logo.height + 5, { align: "center", color: "#fff4f8", shadow: C.ink });
+    if (Math.floor(t * 2.2) % 2 === 0) g.text(promptText(g), W / 2, 104, { align: "center", color: C.yellow, outline: C.ink });
+    if (g.best > 0) g.text("BEST " + pad(g.best, 7), W / 2, 116, { align: "center", color: C.cyan, outline: C.ink });
+    g.text("←→ STEER", 8, H - 22, { color: "#ffffff", shadow: C.ink });
+    g.text("↑/SPACE GAS", 8, H - 12, { color: "#ffffff", shadow: C.ink });
+    g.text("↓/X BRAKE", W - 8, H - 22, { color: "#ffffff", shadow: C.ink, align: "right" });
+    g.text("P PAUSE", W - 8, H - 12, { color: "#ffffff", shadow: C.ink, align: "right" });
+  }
+
+  // ------------------------------------------------------------ game
+  Arcade.run({
+    id: "pixel-racer",
+    title: "Pixel Racer",
+    tagline: "Sunset. Open road. No brakes.",
+    accent: "#ff4f7b",
+    width: W,
+    height: H,
+    bg: "#1a0b2e",
+    touch: "dpad",
+    touchButtons: [{ id: "a", label: "GAS" }, { id: "b", label: "BRAKE" }],
+    controls: [["←→", "STEER"], ["↑/SPACE", "GAS"], ["↓", "BRAKE"]],
+    customTitle: true,
+
+    init: function (g) {
+      A.build();
+      buildTrack();
+      placeSprites();
+      resetRace(g, true);
+    },
+    start: function (g) {
+      engineInit(g);
+      resetRace(g, false);
+    },
+    attract: function (g, dt) {
+      stepRace(g, dt, true);
+    },
+    update: function (g, dt) {
+      stepRace(g, dt, false);
+      if (S.phase !== "timeup") musicTick(g);
+    },
+    overUpdate: function (g, dt) {
+      updateParts(dt);
+      updateCars(g, dt, true);
+    },
+    draw: function (g, ctx) {
+      renderWorld(g, ctx);
+      drawPlayer(g, ctx);
+      drawParts(ctx);
+      drawSpeedLines(g, ctx);
+      ctx.drawImage(A.vignette, 0, 0);
+      if (g.state === "title") {
+        drawTitle(g, ctx);
+      } else {
+        drawHUD(g, ctx);
+        drawPops(g);
+        if (g.state === "play") drawBanner(g);
+      }
+      engineTick(g);
+    },
+  });
+})();
+</script>
+</body>
+</html>

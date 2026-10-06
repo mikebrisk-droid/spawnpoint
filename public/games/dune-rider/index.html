@@ -1,0 +1,855 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover,user-scalable=no">
+<title>Dune Rider</title>
+</head>
+<body>
+<script src="../_shared/arcade.js"></script>
+<script src="art.js"></script>
+<script>
+(function () {
+  "use strict";
+
+  var A = window.DuneArt;
+  var W = A.W, H = A.H, C = A.C;
+  var DT = 1 / 60;
+  var G = 520;                      // gravity px/s²
+  var L = 20;                       // wheelbase
+  var WR = 5.5;                     // wheel radius
+  var MAXV = 5.0;                   // px per step (~300 px/s)
+  var ACC = 520 * DT * DT;          // throttle, px per step²
+  var W_MAX = 0.18, W_ACC_AIR = 0.02, W_ACC_GND = 0.006;
+  var BASE = 130;
+
+  function clamp(v, a, b) { return v < a ? a : v > b ? b : v; }
+  function wrapA(a) { while (a > Math.PI) a -= Math.PI * 2; while (a < -Math.PI) a += Math.PI * 2; return a; }
+  function hash(n) { var x = Math.sin(n * 127.1 + 311.7) * 43758.5453; return x - Math.floor(x); }
+
+  // ------------------------------------------------------------ terrain
+  var TS = { p1: 0, p2: 0, p3: 0, p4: 0, k: 0 };
+  function newSeed(r) {
+    TS.p1 = r() * 6.28; TS.p2 = r() * 6.28; TS.p3 = r() * 6.28; TS.p4 = r() * 6.28; TS.k = Math.floor(r() * 1000);
+  }
+  // Kicker zones: a run-in dip to build speed, a ramp up to a lip, a long
+  // eased landing slope well below the lip, then a gentle climb back out.
+  var KICK0 = 1150, KICK_GAP = 1500;
+  var KR = 60, KU = 95, KL = 150, KLW = 260;
+  function kickCenter(j) { return KICK0 + j * KICK_GAP + hash(j + TS.k) * 420; }
+  function ease(u) { return (1 - Math.cos(Math.PI * u)) / 2; }
+  function kickerAt(x) {
+    var k = Math.floor((x - KICK0) / KICK_GAP);
+    for (var j = k - 1; j <= k + 1; j++) {
+      if (j < 0) continue;
+      var c = kickCenter(j);
+      if (x < c - 420 || x > c + KLW + 360) continue;
+      var s = 0.85 + hash(j * 3.1 + TS.k) * 0.35;
+      var lip = KU - KR, bottom = lip - KL;
+      if (x <= c - 110) return -KR * s * ease((x - (c - 420)) / 310);
+      if (x <= c) return s * (-KR + KU * Math.pow((x - (c - 110)) / 110, 1.6));
+      if (x <= c + KLW) return s * (lip - KL * ease((x - c) / KLW));
+      if (x > c + KLW + 360) return 0;
+      return s * (bottom - bottom * ease((x - (c + KLW)) / 360));
+    }
+    return 0;
+  }
+  function ground(x) {
+    var ramp = clamp((x - 160) / 600, 0, 1);
+    var amp = (16 + Math.min(24, Math.max(0, x - 400) / 260)) * ramp;
+    var y = BASE;
+    y -= Math.sin(x * 0.0058 + TS.p1) * amp;
+    y -= Math.sin(x * 0.0122 + TS.p2 + Math.sin(x * 0.0021 + TS.p3) * 0.9) * amp * 0.4;
+    y -= Math.sin(x * 0.034 + TS.p4) * 2.5 * ramp;
+    y -= kickerAt(x);
+    return y;
+  }
+  function slope(x) { return (ground(x + 1) - ground(x - 1)) * 0.5; }
+
+  // ------------------------------------------------------------ state
+  var Rw = { x: 0, y: 0, px: 0, py: 0, on: false, nx: 0, ny: -1, spin: 0 };
+  var Fw = { x: 0, y: 0, px: 0, py: 0, on: false, nx: 0, ny: -1, spin: 0 };
+  var B = {};
+  var rider = { on: false, x: 0, y: 0, vx: 0, vy: 0, a: 0, va: 0 };
+  var cam = { x: 0, y: 0 };
+  var cans = [];
+  for (var ci = 0; ci < 6; ci++) cans.push({ x: 0, y: 0, taken: true });
+  var nextCan = 0;
+  var parts = [];
+  for (var pi = 0; pi < 160; pi++) parts.push({ on: false });
+  var partNext = 0;
+  var pops = [];
+  var banner = null;
+
+  function placeBike(x, vx) {
+    var gy = ground(x);
+    var a = Math.atan(slope(x));
+    var hx = Math.cos(a) * L / 2, hy = Math.sin(a) * L / 2;
+    var cx = x, cy = gy - WR - 1;
+    Rw.x = cx - hx; Rw.y = ground(Rw.x) - WR - 0.5;
+    Fw.x = cx + hx; Fw.y = ground(Fw.x) - WR - 0.5;
+    Rw.px = Rw.x - vx; Rw.py = Rw.y;
+    Fw.px = Fw.x - vx; Fw.py = Fw.y;
+    Rw.on = Fw.on = true;
+  }
+
+  function reset(g, demo) {
+    newSeed(Math.random);
+    B.demo = demo;
+    B.lives = 3;
+    B.fuel = 1;
+    B.air = 0;
+    B.rot = 0;
+    B.lastAng = 0;
+    B.airborne = false;
+    B.crashT = 0;
+    B.inv = 0;
+    B.combo = 1;
+    B.trick = 0;
+    B.dist = 0;
+    B.maxX = 0;
+    B.outT = 0;
+    B.over = false;
+    B.lean = 0;
+    B.throttle = 0;
+    B.landT = 0;
+    B.firstTouch = 0;
+    B.aiFlip = 0;
+    B.engineOff = false;
+    B.scoreDist = 0;
+    B.wheelie = 0;
+    B.lowFuelBeep = 0;
+    rider.on = false;
+    placeBike(120, demo ? 2.5 : 0);
+    nextCan = 520;
+    for (var i = 0; i < cans.length; i++) spawnCan(cans[i]);
+    pops.length = 0;
+    banner = null;
+    for (i = 0; i < parts.length; i++) parts[i].on = false;
+    cam.x = 120 - 110;
+    cam.y = ground(120) - 112;
+  }
+  function spawnCan(c) {
+    c.x = nextCan;
+    c.y = ground(nextCan) - 16;
+    c.taken = false;
+    var d = nextCan / 1000;
+    nextCan += 820 + Math.min(700, d * 45) + hash(nextCan * 0.37) * 300;
+  }
+
+  // ------------------------------------------------------------ particles
+  function emit(x, y, vx, vy, life, s0, s1, col, grav) {
+    var p = parts[partNext];
+    partNext = (partNext + 1) % parts.length;
+    p.on = true; p.x = x; p.y = y; p.vx = vx; p.vy = vy; p.life = p.max = life;
+    p.s0 = s0; p.s1 = s1; p.col = col; p.g = grav || 0;
+  }
+  function popup(text, color, scale) {
+    if (pops.length >= 4) pops.shift();
+    var y = 46;
+    for (var i = 0; i < pops.length; i++) if (pops[i].t < 0.7) y = Math.max(y, pops[i].y + 10 * pops[i].scale + 2);
+    pops.push({ text: text, color: color || C.sand, scale: scale || 1, y: Math.min(y, 90), t: 0 });
+  }
+  function showBanner(text, sub, color, dur) {
+    banner = { text: text, sub: sub || "", color: color || C.sand, t: 0, dur: dur || 1.5 };
+  }
+
+  // ------------------------------------------------------------ sound
+  var snd = null;
+  function soundInit(g) {
+    if (snd) return;
+    var au = g.audio;
+    if (!au) return;
+    try {
+      var ac = au.ctx;
+      var o1 = ac.createOscillator(), o2 = ac.createOscillator(), lfo = ac.createOscillator(), lg = ac.createGain();
+      var f = ac.createBiquadFilter(), eg = ac.createGain(), g2 = ac.createGain();
+      o1.type = "sawtooth"; o2.type = "square";
+      o1.frequency.value = 70; o2.frequency.value = 35;
+      lfo.type = "square"; lfo.frequency.value = 22; lg.gain.value = 6;
+      lfo.connect(lg); lg.connect(o1.frequency);
+      g2.gain.value = 0.4;
+      f.type = "lowpass"; f.frequency.value = 800; f.Q.value = 3;
+      eg.gain.value = 0;
+      o1.connect(f); o2.connect(g2); g2.connect(f); f.connect(eg); eg.connect(au.out);
+      o1.start(); o2.start(); lfo.start();
+      var len = ac.sampleRate, buf = ac.createBuffer(1, len, ac.sampleRate), d = buf.getChannelData(0);
+      for (var i = 0; i < len; i++) d[i] = Math.random() * 2 - 1;
+      var ns = ac.createBufferSource();
+      ns.buffer = buf; ns.loop = true;
+      var bp = ac.createBiquadFilter();
+      bp.type = "bandpass"; bp.frequency.value = 700; bp.Q.value = 0.8;
+      var wg = ac.createGain();
+      wg.gain.value = 0;
+      ns.connect(bp); bp.connect(wg); wg.connect(au.out);
+      ns.start();
+      snd = { ac: ac, o1: o1, o2: o2, lfo: lfo, f: f, eg: eg, wg: wg, bp: bp, k: 0 };
+    } catch (e) {
+      snd = null;
+    }
+  }
+  function soundTick(g) {
+    if (!snd) return;
+    if ((snd.k++ & 1) === 1) return;
+    var t = snd.ac.currentTime;
+    var active = g.state === "play" && !B.engineOff && B.crashT <= 0;
+    var sp = clamp(speedNow() / MAXV, 0, 1.2);
+    var rev = clamp(0.2 + B.throttle * 0.5 + sp * 0.5 + (B.airborne ? B.throttle * 0.3 : 0), 0, 1.3);
+    try {
+      snd.o1.frequency.setTargetAtTime(60 + rev * 150, t, 0.04);
+      snd.o2.frequency.setTargetAtTime(30 + rev * 75, t, 0.04);
+      snd.lfo.frequency.setTargetAtTime(14 + rev * 30, t, 0.05);
+      snd.f.frequency.setTargetAtTime(500 + rev * 1600, t, 0.05);
+      snd.eg.gain.setTargetAtTime(active ? 0.05 + B.throttle * 0.05 : 0, t, 0.05);
+      snd.wg.gain.setTargetAtTime(g.state === "play" && B.airborne ? 0.04 + sp * 0.05 : g.state === "play" ? sp * 0.02 : 0, t, 0.08);
+      snd.bp.frequency.setTargetAtTime(B.airborne ? 1200 : 500, t, 0.1);
+    } catch (e) { /* ignore */ }
+  }
+
+  // ------------------------------------------------------------ physics
+  function speedNow() {
+    return Math.hypot((Rw.x - Rw.px + Fw.x - Fw.px) / 2, (Rw.y - Rw.py + Fw.y - Fw.py) / 2);
+  }
+
+  function collidePos(p) {
+    var h = ground(p.x), s = slope(p.x);
+    var inv = 1 / Math.sqrt(1 + s * s);
+    var nx = s * inv, ny = -inv;
+    var dist = (h - p.y) * inv;
+    if (dist < WR) {
+      var pen = WR - dist;
+      p.x += nx * pen;
+      p.y += ny * pen;
+      p.on = true;
+      p.nx = nx;
+      p.ny = ny;
+    }
+  }
+
+  function respond(p, drive, brake) {
+    if (!p.on) return 0;
+    var vx = p.x - p.px, vy = p.y - p.py;
+    var vn = vx * p.nx + vy * p.ny;
+    var tx = -p.ny, ty = p.nx;
+    var vt = vx * tx + vy * ty;
+    var impact = vn < 0 ? -vn : 0;
+    if (vn < 0) vn = -vn * 0.1;
+    vt *= 0.9975;
+    if (drive && vt < MAXV) vt = Math.min(MAXV, vt + ACC);
+    if (brake) vt *= 0.93;
+    p.px = p.x - (p.nx * vn + tx * vt);
+    p.py = p.y - (p.ny * vn + ty * vt);
+    return impact;
+  }
+
+  function physics(g, throttle, brake, lean) {
+    var dt2 = DT * DT;
+    var parts2 = [Rw, Fw];
+    for (var i = 0; i < 2; i++) {
+      var p = parts2[i];
+      var vx = (p.x - p.px) * 0.9995, vy = (p.y - p.py) * 0.9995;
+      p.px = p.x; p.py = p.y;
+      p.x += vx; p.y += vy + G * dt2;
+    }
+    // lean → angular velocity
+    var ux = (Fw.x - Rw.x) / L, uy = (Fw.y - Rw.y) / L;
+    var nx = -uy, ny = ux;
+    var wv = ((Fw.x - Fw.px - (Rw.x - Rw.px)) * nx + (Fw.y - Fw.py - (Rw.y - Rw.py)) * ny) / L;
+    var airborne = !Rw.on && !Fw.on;
+    var acc = airborne ? W_ACC_AIR : W_ACC_GND;
+    var target = wv;
+    if (lean < 0) target = Math.max(wv - acc, -W_MAX);
+    else if (lean > 0) target = Math.min(wv + acc, W_MAX);
+    else if (airborne) target = wv * 0.992;
+    // throttle on the ground lifts the nose a little (wheelie tendency)
+    if (throttle && Rw.on && !airborne && speedNow() < 3.2) target -= 0.0016;
+    var dw = target - wv;
+    Fw.px -= nx * dw * L / 2; Fw.py -= ny * dw * L / 2;
+    Rw.px += nx * dw * L / 2; Rw.py += ny * dw * L / 2;
+    // constraints + collisions
+    Rw.on = Fw.on = false;
+    for (var it = 0; it < 4; it++) {
+      var dx = Fw.x - Rw.x, dy = Fw.y - Rw.y, d = Math.hypot(dx, dy) || 1, diff = ((d - L) / d) * 0.5;
+      Rw.x += dx * diff; Rw.y += dy * diff;
+      Fw.x -= dx * diff; Fw.y -= dy * diff;
+      collidePos(Rw);
+      collidePos(Fw);
+    }
+    var imp = Math.max(respond(Rw, throttle, brake), respond(Fw, false, brake));
+    // wheel spin for drawing
+    var sp = speedNow();
+    Rw.spin += (Rw.on && throttle ? Math.max(sp, 2.5) : sp) / WR;
+    Fw.spin += sp / WR;
+    return imp;
+  }
+
+  function headPos() {
+    var ux = (Fw.x - Rw.x) / L, uy = (Fw.y - Rw.y) / L;
+    var mx = (Rw.x + Fw.x) / 2, my = (Rw.y + Fw.y) / 2;
+    return { x: mx + uy * 15 + ux * 1, y: my - ux * 15 + uy * 1, bx: mx + uy * 6, by: my - ux * 6 };
+  }
+
+  // ------------------------------------------------------------ AI (attract)
+  function predictLanding() {
+    var mx = (Rw.x + Fw.x) / 2, my = (Rw.y + Fw.y) / 2;
+    var vx = ((Rw.x - Rw.px) + (Fw.x - Fw.px)) * 30, vy = ((Rw.y - Rw.py) + (Fw.y - Fw.py)) * 30;
+    for (var t = 0; t < 3; t += 1 / 30) {
+      var x = mx + vx * t, y = my + vy * t + 0.5 * G * t * t;
+      if (y >= ground(x) - WR - 1) return { t: t, x: x };
+    }
+    return { t: 3, x: mx + vx * 3 };
+  }
+  function aiControl() {
+    var ang = Math.atan2(Fw.y - Rw.y, Fw.x - Rw.x);
+    var lean = 0;
+    if (B.airborne) {
+      var pl = predictLanding();
+      var landA = Math.atan(slope(pl.x));
+      if (B.aiFlip && Math.abs(B.rot) < Math.PI * 2 - 0.7 && pl.t > 0.35) lean = B.aiFlip;
+      else {
+        var diff = wrapA(landA - ang);
+        if (Math.abs(diff) > 0.12) lean = diff > 0 ? 1 : -1;
+      }
+    } else {
+      var gd = wrapA(ang - Math.atan(slope((Rw.x + Fw.x) / 2)));
+      if (gd < -0.4) lean = 1;
+      else if (gd > 0.3) lean = -1;
+    }
+    return { throttle: true, brake: false, lean: lean };
+  }
+
+  // ------------------------------------------------------------ step
+  function step(g, dt, demo) {
+    var i;
+    for (i = 0; i < parts.length; i++) {
+      var p = parts[i];
+      if (!p.on) continue;
+      p.life -= dt;
+      if (p.life <= 0) { p.on = false; continue; }
+      p.vx *= 1 - dt * 1.6;
+      p.vy = p.vy * (1 - dt * 1.6) + p.g * dt;
+      p.x += p.vx * dt;
+      p.y += p.vy * dt;
+    }
+    for (i = pops.length - 1; i >= 0; i--) if ((pops[i].t += dt) > 1.3) pops.splice(i, 1);
+    if (banner && (banner.t += dt) > banner.dur) banner = null;
+
+    var inp = g.input;
+    var ctl;
+    if (demo) ctl = aiControl();
+    else ctl = { throttle: inp.up || inp.a || (g.isTouch && !inp.down && !inp.b), brake: inp.down || inp.b, lean: inp.left ? -1 : inp.right ? 1 : 0 };
+    if (!demo && Math.abs(inp.x) > 0.3 && !inp.left && !inp.right) ctl.lean = inp.x < 0 ? -1 : 1;
+    if (B.crashT > 0 || B.engineOff) { ctl.throttle = false; }
+    if (B.crashT > 0) ctl.lean = 0;
+    B.throttle += ((ctl.throttle ? 1 : 0) - B.throttle) * 0.2;
+    B.lean = ctl.lean;
+
+    var wasAir = B.airborne;
+    var imp = physics(g, ctl.throttle, ctl.brake, ctl.lean);
+    var onAny = Rw.on || Fw.on;
+    var ang = Math.atan2(Fw.y - Rw.y, Fw.x - Rw.x);
+    var mx = (Rw.x + Fw.x) / 2, my = (Rw.y + Fw.y) / 2;
+
+    // air time + rotation bookkeeping
+    if (!onAny) {
+      if (!B.airborne) {
+        B.airborne = true;
+        B.air = 0;
+        B.rot = 0;
+        B.lastAng = ang;
+        if (demo) {
+          var pl = predictLanding();
+          B.aiFlip = pl.t > 0.75 ? (Math.random() < 0.7 ? -1 : 1) : 0;
+        }
+      }
+      B.air += dt;
+      B.rot += wrapA(ang - B.lastAng);
+      B.lastAng = ang;
+    } else if (B.airborne) {
+      B.airborne = false;
+      if (B.crashT <= 0) landed(g, demo, ang, imp);
+    }
+
+    // crash: head or seat in the sand
+    if (B.crashT <= 0 && B.inv <= 0) {
+      var hp = headPos();
+      if (ground(hp.x) - hp.y < 2.5 || ground(hp.bx) - hp.by < -1) crash(g, demo, hp);
+    }
+    if (B.inv > 0) B.inv -= dt;
+
+    // rider ragdoll
+    if (rider.on) {
+      rider.vy += G * dt;
+      rider.x += rider.vx * dt;
+      rider.y += rider.vy * dt;
+      rider.a += rider.va * dt;
+      var gy = ground(rider.x) - 4;
+      if (rider.y > gy) {
+        rider.y = gy;
+        rider.vy *= -0.35;
+        rider.vx *= 0.7;
+        rider.va *= 0.6;
+        if (Math.abs(rider.vy) > 40) dustBurst(rider.x, gy + 4, 4);
+      }
+    }
+    if (B.crashT > 0) {
+      B.crashT -= dt;
+      if (B.crashT <= 0) {
+        if (B.lives <= 0 && !demo) {
+          B.over = true;
+          g.gameOver({ message: "WIPEOUT", sub: Math.floor(B.dist) + " M  ·  TRICKS " + B.trick, silent: false });
+        } else {
+          rider.on = false;
+          placeBike(Math.max(mx, 130), 0.6);
+          B.inv = 1.4;
+          B.combo = 1;
+          if (!demo) showBanner("READY", "", C.sand, 0.8);
+        }
+      }
+    }
+
+    // fuel
+    if (!demo && B.crashT <= 0) {
+      B.fuel -= (ctl.throttle ? 0.00072 : 0.00022);
+      if (B.fuel < 0.25 && !B.engineOff) {
+        B.lowFuelBeep -= dt;
+        if (B.lowFuelBeep <= 0) {
+          B.lowFuelBeep = 0.9;
+          g.tone({ freq: 880, dur: 0.06, vol: 0.2, type: "square" });
+        }
+      }
+      if (B.fuel <= 0 && !B.engineOff) {
+        B.fuel = 0;
+        B.engineOff = true;
+        showBanner("OUT OF FUEL", "", C.coral, 2);
+        g.tone({ freq: 300, to: 60, dur: 0.8, type: "sawtooth", vol: 0.3 });
+      }
+      if (B.engineOff) {
+        B.outT += dt;
+        if ((speedNow() < 0.15 && B.outT > 1.2) || B.outT > 5) {
+          if (!B.over) {
+            B.over = true;
+            g.gameOver({ message: "OUT OF FUEL", sub: Math.floor(B.dist) + " M  ·  TRICKS " + B.trick });
+          }
+        }
+      }
+    }
+    if (demo) B.fuel = 1;
+
+    // fuel cans
+    for (i = 0; i < cans.length; i++) {
+      var c = cans[i];
+      if (c.taken) {
+        if (c.x < cam.x - 60) spawnCan(c);
+        continue;
+      }
+      if (Math.abs(c.x - mx) < 15 && Math.abs(c.y - my) < 22 && B.crashT <= 0) {
+        c.taken = true;
+        if (!demo) {
+          B.fuel = 1;
+          if (B.engineOff) { B.engineOff = false; B.outT = 0; }
+          popup("FUEL!", C.sky, 1);
+          g.tone({ freq: 523, dur: 0.08, vol: 0.3, type: "triangle" });
+          g.tone({ freq: 784, dur: 0.12, vol: 0.3, type: "triangle", delay: 0.07 });
+          g.tone({ freq: 1047, dur: 0.16, vol: 0.25, type: "triangle", delay: 0.14 });
+        }
+        for (var q = 0; q < 14; q++) emit(c.x, c.y, (Math.random() - 0.5) * 120, -Math.random() * 120, 0.6, 2, 1, Math.random() < 0.5 ? C.sky : "#ffffff", 200);
+      } else if (c.x < cam.x - 60) spawnCan(c);
+    }
+
+    // distance + score
+    if (mx > B.maxX) {
+      if (!demo && B.crashT <= 0) {
+        B.scoreDist += (mx - B.maxX) / 10;
+        if (B.scoreDist >= 1) {
+          var add = Math.floor(B.scoreDist);
+          B.scoreDist -= add;
+          g.addScore(add);
+        }
+      }
+      B.maxX = mx;
+    }
+    B.dist = Math.max(B.dist, (mx - 120) / 10);
+
+    // dust from the rear wheel
+    if (Rw.on && ctl.throttle && Math.random() < 0.6) {
+      var spd = speedNow();
+      emit(Rw.x - 4, Rw.y + 3, -40 - spd * 18 + Math.random() * 20, -20 - Math.random() * 30, 0.6 + Math.random() * 0.4, 2, 7, Math.random() < 0.5 ? "#ffd090" : "#e8a060", -10);
+    }
+    // wheelie points
+    if (!demo && Rw.on && !Fw.on && B.crashT <= 0 && speedNow() > 1.5) {
+      B.wheelie += dt;
+      if (B.wheelie > 0.8 && Math.floor(B.wheelie * 10) !== Math.floor((B.wheelie - dt) * 10)) g.addScore(5);
+    } else {
+      if (B.wheelie > 1.2 && !demo) popup("WHEELIE +" + Math.floor((B.wheelie - 0.8) * 50), C.orange, 1);
+      B.wheelie = 0;
+    }
+
+    // demo: restart far runs so the attract mode never stalls
+    if (demo && B.crashT <= 0 && speedNow() < 0.2) {
+      B.stall = (B.stall || 0) + dt;
+      if (B.stall > 2) { placeBike(mx + 30, 2); B.stall = 0; }
+    } else B.stall = 0;
+
+    // camera
+    var ty = my - 104 + Math.max(-30, Math.min(20, (my - ground(mx + 120)) * 0.3));
+    cam.x += (mx - 105 - cam.x) * 0.25;
+    cam.y += (ty - cam.y) * 0.08;
+    // never let the rider leave the comfortable band of the screen
+    if (my - cam.y > 138) cam.y = my - 138;
+    if (my - cam.y < 46) cam.y = my - 46;
+  }
+
+  function landed(g, demo, ang, imp) {
+    var air = B.air;
+    if (air < 0.3) return;
+    var flips = Math.floor((Math.abs(B.rot) + 0.75) / (Math.PI * 2));
+    var gAng = Math.atan(slope((Rw.x + Fw.x) / 2));
+    var clean = Math.abs(wrapA(ang - gAng)) < 0.32 && Rw.on && Fw.on;
+    dustBurst((Rw.x + Fw.x) / 2, (Rw.y + Fw.y) / 2 + 5, Math.min(14, 4 + imp * 4));
+    if (imp > 2.2) g.shake(Math.min(4, imp), 0.18);
+    if (demo) return;
+    g.noise({ dur: 0.12, vol: Math.min(0.55, 0.15 + imp * 0.12), filter: 600 });
+    var pts = 0, label = "";
+    if (flips > 0) {
+      pts += 500 * flips * flips;
+      label = (flips === 1 ? "" : flips === 2 ? "DOUBLE " : flips === 3 ? "TRIPLE " : "MEGA ") + (B.rot < 0 ? "BACKFLIP" : "FRONTFLIP");
+    }
+    if (air > 0.9) pts += Math.floor((air - 0.6) * 150);
+    if (clean && (flips > 0 || air > 0.9)) {
+      pts += 200;
+      B.combo = Math.min(5, B.combo + (flips > 0 ? 1 : 0));
+    } else if (!clean) {
+      B.combo = 1;
+    }
+    if (pts > 0) {
+      var total = pts * (flips > 0 ? B.combo : 1);
+      g.addScore(total);
+      B.trick += total;
+      if (label) popup(label + "!", C.sand, 2);
+      if (air > 0.9 && !label) popup("BIG AIR", C.orange, 1);
+      popup((clean ? "CLEAN " : "") + "+" + total + (B.combo > 1 && flips > 0 ? "  ×" + B.combo : ""), clean ? C.sky : "#ffffff", 1);
+      if (flips > 0) {
+        g.sfx("power");
+        g.flash(C.sand, 0.12, 0.2);
+      } else g.tone({ freq: 660, dur: 0.08, vol: 0.25, type: "triangle" });
+    }
+  }
+
+  function crash(g, demo, hp) {
+    B.crashT = 1.6;
+    B.lives = demo ? 3 : B.lives - 1;
+    var vx = ((Rw.x - Rw.px) + (Fw.x - Fw.px)) * 30, vy = ((Rw.y - Rw.py) + (Fw.y - Fw.py)) * 30;
+    rider.on = true;
+    rider.x = hp.x;
+    rider.y = hp.y;
+    rider.vx = vx * 0.8 + 30;
+    rider.vy = Math.min(vy, 0) - 160;
+    rider.a = Math.atan2(Fw.y - Rw.y, Fw.x - Rw.x);
+    rider.va = (Math.random() < 0.5 ? -1 : 1) * 9;
+    dustBurst(hp.x, hp.y, 14);
+    g.shake(demo ? 3 : 6, 0.4);
+    B.combo = 1;
+    if (!demo) {
+      g.sfx("explode");
+      g.tone({ freq: 220, to: 70, dur: 0.4, type: "square", vol: 0.3 });
+      g.flash(C.coral, 0.2, 0.3);
+      showBanner(B.lives > 0 ? "WIPEOUT!" : "GAME OVER", B.lives > 0 ? B.lives + (B.lives === 1 ? " HELMET LEFT" : " HELMETS LEFT") : "", C.coral, 1.5);
+    }
+  }
+
+  function dustBurst(x, y, n) {
+    for (var i = 0; i < n; i++) {
+      emit(x + (Math.random() - 0.5) * 16, y, (Math.random() - 0.5) * 140, -Math.random() * 90, 0.7 + Math.random() * 0.4, 3, 9, Math.random() < 0.5 ? "#ffd090" : "#e8a060", 60);
+    }
+  }
+
+  // ------------------------------------------------------------ draw
+  var tops = new Float32Array(W + 1);
+  function drawTerrain(ctx) {
+    var cx = Math.floor(cam.x), cy = cam.y;
+    for (var x = 0; x <= W; x++) tops[x] = ground(cx + x) - cy;
+    // three stacked polygons: bright crest, warm band, shaded body
+    var layers = [[0, "#ffe0a0"], [2, "#f08a40"], [6, A.bodyGrad]];
+    for (var l = 0; l < 3; l++) {
+      var off = layers[l][0];
+      ctx.fillStyle = layers[l][1];
+      ctx.beginPath();
+      ctx.moveTo(0, H + 2);
+      for (x = 0; x <= W; x += 2) ctx.lineTo(x, tops[x] + off);
+      ctx.lineTo(W, tops[W] + off);
+      ctx.lineTo(W, H + 2);
+      ctx.closePath();
+      ctx.fill();
+    }
+    // wind ripples
+    ctx.fillStyle = "rgba(160,70,40,0.45)";
+    var start = Math.floor(cx / 9) * 9;
+    for (var wx = start; wx < cx + W; wx += 9) {
+      var sx = wx - cx;
+      if (sx < 0) continue;
+      var ty = tops[sx | 0];
+      ctx.fillRect(sx, Math.round(ty + 12 + ((wx >> 4) & 3)), 4, 1);
+      ctx.fillRect(sx + 3, Math.round(ty + 25 + ((wx >> 3) & 3)), 3, 1);
+    }
+    // kicker lips get a wooden plank edge
+    var k = Math.floor((cx - KICK0) / KICK_GAP);
+    for (var j = k - 1; j <= k + 1; j++) {
+      if (j < 0) continue;
+      var c = kickCenter(j);
+      var sx = Math.round(c - cx);
+      if (sx < -40 || sx > W + 10) continue;
+      var gy = Math.round(ground(c) - cy);
+      ctx.fillStyle = "#6b3a2a";
+      ctx.fillRect(sx - 1, gy, 3, 10);
+      ctx.fillStyle = C.sky;
+      ctx.fillRect(sx - 2, gy - 1, 4, 2);
+      // little flag
+      ctx.fillStyle = "#2a1022";
+      ctx.fillRect(sx + 3, gy - 12, 1, 12);
+      ctx.fillStyle = C.coral;
+      ctx.fillRect(sx + 4, gy - 12, 5, 3);
+    }
+  }
+
+  function drawCans(g, ctx) {
+    var t = g.clock;
+    for (var i = 0; i < cans.length; i++) {
+      var c = cans[i];
+      if (c.taken) continue;
+      var sx = Math.round(c.x - cam.x), sy = Math.round(c.y - cam.y + Math.sin(t * 3 + i) * 2);
+      if (sx < -20 || sx > W + 20) continue;
+      ctx.globalCompositeOperation = "lighter";
+      ctx.globalAlpha = 0.6 + Math.sin(t * 5) * 0.15;
+      ctx.drawImage(A.canGlow, sx - 16, sy - 16);
+      ctx.globalAlpha = 1;
+      ctx.globalCompositeOperation = "source-over";
+      ctx.drawImage(A.can, sx - 5, sy - 6);
+    }
+  }
+
+  function drawBike(g, ctx) {
+    var t = g.clock;
+    var blink = B.inv > 0 && Math.floor(t * 12) % 2 === 0;
+    if (blink) ctx.globalAlpha = 0.45;
+    var sx = cam.x, sy = cam.y;
+    var ang = Math.atan2(Fw.y - Rw.y, Fw.x - Rw.x);
+    var mx = (Rw.x + Fw.x) / 2 - sx, my = (Rw.y + Fw.y) / 2 - sy;
+    // shadow on the sand
+    var gy = ground((Rw.x + Fw.x) / 2) - sy;
+    var hgt = gy - my;
+    if (hgt < 90) {
+      ctx.fillStyle = "rgba(42,16,34," + (0.35 * (1 - hgt / 90)) + ")";
+      ctx.fillRect(Math.round(mx - 12 + hgt * 0.1), Math.round(gy - 1), Math.round(24 - hgt * 0.15), 2);
+    }
+    // wheels
+    var wr = A.wheel[Math.floor(Rw.spin / 0.4) & 3], wf = A.wheel[Math.floor(Fw.spin / 0.4) & 3];
+    ctx.drawImage(wr, Math.round(Rw.x - sx) - 6, Math.round(Rw.y - sy) - 6);
+    ctx.drawImage(wf, Math.round(Fw.x - sx) - 6, Math.round(Fw.y - sy) - 6);
+    // body + rider
+    var img = rider.on || B.crashT > 0 ? A.bikeEmpty : B.lean < 0 ? A.bikeBack : B.lean > 0 ? A.bikeFwd : A.bike;
+    ctx.save();
+    ctx.translate(mx, my);
+    ctx.rotate(ang);
+    ctx.drawImage(img, -A.BIKE_OX, -A.BIKE_OY);
+    ctx.restore();
+    // exhaust flame when revving in the air
+    if (B.airborne && B.throttle > 0.5 && !B.engineOff && B.crashT <= 0 && Math.floor(t * 20) % 2) {
+      var ex = mx + Math.cos(ang) * -14 - Math.sin(ang) * -3, ey = my + Math.sin(ang) * -14 + Math.cos(ang) * -3;
+      ctx.fillStyle = C.orange;
+      ctx.fillRect(Math.round(ex) - 2, Math.round(ey) - 1, 3, 2);
+      ctx.fillStyle = C.sand;
+      ctx.fillRect(Math.round(ex) - 1, Math.round(ey) - 1, 1, 1);
+    }
+    ctx.globalAlpha = 1;
+    if (rider.on) {
+      ctx.save();
+      ctx.translate(rider.x - sx, rider.y - sy);
+      ctx.rotate(rider.a);
+      ctx.drawImage(A.rider, -6, -8);
+      ctx.restore();
+    }
+  }
+
+  function drawParts(ctx) {
+    for (var i = 0; i < parts.length; i++) {
+      var p = parts[i];
+      if (!p.on) continue;
+      var k = p.life / p.max;
+      var s = p.s1 + (p.s0 - p.s1) * k;
+      ctx.globalAlpha = Math.min(1, k * 1.6) * 0.75;
+      if (s > 2.5) ctx.drawImage(A.puff(p.col), p.x - cam.x - s, p.y - cam.y - s, s * 2, s * 2);
+      else {
+        ctx.fillStyle = p.col;
+        ctx.fillRect(Math.round(p.x - cam.x), Math.round(p.y - cam.y), 1, 1);
+      }
+    }
+    ctx.globalAlpha = 1;
+  }
+
+  // Outlined pixel text, rendered once into a small canvas and cached
+  // (the 5×7 font paints one rect per pixel, too slow to redo every frame).
+  var textCache = new Map();
+  function textSprite(str, sc, color) {
+    var key = str + "|" + sc + "|" + color;
+    var c = textCache.get(key);
+    if (c) return c;
+    if (textCache.size > 180) textCache.clear();
+    c = document.createElement("canvas");
+    c.width = Arcade.textWidth(str, sc) + 4;
+    c.height = 7 * sc + 5;
+    var x = c.getContext("2d");
+    var o = { scale: sc, color: C.ink };
+    Arcade.text(x, str, 2, 3, o);
+    Arcade.text(x, str, 0, 1, o);
+    Arcade.text(x, str, 2, 1, o);
+    Arcade.text(x, str, 1, 0, o);
+    Arcade.text(x, str, 1, 2, o);
+    o.color = color;
+    Arcade.text(x, str, 1, 1, o);
+    textCache.set(key, c);
+    return c;
+  }
+  function bigText(g, str, x, y, sc, color, alpha, align) {
+    var c = textSprite(String(str), sc, color);
+    var w = c.width - 4;
+    var dx = align === "left" ? x : align === "right" ? x - w : x - w / 2;
+    if (alpha != null && alpha < 1) g.ctx.globalAlpha = Math.max(0, alpha);
+    g.ctx.drawImage(c, Math.round(dx) - 1, Math.round(y) - 1);
+    g.ctx.globalAlpha = 1;
+  }
+
+  function drawHUD(g, ctx) {
+    var t = g.clock;
+    bigText(g, Math.floor(B.dist) + " M", 8, 6, 2, "#ffffff", 1, "left");
+    var sc = String(g.score);
+    while (sc.length < 6) sc = "0" + sc;
+    bigText(g, sc, W - 8, 6, 2, C.sand, 1, "right");
+    bigText(g, "SCORE", W - 8, 22, 1, C.orange, 1, "right");
+    // helmets
+    for (var i = 0; i < 3; i++) ctx.drawImage(i < B.lives ? A.helmet : A.helmetOff, 8 + i * 11, 24);
+    // fuel
+    var fx = W / 2 - 34, fy = 8;
+    ctx.drawImage(A.can, fx - 13, fy - 3);
+    ctx.fillStyle = C.ink;
+    ctx.fillRect(fx - 1, fy - 1, 62, 8);
+    ctx.fillStyle = "#4a2030";
+    ctx.fillRect(fx, fy, 60, 6);
+    var low = B.fuel < 0.25;
+    var col = B.fuel > 0.5 ? "#7ce06a" : B.fuel > 0.25 ? C.sand : C.coral;
+    if (!low || Math.floor(t * 4) % 2) {
+      ctx.fillStyle = col;
+      ctx.fillRect(fx, fy, Math.round(60 * B.fuel), 6);
+      ctx.fillStyle = "rgba(255,255,255,0.45)";
+      ctx.fillRect(fx, fy, Math.round(60 * B.fuel), 2);
+    }
+    if (low && !B.engineOff) bigText(g, "LOW FUEL", W / 2, 18, 1, C.coral, Math.floor(t * 4) % 2 ? 1 : 0.4);
+    if (B.combo > 1) bigText(g, "COMBO ×" + B.combo, W / 2, 30, 1, C.sky, 1);
+    // live air / rotation meter
+    if (B.airborne && B.air > 0.35 && B.crashT <= 0) {
+      var deg = Math.round(Math.abs(B.rot) * 180 / Math.PI);
+      var dcol = deg >= 300 ? C.sand : "#ffffff";
+      bigText(g, String(deg), W / 2 - 3, H - 22, 2, dcol, 1);
+      // degree ring (the pixel font has no ° glyph)
+      var rx = Math.round(W / 2 - 3 + g.textWidth(String(deg), 2) / 2 + 3), ry = H - 22;
+      ctx.fillStyle = C.ink;
+      ctx.fillRect(rx - 1, ry - 1, 6, 6);
+      ctx.fillStyle = dcol;
+      ctx.fillRect(rx, ry, 4, 4);
+      ctx.fillStyle = C.ink;
+      ctx.fillRect(rx + 1, ry + 1, 2, 2);
+    }
+  }
+
+  function drawPops(g) {
+    for (var i = 0; i < pops.length; i++) {
+      var p = pops[i];
+      var a = p.t < 1 ? 1 : 1 - (p.t - 1) / 0.3;
+      bigText(g, p.text, W / 2, p.y - p.t * 8, p.scale, p.color, Math.max(0, a));
+    }
+    if (banner) {
+      var b = banner;
+      var fade = b.t > b.dur - 0.3 ? (b.dur - b.t) / 0.3 : 1;
+      bigText(g, b.text, W / 2, 60, 3, b.color, Math.max(0, fade));
+      if (b.sub) bigText(g, b.sub, W / 2, 86, 1, "#ffffff", Math.max(0, fade));
+    }
+  }
+
+  function promptText(g) {
+    if (g.gamepad) return "PRESS A TO START";
+    if (g.isTouch) return "TAP TO START";
+    return "PRESS ENTER TO START";
+  }
+
+  function drawTitle(g, ctx) {
+    var t = g.clock;
+    var logo = A.logo;
+    var bob = Math.round(Math.sin(t * 2) * 2);
+    ctx.drawImage(logo, Math.round(W / 2 - logo.width / 2), 12 + bob);
+    bigText(g, "AIR TIME IS SCORE TIME.", W / 2, 50, 1, "#ffffff", 1);
+    if (Math.floor(t * 2.2) % 2 === 0) bigText(g, promptText(g), W / 2, 66, 1, C.sand, 1);
+    if (g.best > 0) bigText(g, "BEST " + g.best, W / 2, 78, 1, C.sky, 1);
+    bigText(g, "↑ GAS   ↓ BRAKE   ←→ LEAN / FLIP", W / 2, H - 12, 1, "#ffffff", 1);
+  }
+
+  Arcade.run({
+    id: "dune-rider",
+    title: "Dune Rider",
+    tagline: "Air time is score time.",
+    accent: "#ffa24c",
+    width: W,
+    height: H,
+    pixelRatio: 2,
+    bg: "#2a1022",
+    touch: "buttons",
+    // touch: gas is automatic, the left thumb leans, the right thumb brakes
+    touchButtons: [
+      { id: "left", label: "◀", side: "left" },
+      { id: "right", label: "▶", side: "left" },
+      { id: "b", label: "BRAKE" },
+    ],
+    controls: [["↑", "GAS"], ["↓", "BRAKE"], ["←→", "LEAN"]],
+    customTitle: true,
+
+    init: function (g) {
+      A.build(g.ctx);
+      reset(g, true);
+    },
+    start: function (g) {
+      soundInit(g);
+      reset(g, false);
+      showBanner("GO!", "", C.sand, 1);
+    },
+    attract: function (g, dt) {
+      step(g, dt, true);
+    },
+    update: function (g, dt) {
+      step(g, dt, false);
+    },
+    overUpdate: function (g, dt) {
+      for (var i = 0; i < parts.length; i++) {
+        var p = parts[i];
+        if (!p.on) continue;
+        p.life -= dt;
+        if (p.life <= 0) p.on = false;
+        else { p.x += p.vx * dt; p.y += p.vy * dt; }
+      }
+    },
+    draw: function (g, ctx) {
+      A.drawBackground(ctx, cam.x, cam.y, g.clock);
+      drawCans(g, ctx);
+      drawTerrain(ctx);
+      drawParts(ctx);
+      drawBike(g, ctx);
+      if (g.state === "title") drawTitle(g, ctx);
+      else if (g.state !== "over") {
+        drawHUD(g, ctx);
+        if (g.state === "play") drawPops(g);
+      }
+      soundTick(g);
+    },
+  });
+})();
+</script>
+</body>
+</html>

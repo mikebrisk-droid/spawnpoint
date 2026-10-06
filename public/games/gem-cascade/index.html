@@ -1,0 +1,1117 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover,user-scalable=no">
+<title>Gem Cascade</title>
+</head>
+<body>
+<script src="../_shared/arcade.js"></script>
+<script>
+(function () {
+  "use strict";
+
+  // ------------------------------------------------------------------ constants
+  var W = 384, H = 216;
+  var N = 8, CS = 24, GS = 20;
+  var BX = 96, BY = 12, BW = N * CS;
+  var TIME_LIMIT = 90;
+  var SWAP_T = 0.13, CLEAR_T = 0.24, GRAV = 1500;
+  var NT = 6; // gem types
+  var COL = ["#ff4f8b", "#4fd1ff", "#7cff6b", "#ffd23f", "#b06bff", "#eef2ff"];
+  var NAME = ["RUBY", "SAPPHIRE", "EMERALD", "TOPAZ", "AMETHYST", "DIAMOND"];
+  var SP_NONE = 0, SP_ROW = 1, SP_COL = 2, SP_BOMB = 3, SP_PRISM = 4;
+  var PRISM = 9; // gem type id of the colourless prism
+  var UI = { text: "#f6e9ff", label: "#c79be0", dim: "#7a4d94", panel: "rgba(20,6,30,0.82)", edge: "#5a2373", gold: "#ffd23f", pink: "#ff4f8b" };
+
+  // ------------------------------------------------------------------ helpers
+  var G = null;
+  function rgbOf(hex) { var n = parseInt(hex.slice(1), 16); return [(n >> 16) & 255, (n >> 8) & 255, n & 255]; }
+  function mix(a, b, t) {
+    var A = rgbOf(a), B = rgbOf(b);
+    var r = Math.round(A[0] + (B[0] - A[0]) * t), g = Math.round(A[1] + (B[1] - A[1]) * t), bl = Math.round(A[2] + (B[2] - A[2]) * t);
+    return "#" + ((1 << 24) | (r << 16) | (g << 8) | bl).toString(16).slice(1);
+  }
+  function rgba(hex, a) { var c = rgbOf(hex); return "rgba(" + c[0] + "," + c[1] + "," + c[2] + "," + a + ")"; }
+  function canvas(w, h) { var c = document.createElement("canvas"); c.width = w; c.height = h; return c; }
+  function clamp01(t) { return t < 0 ? 0 : t > 1 ? 1 : t; }
+  function easeInOut(t) { t = clamp01(t); return t * t * (3 - 2 * t); }
+  function inBox(p, b) { return p.x >= b.x && p.x < b.x + b.w && p.y >= b.y && p.y < b.y + b.h; }
+  function hsl(h, s, l) { return "hsl(" + Math.round(h) + "," + Math.round(s * 100) + "%," + Math.round(l * 100) + "%)"; }
+
+  // ------------------------------------------------------------------ gem art
+  function inside(type, u, v) {
+    var au = Math.abs(u), av = Math.abs(v);
+    switch (type) {
+      case 0: return au <= 0.9 && av <= 0.9 && au + av <= 1.28;                 // ruby: octagon
+      case 1: return au * 0.92 + av * 0.98 <= 0.98;                              // sapphire: rhombus
+      case 2: return au <= 0.72 && av <= 0.94 && (0.72 - au) + (0.94 - av) >= 0.3; // emerald: cut rectangle
+      case 3: return u * u + v * v <= 0.86;                                      // topaz: round
+      case 4: return v >= -0.8 && au <= (1.0 - v) / 1.62;                        // amethyst: trillion
+      case 5: return av <= 0.84 && au + av * 0.56 <= 0.98;                       // diamond: hexagon
+      default: return u * u + v * v <= 0.86;
+    }
+  }
+  function makeGem(type) {
+    var c = canvas(GS, GS), x = c.getContext("2d");
+    var base = COL[type], R = (GS - 1) / 2;
+    var ins = function (px, py) { return inside(type, (px - R) / R, (py - R) / R); };
+    for (var py = 0; py < GS; py++) {
+      for (var px = 0; px < GS; px++) {
+        if (!ins(px, py)) continue;
+        var u = (px - R) / R, v = (py - R) / R;
+        var edge = !ins(px - 1, py) || !ins(px + 1, py) || !ins(px, py - 1) || !ins(px, py + 1);
+        var col;
+        if (edge) col = mix(base, "#12061a", 0.58);
+        else if (inside(type, u * 1.9, (v + (type === 4 ? -0.12 : 0)) * 1.9)) {
+          col = u + v < -0.15 ? mix(base, "#ffffff", 0.42) : u + v < 0.35 ? mix(base, "#ffffff", 0.2) : mix(base, "#ffffff", 0.06);
+        } else {
+          var ang = Math.atan2(v, u);
+          var sa = Math.round(ang / (Math.PI / 4)) * (Math.PI / 4);
+          var lit = -(Math.cos(sa) + Math.sin(sa)) / Math.SQRT2;
+          col = lit > 0.6 ? mix(base, "#ffffff", 0.3) : lit > 0.1 ? mix(base, "#ffffff", 0.1) : lit > -0.6 ? mix(base, "#000000", 0.08) : mix(base, "#000000", 0.32);
+        }
+        x.fillStyle = col;
+        x.fillRect(px, py, 1, 1);
+      }
+    }
+    // glints
+    x.fillStyle = "#ffffff";
+    var gx = Math.round(R - R * 0.38), gy = Math.round(R - R * 0.4);
+    if (type === 4) gy += 2;
+    x.fillRect(gx, gy, 2, 1);
+    x.fillRect(gx, gy + 1, 1, 1);
+    x.fillStyle = "rgba(255,255,255,0.6)";
+    x.fillRect(gx + 3, gy - 1, 1, 1);
+    return c;
+  }
+  function makePrismFrame(phase) {
+    var c = canvas(GS, GS), x = c.getContext("2d"), R = (GS - 1) / 2;
+    for (var py = 0; py < GS; py++) {
+      for (var px = 0; px < GS; px++) {
+        var u = (px - R) / R, v = (py - R) / R, d = u * u + v * v;
+        if (d > 0.88) continue;
+        var edge = d > 0.7;
+        var ang = Math.atan2(v, u) / (Math.PI * 2) * 360 + phase;
+        var l = edge ? 0.45 : 0.62 + (1 - d) * 0.25;
+        x.fillStyle = d < 0.08 ? "#ffffff" : hsl(ang, 1, Math.min(0.92, l));
+        x.fillRect(px, py, 1, 1);
+      }
+    }
+    x.fillStyle = "#ffffff";
+    x.fillRect(6, 5, 2, 1);
+    x.fillRect(5, 6, 1, 2);
+    return c;
+  }
+  function makeGlow(color, r, a) {
+    var c = canvas(r * 2, r * 2), x = c.getContext("2d");
+    var gr = x.createRadialGradient(r, r, 0, r, r, r);
+    gr.addColorStop(0, rgba(color, a));
+    gr.addColorStop(1, rgba(color, 0));
+    x.fillStyle = gr;
+    x.fillRect(0, 0, r * 2, r * 2);
+    return c;
+  }
+  var GEM = [], PRISM_F = [], GLOW = [], GLOW_W = null, BG = null, BOARD_IMG = null;
+  var LEGEND = [{ t: 1, sp: 1, id: 1 }, { t: 3, sp: 3, id: 2 }, { t: 9, sp: 4, id: 3 }];
+  function makeBackground() {
+    var c = canvas(W, H), x = c.getContext("2d");
+    var gr = x.createLinearGradient(0, 0, W, H);
+    gr.addColorStop(0, "#1a0828");
+    gr.addColorStop(1, "#2a0e3a");
+    x.fillStyle = gr;
+    x.fillRect(0, 0, W, H);
+    // velvet: diagonal soft folds
+    for (var i = 0; i < 9; i++) {
+      var fx = -80 + i * 60;
+      var lg = x.createLinearGradient(fx, 0, fx + 60, 0);
+      lg.addColorStop(0, "rgba(255,79,139,0)");
+      lg.addColorStop(0.5, "rgba(255,79,139," + (i % 2 ? 0.035 : 0.06) + ")");
+      lg.addColorStop(1, "rgba(255,79,139,0)");
+      x.fillStyle = lg;
+      x.save();
+      x.transform(1, 0, -0.35, 1, 0, 0);
+      x.fillRect(fx, 0, 60, H);
+      x.restore();
+    }
+    // speckle
+    var seed = 7;
+    for (i = 0; i < 900; i++) {
+      seed = (seed * 16807) % 2147483647;
+      var sx = seed % W;
+      seed = (seed * 16807) % 2147483647;
+      var sy = seed % H;
+      x.fillStyle = i % 3 ? "rgba(0,0,0,0.12)" : "rgba(255,180,255,0.05)";
+      x.fillRect(sx, sy, 1, 1);
+    }
+    var rg = x.createRadialGradient(BX + BW / 2, BY + BW / 2, 40, BX + BW / 2, BY + BW / 2, 230);
+    rg.addColorStop(0, "rgba(176,107,255,0.18)");
+    rg.addColorStop(1, "rgba(0,0,0,0.35)");
+    x.fillStyle = rg;
+    x.fillRect(0, 0, W, H);
+    return c;
+  }
+  function makeBoard() {
+    var c = canvas(BW + 12, BW + 12), x = c.getContext("2d");
+    x.fillStyle = "rgba(0,0,0,0.45)";
+    x.fillRect(2, 4, BW + 10, BW + 8);
+    x.fillStyle = "#ffd23f";
+    x.fillRect(1, 1, BW + 10, BW + 10);
+    x.fillStyle = "#8a3a9a";
+    x.fillRect(2, 2, BW + 8, BW + 8);
+    x.fillStyle = "#3a1050";
+    x.fillRect(4, 4, BW + 4, BW + 4);
+    for (var j = 0; j < N; j++) {
+      for (var i = 0; i < N; i++) {
+        x.fillStyle = (i + j) & 1 ? "#24092f" : "#2e0f3d";
+        x.fillRect(6 + i * CS, 6 + j * CS, CS, CS);
+        x.fillStyle = "rgba(0,0,0,0.22)";
+        x.fillRect(6 + i * CS, 6 + j * CS, CS, 1);
+      }
+    }
+    // gold corner studs
+    x.fillStyle = "#fff0a8";
+    [[0, 0], [BW + 9, 0], [0, BW + 9], [BW + 9, BW + 9]].forEach(function (p) {
+      x.fillRect(p[0], p[1], 3, 3);
+    });
+    return c;
+  }
+
+  // ------------------------------------------------------------------ sound
+  function snd(fn) { if (S && !S.demo) fn(); }
+  var SCALE = [523, 587, 659, 784, 880, 1047, 1175, 1319, 1568, 1760, 2093];
+  var SFX = {
+    select: function () { snd(function () { G.tone({ freq: 880, dur: 0.03, vol: 0.12, type: "triangle" }); }); },
+    swap: function () { snd(function () { G.tone({ freq: 330, to: 520, dur: 0.08, vol: 0.14, type: "triangle" }); G.noise({ dur: 0.05, vol: 0.05, filter: 3000 }); }); },
+    nope: function () { snd(function () { G.tone({ freq: 220, to: 140, dur: 0.12, vol: 0.16, type: "square" }); }); },
+    match: function (chain, n) {
+      snd(function () {
+        var k = Math.min(SCALE.length - 1, chain - 1 + Math.max(0, n - 3));
+        G.tone({ freq: SCALE[k], dur: 0.14, vol: 0.2, type: "triangle" });
+        G.tone({ freq: SCALE[Math.min(SCALE.length - 1, k + 2)], dur: 0.12, vol: 0.12, type: "sine", delay: 0.05 });
+        G.noise({ dur: 0.12, vol: 0.06, filter: 7000, to: 2500 });
+      });
+    },
+    special: function () { snd(function () { [784, 1047, 1319, 1568].forEach(function (f, i) { G.tone({ freq: f, dur: 0.08, vol: 0.14, type: "square", delay: i * 0.035 }); }); }); },
+    blast: function () { snd(function () { G.noise({ dur: 0.3, vol: 0.3, filter: 5000, to: 400 }); G.tone({ freq: 900, to: 200, dur: 0.25, vol: 0.16, type: "sawtooth" }); }); },
+    bomb: function () { snd(function () { G.noise({ dur: 0.45, vol: 0.45, filter: 1800, to: 90 }); G.tone({ freq: 140, to: 40, dur: 0.35, vol: 0.3, type: "square" }); }); },
+    prism: function () { snd(function () { for (var i = 0; i < 8; i++) G.tone({ freq: 600 + i * 180, dur: 0.1, vol: 0.12, type: "sine", delay: i * 0.03 }); G.noise({ dur: 0.5, vol: 0.12, filter: 9000, to: 3000 }); }); },
+    land: function () { snd(function () { G.tone({ freq: 160 + Math.random() * 40, dur: 0.03, vol: 0.06, type: "triangle" }); }); },
+    shuffle: function () { snd(function () { G.noise({ dur: 0.5, vol: 0.15, filter: 3000, to: 600 }); }); },
+    tick: function (last) { snd(function () { G.tone({ freq: last ? 1200 : 900, dur: 0.05, vol: 0.14, type: "square" }); }); },
+    timeup: function () { snd(function () { G.tone({ freq: 660, dur: 0.15, vol: 0.2, type: "square" }); G.tone({ freq: 440, dur: 0.3, vol: 0.2, type: "square", delay: 0.16 }); }); },
+  };
+
+  // ------------------------------------------------------------------ state
+  var S = null, ptrLock = false, uid = 1;
+
+  function gem(t, sp) { return { t: t, sp: sp || 0, oy: 0, vy: 0, dying: -1, id: uid++, born: 0 }; }
+  function newState(demo) {
+    return {
+      demo: demo, grid: [], phase: "idle", swap: null, chain: 0, maxChain: 0,
+      timeLeft: TIME_LIMIT, ended: false, idleT: 0, hint: null,
+      cx: 3, cy: 3, sel: -1, kbd: false, drag: null,
+      fx: [], popups: [], banner: null, clock: 0, aiT: 0, aiPlan: null, overT: 0,
+      score: 0, specials: 0, gems: 0, lastTick: 99, shuffleT: 0,
+    };
+  }
+  function at(x, y) { return x < 0 || y < 0 || x >= N || y >= N ? null : S.grid[y][x]; }
+  function same(a, b) { return a && b && a.t === b.t && a.t !== PRISM && a.dying < 0 && b.dying < 0; }
+
+  function fillBoard() {
+    var tries = 0;
+    do {
+      S.grid = [];
+      for (var y = 0; y < N; y++) {
+        var row = [];
+        for (var x = 0; x < N; x++) {
+          var t;
+          do {
+            t = Math.floor(Math.random() * NT);
+          } while ((x >= 2 && row[x - 1].t === t && row[x - 2].t === t) || (y >= 2 && S.grid[y - 1][x].t === t && S.grid[y - 2][x].t === t));
+          row.push(gem(t));
+        }
+        S.grid.push(row);
+      }
+      tries++;
+    } while (!findMove() && tries < 50);
+  }
+
+  // ------------------------------------------------------------------ matching
+  function findRuns() {
+    var runs = [], x, y, k;
+    for (y = 0; y < N; y++) {
+      x = 0;
+      while (x < N) {
+        k = x + 1;
+        while (k < N && same(at(x, y), at(k, y))) k++;
+        if (k - x >= 3) {
+          var cells = [];
+          for (var i = x; i < k; i++) cells.push(y * N + i);
+          runs.push({ cells: cells, dir: "h" });
+        }
+        x = k;
+      }
+    }
+    for (x = 0; x < N; x++) {
+      y = 0;
+      while (y < N) {
+        k = y + 1;
+        while (k < N && same(at(x, y), at(x, k))) k++;
+        if (k - y >= 3) {
+          var cs = [];
+          for (var j = y; j < k; j++) cs.push(j * N + x);
+          runs.push({ cells: cs, dir: "v" });
+        }
+        y = k;
+      }
+    }
+    return runs;
+  }
+  function groupRuns(runs) {
+    // union runs that share cells (L / T shapes)
+    var groups = [];
+    runs.forEach(function (r) {
+      var hit = [];
+      for (var g = 0; g < groups.length; g++) {
+        for (var i = 0; i < r.cells.length; i++) if (groups[g].set[r.cells[i]]) { hit.push(g); break; }
+      }
+      var ng = { runs: [r], set: {}, cells: [] };
+      r.cells.forEach(function (c) { ng.set[c] = true; });
+      for (var h = hit.length - 1; h >= 0; h--) {
+        var og = groups[hit[h]];
+        ng.runs = ng.runs.concat(og.runs);
+        for (var c in og.set) ng.set[c] = true;
+        groups.splice(hit[h], 1);
+      }
+      groups.push(ng);
+    });
+    groups.forEach(function (g) { for (var c in g.set) g.cells.push(+c); });
+    return groups;
+  }
+  function wouldMatch(x1, y1, x2, y2) {
+    var a = S.grid[y1][x1], b = S.grid[y2][x2];
+    if (!a || !b) return false;
+    if (a.t === PRISM || b.t === PRISM) return true;
+    if (a.sp && b.sp) return true;
+    S.grid[y1][x1] = b;
+    S.grid[y2][x2] = a;
+    var ok = lineAt(x1, y1) || lineAt(x2, y2);
+    S.grid[y1][x1] = a;
+    S.grid[y2][x2] = b;
+    return ok;
+  }
+  function lineAt(x, y) {
+    var g = at(x, y);
+    if (!g || g.t === PRISM) return false;
+    var h = 1, v = 1, k;
+    for (k = x - 1; same(at(k, y), g); k--) h++;
+    for (k = x + 1; same(at(k, y), g); k++) h++;
+    for (k = y - 1; same(at(x, k), g); k--) v++;
+    for (k = y + 1; same(at(x, k), g); k++) v++;
+    return h >= 3 || v >= 3;
+  }
+  function findMove(best) {
+    var found = null, bestScore = -1;
+    for (var y = 0; y < N; y++) {
+      for (var x = 0; x < N; x++) {
+        for (var d = 0; d < 2; d++) {
+          var x2 = x + (d ? 0 : 1), y2 = y + (d ? 1 : 0);
+          if (x2 >= N || y2 >= N) continue;
+          if (wouldMatch(x, y, x2, y2)) {
+            if (!best) return { a: y * N + x, b: y2 * N + x2 };
+            var sc = moveValue(x, y, x2, y2) + Math.random() * 0.5;
+            if (sc > bestScore) { bestScore = sc; found = { a: y * N + x, b: y2 * N + x2 }; }
+          }
+        }
+      }
+    }
+    return found;
+  }
+  function moveValue(x1, y1, x2, y2) {
+    var a = S.grid[y1][x1], b = S.grid[y2][x2];
+    if (a.t === PRISM || b.t === PRISM) return 9;
+    if (a.sp || b.sp) return 6;
+    S.grid[y1][x1] = b;
+    S.grid[y2][x2] = a;
+    var runs = findRuns(), n = 0;
+    runs.forEach(function (r) { n += r.cells.length; });
+    S.grid[y1][x1] = a;
+    S.grid[y2][x2] = b;
+    return n + (y1 + y2) * 0.05; // prefer lower moves: more cascades
+  }
+
+  // ------------------------------------------------------------------ resolving
+  function cellXY(c) { return { x: BX + (c % N) * CS + CS / 2, y: BY + ((c / N) | 0) * CS + CS / 2 }; }
+
+  function trySwap(a, b) {
+    if (S.phase !== "idle" || S.ended) return false;
+    var ax = a % N, ay = (a / N) | 0, bx = b % N, by = (b / N) | 0;
+    if (Math.abs(ax - bx) + Math.abs(ay - by) !== 1) return false;
+    S.swap = { a: a, b: b, t: 0, back: false };
+    S.phase = "swap";
+    if (!S.demo) S.swaps = (S.swaps || 0) + 1;
+    S.sel = -1;
+    S.hint = null;
+    S.idleT = 0;
+    S.chain = 0;
+    SFX.swap();
+    return true;
+  }
+
+  function finishSwap() {
+    var sw = S.swap, a = sw.a, b = sw.b;
+    var ax = a % N, ay = (a / N) | 0, bx = b % N, by = (b / N) | 0;
+    var ga = S.grid[ay][ax], gb = S.grid[by][bx];
+    S.grid[ay][ax] = gb;
+    S.grid[by][bx] = ga;
+    if (sw.back) {
+      S.swap = null;
+      S.phase = "idle";
+      return;
+    }
+    // ga now sits at b, gb at a
+    if (ga.t === PRISM || gb.t === PRISM) {
+      S.swap = null;
+      prismBlast(ga.t === PRISM ? b : a, ga.t === PRISM ? gb : ga);
+      return;
+    }
+    if (ga.sp && gb.sp) {
+      S.swap = null;
+      S.chain = 1;
+      resolve([a, b], [], null);
+      return;
+    }
+    var runs = findRuns();
+    if (!runs.length) {
+      sw.back = true;
+      sw.t = 0;
+      SFX.nope();
+      if (!S.demo) G.shake(1, 0.08);
+      return;
+    }
+    S.swap = null;
+    S.moved = [a, b];
+    matchStep(runs);
+  }
+
+  function matchStep(runs) {
+    S.chain++;
+    S.maxChain = Math.max(S.maxChain, S.chain);
+    var groups = groupRuns(runs), clear = [], creates = [], total = 0;
+    groups.forEach(function (g) {
+      var longest = g.runs[0];
+      g.runs.forEach(function (r) { if (r.cells.length > longest.cells.length) longest = r; });
+      var hasH = false, hasV = false;
+      g.runs.forEach(function (r) { if (r.dir === "h") hasH = true; else hasV = true; });
+      var sp = SP_NONE;
+      if (longest.cells.length >= 5) sp = SP_PRISM;
+      else if (hasH && hasV) sp = SP_BOMB;
+      else if (longest.cells.length === 4) sp = longest.dir === "h" ? SP_ROW : SP_COL;
+      var spot = -1;
+      if (sp) {
+        if (S.moved) for (var m = 0; m < S.moved.length; m++) if (g.set[S.moved[m]]) spot = S.moved[m];
+        if (spot < 0) {
+          if (hasH && hasV) {
+            // intersection cell
+            for (var i = 0; i < g.cells.length && spot < 0; i++) {
+              var cnt = 0;
+              g.runs.forEach(function (r) { if (r.cells.indexOf(g.cells[i]) >= 0) cnt++; });
+              if (cnt > 1) spot = g.cells[i];
+            }
+          }
+          if (spot < 0) spot = longest.cells[Math.floor(longest.cells.length / 2)];
+        }
+        var src = S.grid[(spot / N) | 0][spot % N];
+        creates.push({ c: spot, t: sp === SP_PRISM ? PRISM : src.t, sp: sp });
+      }
+      g.cells.forEach(function (c) { clear.push(c); });
+      total += g.cells.length;
+      // popup per group
+      var cx = 0, cy = 0;
+      g.cells.forEach(function (c) { var p = cellXY(c); cx += p.x; cy += p.y; });
+      var pts = g.cells.length * 10 * S.chain + (sp ? 60 : 0);
+      addScore(pts);
+      popup("+" + pts, cx / g.cells.length, cy / g.cells.length, COL[S.grid[(g.cells[0] / N) | 0][g.cells[0] % N].t] || "#ffffff");
+    });
+    S.moved = null;
+    SFX.match(S.chain, total);
+    if (creates.length) SFX.special();
+    if (S.chain >= 2) {
+      S.banner = { text: S.chain >= 5 ? "GEMTASTIC! ×" + S.chain : S.chain >= 4 ? "BRILLIANT ×" + S.chain : "CASCADE ×" + S.chain, t: 0 };
+      if (!S.demo && S.chain >= 3) G.shake(1.5, 0.15);
+    }
+    resolve(clear, creates, null);
+  }
+
+  // Clear cells, chaining through any specials hit, then spawn the new specials.
+  function resolve(cells, creates, extraFx) {
+    var keep = {};
+    creates.forEach(function (cr) { keep[cr.c] = true; });
+    var mark = {}, queue = [];
+    cells.forEach(function (c) { if (!mark[c]) { mark[c] = true; queue.push(c); } });
+    var bySpecial = 0;
+    for (var qi = 0; qi < queue.length; qi++) {
+      var c = queue[qi], x = c % N, y = (c / N) | 0, g = S.grid[y][x];
+      if (!g || !g.sp || g.fired) continue;
+      g.fired = true;
+      var more = [];
+      if (g.sp === SP_ROW) {
+        for (var i = 0; i < N; i++) more.push(y * N + i);
+        S.fx.push({ kind: "row", y: y, t: 0, color: COL[g.t] });
+        SFX.blast();
+      } else if (g.sp === SP_COL) {
+        for (i = 0; i < N; i++) more.push(i * N + x);
+        S.fx.push({ kind: "col", x: x, t: 0, color: COL[g.t] });
+        SFX.blast();
+      } else if (g.sp === SP_BOMB) {
+        for (var dy = -1; dy <= 1; dy++) for (var dx = -1; dx <= 1; dx++) if (at(x + dx, y + dy)) more.push((y + dy) * N + x + dx);
+        S.fx.push({ kind: "bomb", c: c, t: 0, color: COL[g.t] });
+        SFX.bomb();
+        if (!S.demo) G.shake(4, 0.25);
+      } else if (g.sp === SP_PRISM) {
+        var tgt = commonType();
+        for (i = 0; i < N * N; i++) { var o = S.grid[(i / N) | 0][i % N]; if (o && o.t === tgt) more.push(i); }
+        S.fx.push({ kind: "prism", c: c, cells: more.slice(), t: 0 });
+        SFX.prism();
+      }
+      more.forEach(function (m) {
+        if (!mark[m]) { mark[m] = true; queue.push(m); bySpecial++; }
+      });
+    }
+    var n = 0;
+    queue.forEach(function (c) {
+      if (keep[c]) return;
+      var g = S.grid[(c / N) | 0][c % N];
+      if (!g || g.dying >= 0) return;
+      g.dying = 0;
+      n++;
+      var p = cellXY(c);
+      var col = g.t === PRISM ? "#ffffff" : COL[g.t];
+      G.burst(p.x, p.y, { n: S.demo ? 4 : 8, colors: [col, mix(col, "#ffffff", 0.6), "#ffffff"], speed: 90, life: 0.5, size: 2, drag: 0.82 });
+    });
+    if (bySpecial) {
+      var bonus = bySpecial * 15 * Math.max(1, S.chain);
+      addScore(bonus);
+    }
+    S.gems += n;
+    creates.forEach(function (cr) {
+      var ng = gem(cr.t, cr.sp);
+      ng.born = 0.0001;
+      S.grid[(cr.c / N) | 0][cr.c % N] = ng;
+      S.specials++;
+      var p = cellXY(cr.c);
+      G.burst(p.x, p.y, { n: 14, colors: ["#ffffff", COL[cr.t] || "#ffffff", UI.gold], speed: 70, life: 0.6 });
+    });
+    S.phase = "clear";
+    S.clearT = 0;
+  }
+  function commonType() {
+    var cnt = [0, 0, 0, 0, 0, 0];
+    for (var y = 0; y < N; y++) for (var x = 0; x < N; x++) { var g = S.grid[y][x]; if (g && g.t < NT && g.dying < 0) cnt[g.t]++; }
+    var best = 0;
+    for (var i = 1; i < NT; i++) if (cnt[i] > cnt[best]) best = i;
+    return best;
+  }
+  function prismBlast(prismCell, other) {
+    S.chain = 1;
+    var cells = [prismCell];
+    if (other.t === PRISM) {
+      for (var i = 0; i < N * N; i++) cells.push(i);
+      if (!S.demo) G.flash("#ffffff", 0.4, 0.6);
+    } else {
+      for (i = 0; i < N * N; i++) { var g = S.grid[(i / N) | 0][i % N]; if (g && g.t === other.t) cells.push(i); }
+      if (!S.demo) G.flash(COL[other.t], 0.25, 0.3);
+    }
+    S.grid[(prismCell / N) | 0][prismCell % N].fired = true;
+    S.fx.push({ kind: "prism", c: prismCell, cells: cells.slice(1), t: 0 });
+    SFX.prism();
+    addScore(cells.length * 20);
+    popup("+" + cells.length * 20, cellXY(prismCell).x, cellXY(prismCell).y, "#ffffff");
+    resolve(cells, [], null);
+  }
+
+  function startFall() {
+    var landed = true;
+    for (var x = 0; x < N; x++) {
+      var write = N - 1;
+      for (var y = N - 1; y >= 0; y--) {
+        var g = S.grid[y][x];
+        if (g) {
+          if (write !== y) {
+            S.grid[write][x] = g;
+            S.grid[y][x] = null;
+            g.oy -= (write - y) * CS;
+            landed = false;
+          }
+          write--;
+        }
+      }
+      var k = 0;
+      for (y = write; y >= 0; y--) {
+        var ng = gem(Math.floor(Math.random() * NT));
+        ng.oy = -(write + 1) * CS - k * 4;
+        ng.vy = 0;
+        S.grid[y][x] = ng;
+        k++;
+        landed = false;
+      }
+    }
+    S.phase = "fall";
+    return landed;
+  }
+
+  function addScore(n) { if (S.demo) S.score += n; else G.addScore(n); }
+  function score() { return S.demo ? S.score : G.score; }
+  function popup(text, x, y, color) {
+    S.popups.push({ text: text, x: x, y: y, t: 0, color: color });
+    if (S.popups.length > 12) S.popups.shift();
+  }
+
+  function shuffleBoard() {
+    var gems = [];
+    for (var y = 0; y < N; y++) for (var x = 0; x < N; x++) gems.push(S.grid[y][x]);
+    var tries = 0;
+    do {
+      for (var i = gems.length - 1; i > 0; i--) {
+        var j = Math.floor(Math.random() * (i + 1));
+        var t = gems[i]; gems[i] = gems[j]; gems[j] = t;
+      }
+      for (y = 0; y < N; y++) for (x = 0; x < N; x++) S.grid[y][x] = gems[y * N + x];
+      tries++;
+    } while ((findRuns().length || !findMove()) && tries < 60);
+    if (findRuns().length || !findMove()) {
+      fillBoard();
+    }
+    S.shuffleT = 0.6;
+    S.banner = { text: "NO MOVES - SHUFFLE", t: 0 };
+    SFX.shuffle();
+  }
+
+  // ------------------------------------------------------------------ simulation tick
+  function tickBoard(dt) {
+    S.clock += dt;
+    for (var i = S.fx.length - 1; i >= 0; i--) {
+      S.fx[i].t += dt;
+      if (S.fx[i].t > 0.45) S.fx.splice(i, 1);
+    }
+    for (i = S.popups.length - 1; i >= 0; i--) {
+      S.popups[i].t += dt;
+      if (S.popups[i].t > 0.9) S.popups.splice(i, 1);
+    }
+    if (S.banner) {
+      S.banner.t += dt;
+      if (S.banner.t > 1.1) S.banner = null;
+    }
+    if (S.shuffleT > 0) S.shuffleT -= dt;
+    for (var y = 0; y < N; y++) for (var x = 0; x < N; x++) { var g = S.grid[y][x]; if (g && g.born > 0) { g.born += dt; if (g.born > 0.4) g.born = 0; } }
+
+    if (S.phase === "swap") {
+      S.swap.t += dt;
+      if (S.swap.t >= SWAP_T) finishSwap();
+    } else if (S.phase === "clear") {
+      S.clearT += dt;
+      var all = true;
+      for (y = 0; y < N; y++) for (x = 0; x < N; x++) {
+        g = S.grid[y][x];
+        if (g && g.dying >= 0) {
+          g.dying += dt;
+          if (g.dying >= CLEAR_T) S.grid[y][x] = null;
+          else all = false;
+        }
+      }
+      if (all && S.clearT >= CLEAR_T) startFall();
+    } else if (S.phase === "fall") {
+      var moving = false, landedNow = 0;
+      for (y = 0; y < N; y++) for (x = 0; x < N; x++) {
+        g = S.grid[y][x];
+        if (!g || g.oy >= 0) continue;
+        g.vy += GRAV * dt;
+        g.oy += g.vy * dt;
+        if (g.oy >= 0) {
+          g.oy = 0;
+          g.vy = 0;
+          g.land = 0.12;
+          landedNow++;
+        } else moving = true;
+      }
+      if (landedNow) SFX.land();
+      if (!moving) {
+        var runs = findRuns();
+        if (runs.length) matchStep(runs);
+        else {
+          S.phase = "idle";
+          S.chain = 0;
+          S.idleT = 0;
+          if (!findMove()) shuffleBoard();
+        }
+      }
+    }
+    for (y = 0; y < N; y++) for (x = 0; x < N; x++) { g = S.grid[y][x]; if (g && g.land > 0) g.land -= dt; }
+  }
+
+  // ------------------------------------------------------------------ input
+  function cellAt(px, py) {
+    var x = Math.floor((px - BX) / CS), y = Math.floor((py - BY) / CS);
+    if (x < 0 || y < 0 || x >= N || y >= N) return -1;
+    return y * N + x;
+  }
+  function adjacent(a, b) { return Math.abs((a % N) - (b % N)) + Math.abs(((a / N) | 0) - ((b / N) | 0)) === 1; }
+
+  function handleInput(dt) {
+    var inp = G.input, pt = G.pointer;
+    // keyboard / pad
+    var dirs = [["left", -1, 0], ["right", 1, 0], ["up", 0, -1], ["down", 0, 1]];
+    for (var i = 0; i < 4; i++) {
+      if (!inp.pressed(dirs[i][0])) continue;
+      S.kbd = true;
+      var nx = Math.max(0, Math.min(N - 1, S.cx + dirs[i][1])), ny = Math.max(0, Math.min(N - 1, S.cy + dirs[i][2]));
+      if (S.sel >= 0) {
+        var target = ny * N + nx;
+        if (target !== S.sel && adjacent(S.sel, target)) {
+          if (trySwap(S.sel, target)) { S.cx = nx; S.cy = ny; }
+        }
+      } else {
+        S.cx = nx;
+        S.cy = ny;
+        SFX.select();
+      }
+    }
+    if (inp.pressed("a") || inp.pressed("start")) {
+      S.kbd = true;
+      var c = S.cy * N + S.cx;
+      if (S.sel === c) S.sel = -1;
+      else { S.sel = c; SFX.select(); }
+    }
+    if (inp.pressed("b")) S.sel = -1;
+    if (ptrLock) return;
+    // pointer: drag to swap, or click two neighbours
+    var cell = cellAt(pt.x, pt.y);
+    if (pt.moved && pt.type === "mouse" && cell >= 0 && !pt.down) { S.cx = cell % N; S.cy = (cell / N) | 0; S.kbd = false; }
+    if (pt.pressed && cell >= 0) {
+      S.kbd = false;
+      if (S.sel >= 0 && adjacent(S.sel, cell)) {
+        trySwap(S.sel, cell);
+        S.drag = null;
+      } else {
+        S.drag = { c: cell, x: pt.x, y: pt.y, was: S.sel === cell };
+        S.sel = cell;
+        S.cx = cell % N;
+        S.cy = (cell / N) | 0;
+        SFX.select();
+      }
+    }
+    if (S.drag && pt.down) {
+      var dx = pt.x - S.drag.x, dy = pt.y - S.drag.y;
+      if (Math.max(Math.abs(dx), Math.abs(dy)) > 9) {
+        var from = S.drag.c, fx = from % N, fy = (from / N) | 0;
+        var tx = fx + (Math.abs(dx) > Math.abs(dy) ? (dx > 0 ? 1 : -1) : 0);
+        var ty = fy + (Math.abs(dx) > Math.abs(dy) ? 0 : dy > 0 ? 1 : -1);
+        S.drag = null;
+        if (tx >= 0 && ty >= 0 && tx < N && ty < N) {
+          if (!trySwap(from, ty * N + tx)) S.sel = -1;
+        } else S.sel = -1;
+      }
+    }
+    if (pt.released && S.drag) {
+      if (S.drag.was) S.sel = -1;
+      S.drag = null;
+    }
+  }
+
+  // ------------------------------------------------------------------ attract AI
+  function demoTick(dt) {
+    if (S.phase !== "idle") return;
+    S.aiT += dt;
+    if (!S.aiPlan && S.aiT > 0.5) {
+      S.aiPlan = findMove(true);
+      S.aiT = 0;
+    }
+    if (S.aiPlan) {
+      var tgt = S.aiPlan.a;
+      S.cx += ((tgt % N) - S.cx) * Math.min(1, dt * 10);
+      S.cy += (((tgt / N) | 0) - S.cy) * Math.min(1, dt * 10);
+      if (S.aiT > 0.55) {
+        S.cx = tgt % N;
+        S.cy = (tgt / N) | 0;
+        S.sel = tgt;
+      }
+      if (S.aiT > 0.85) {
+        trySwap(S.aiPlan.a, S.aiPlan.b);
+        S.aiPlan = null;
+        S.aiT = 0;
+      }
+    }
+  }
+
+  // ------------------------------------------------------------------ drawing
+  function gemImg(g) {
+    if (g.t === PRISM) return PRISM_F[Math.floor(S.clock * 12) % PRISM_F.length];
+    return GEM[g.t];
+  }
+  function drawGem(ctx, g, px, py, scale, alpha) {
+    var img = gemImg(g);
+    var s = GS * scale;
+    var x = px - s / 2, y = py - s / 2;
+    if (g.sp) {
+      var gl = g.t === PRISM ? GLOW_W : GLOW[g.t];
+      ctx.globalCompositeOperation = "lighter";
+      ctx.globalAlpha = (0.55 + 0.35 * Math.sin(S.clock * 6 + g.id)) * (alpha == null ? 1 : alpha);
+      ctx.drawImage(gl, Math.round(px - gl.width / 2), Math.round(py - gl.height / 2));
+      ctx.globalCompositeOperation = "source-over";
+      ctx.globalAlpha = 1;
+    }
+    if (alpha != null) ctx.globalAlpha = alpha;
+    ctx.drawImage(img, Math.round(x), Math.round(y), Math.round(s), Math.round(s));
+    // special markings
+    if (g.sp === SP_ROW || g.sp === SP_COL) {
+      var ph = Math.floor(S.clock * 10) % 4;
+      ctx.fillStyle = "rgba(255,255,255,0.9)";
+      if (g.sp === SP_ROW) {
+        ctx.fillRect(Math.round(x + 2), Math.round(py - 1), Math.round(s - 4), 2);
+        ctx.fillRect(Math.round(x - 1 - ph % 2), Math.round(py - 2), 2, 4);
+        ctx.fillRect(Math.round(x + s - 1 + ph % 2), Math.round(py - 2), 2, 4);
+      } else {
+        ctx.fillRect(Math.round(px - 1), Math.round(y + 2), 2, Math.round(s - 4));
+        ctx.fillRect(Math.round(px - 2), Math.round(y - 1 - ph % 2), 4, 2);
+        ctx.fillRect(Math.round(px - 2), Math.round(y + s - 1 + ph % 2), 4, 2);
+      }
+    } else if (g.sp === SP_BOMB) {
+      var r = s / 2 + 1 + Math.sin(S.clock * 8 + g.id) * 1;
+      ctx.fillStyle = "rgba(255,255,255,0.85)";
+      for (var k = 0; k < 16; k++) {
+        if ((k + Math.floor(S.clock * 8)) % 2) continue;
+        var a = (k / 16) * Math.PI * 2;
+        ctx.fillRect(Math.round(px + Math.cos(a) * r), Math.round(py + Math.sin(a) * r), 1, 1);
+      }
+      ctx.fillStyle = "#12061a";
+      ctx.fillRect(Math.round(px - 2), Math.round(py - 2), 4, 4);
+      ctx.fillStyle = "#ffd23f";
+      ctx.fillRect(Math.round(px - 1), Math.round(py - 1), 2, 2);
+    }
+    ctx.globalAlpha = 1;
+  }
+
+  function drawBoard(g, ctx) {
+    ctx.drawImage(BOARD_IMG, BX - 6, BY - 6);
+    var t = S.clock;
+    // selection & cursor under gems
+    if (S.sel >= 0) {
+      var sp = { x: BX + (S.sel % N) * CS, y: BY + ((S.sel / N) | 0) * CS };
+      ctx.fillStyle = "rgba(255,210,63," + (0.22 + 0.12 * Math.sin(t * 10)) + ")";
+      ctx.fillRect(sp.x, sp.y, CS, CS);
+    }
+    ctx.save();
+    ctx.beginPath();
+    ctx.rect(BX, BY, BW, BW);
+    ctx.clip();
+    var hint = S.hint && S.phase === "idle" ? S.hint : null;
+    for (var y = 0; y < N; y++) {
+      for (var x = 0; x < N; x++) {
+        var gm = S.grid[y][x];
+        if (!gm) continue;
+        var c = y * N + x;
+        var px = BX + x * CS + CS / 2, py = BY + y * CS + CS / 2 + gm.oy;
+        var sc = 1;
+        if (S.swap) {
+          var e = easeInOut(S.swap.t / SWAP_T);
+          if (S.swap.back) e = 1 - e;
+          var other = c === S.swap.a ? S.swap.b : c === S.swap.b ? S.swap.a : -1;
+          if (other >= 0) {
+            var ox = BX + (other % N) * CS + CS / 2, oy = BY + ((other / N) | 0) * CS + CS / 2;
+            px += (ox - px) * e;
+            py += (oy - py) * e;
+            sc = 1 + Math.sin(e * Math.PI) * (c === S.swap.a ? 0.15 : -0.1);
+          }
+        }
+        if (gm.dying >= 0) {
+          var d = gm.dying / CLEAR_T;
+          sc = d < 0.3 ? 1 + d * 0.8 : Math.max(0, 1.24 * (1 - (d - 0.3) / 0.7));
+          drawGem(ctx, gm, px, py, sc, 1);
+          if (d < 0.35) {
+            ctx.globalCompositeOperation = "lighter";
+            ctx.globalAlpha = 1 - d / 0.35;
+            ctx.drawImage(GLOW_W, Math.round(px - GLOW_W.width / 2), Math.round(py - GLOW_W.height / 2));
+            ctx.globalAlpha = 1;
+            ctx.globalCompositeOperation = "source-over";
+          }
+          continue;
+        }
+        if (gm.land > 0) sc = 1 + Math.sin((gm.land / 0.12) * Math.PI) * 0.08;
+        if (gm.born > 0) sc = Math.min(1, gm.born / 0.25) * (1 + Math.sin(Math.min(1, gm.born / 0.4) * Math.PI) * 0.25);
+        if (hint && (c === hint.a || c === hint.b)) py += Math.round(Math.sin(t * 9) * 2);
+        if (S.shuffleT > 0) sc *= 1 - Math.sin((S.shuffleT / 0.6) * Math.PI) * 0.6;
+        drawGem(ctx, gm, px, py, sc);
+      }
+    }
+    ctx.restore();
+    // twinkles
+    for (var k = 0; k < 3; k++) {
+      var tw = Math.floor(t * 1.7 + k * 0.37);
+      var h = (tw * 2654435761 + k * 97) >>> 0;
+      var cc = h % (N * N), ph = (t * 1.7 + k * 0.37) % 1;
+      var gg = S.grid[(cc / N) | 0][cc % N];
+      if (!gg || gg.dying >= 0 || gg.oy < 0) continue;
+      var sx = BX + (cc % N) * CS + 7 + (h >>> 8) % 8, sy = BY + ((cc / N) | 0) * CS + 6 + (h >>> 12) % 6;
+      var L = Math.round(Math.sin(ph * Math.PI) * 3);
+      if (L <= 0) continue;
+      ctx.fillStyle = "#ffffff";
+      ctx.fillRect(sx - L, sy, L * 2 + 1, 1);
+      ctx.fillRect(sx, sy - L, 1, L * 2 + 1);
+    }
+    // cursor (keyboard / demo)
+    if (S.kbd || S.demo) {
+      var cxp = Math.round(BX + S.cx * CS), cyp = Math.round(BY + S.cy * CS);
+      var bl = Math.round((Math.sin(t * 8) + 1) / 2);
+      ctx.fillStyle = S.sel >= 0 ? "#ffffff" : UI.gold;
+      var L2 = 6;
+      ctx.fillRect(cxp - bl, cyp - bl, L2, 2); ctx.fillRect(cxp - bl, cyp - bl, 2, L2);
+      ctx.fillRect(cxp + CS + bl - L2, cyp - bl, L2, 2); ctx.fillRect(cxp + CS + bl - 2, cyp - bl, 2, L2);
+      ctx.fillRect(cxp - bl, cyp + CS + bl - 2, L2, 2); ctx.fillRect(cxp - bl, cyp + CS + bl - L2, 2, L2);
+      ctx.fillRect(cxp + CS + bl - L2, cyp + CS + bl - 2, L2, 2); ctx.fillRect(cxp + CS + bl - 2, cyp + CS + bl - L2, 2, L2);
+    }
+    // special effects
+    for (var i = 0; i < S.fx.length; i++) drawFx(ctx, S.fx[i]);
+  }
+
+  function drawFx(ctx, f) {
+    var a = clamp01(1 - f.t / 0.45);
+    ctx.globalCompositeOperation = "lighter";
+    if (f.kind === "row" || f.kind === "col") {
+      var w = Math.max(2, Math.round(14 * a));
+      var gr;
+      if (f.kind === "row") {
+        var y = BY + f.y * CS + CS / 2;
+        gr = ctx.createLinearGradient(0, y - w, 0, y + w);
+        gr.addColorStop(0, rgba(f.color, 0));
+        gr.addColorStop(0.5, "rgba(255,255,255," + a + ")");
+        gr.addColorStop(1, rgba(f.color, 0));
+        ctx.fillStyle = gr;
+        ctx.fillRect(BX - 10, y - w, BW + 20, w * 2);
+      } else {
+        var x = BX + f.x * CS + CS / 2;
+        gr = ctx.createLinearGradient(x - w, 0, x + w, 0);
+        gr.addColorStop(0, rgba(f.color, 0));
+        gr.addColorStop(0.5, "rgba(255,255,255," + a + ")");
+        gr.addColorStop(1, rgba(f.color, 0));
+        ctx.fillStyle = gr;
+        ctx.fillRect(x - w, BY - 10, w * 2, BW + 20);
+      }
+    } else if (f.kind === "bomb") {
+      var p = cellXY(f.c);
+      var r = 6 + f.t * 120;
+      ctx.fillStyle = rgba(f.color, 0.35 * a);
+      for (var k = 0; k < 40; k++) {
+        var an = (k / 40) * Math.PI * 2;
+        ctx.fillRect(Math.round(p.x + Math.cos(an) * r) - 1, Math.round(p.y + Math.sin(an) * r) - 1, 3, 3);
+      }
+      ctx.globalAlpha = a;
+      ctx.drawImage(GLOW_W, Math.round(p.x - GLOW_W.width / 2), Math.round(p.y - GLOW_W.height / 2));
+      ctx.globalAlpha = 1;
+    } else if (f.kind === "prism") {
+      var p0 = cellXY(f.c);
+      ctx.strokeStyle = "rgba(255,255,255," + a + ")";
+      ctx.lineWidth = 1;
+      for (var i = 0; i < f.cells.length; i++) {
+        var q = cellXY(f.cells[i]);
+        ctx.strokeStyle = hsl((i * 47 + f.t * 600) % 360, 1, 0.75);
+        ctx.globalAlpha = a;
+        ctx.beginPath();
+        ctx.moveTo(p0.x + 0.5, p0.y + 0.5);
+        var mx = (p0.x + q.x) / 2 + Math.sin(i * 3.1 + f.t * 40) * 6, my = (p0.y + q.y) / 2 + Math.cos(i * 2.3 + f.t * 40) * 6;
+        ctx.lineTo(mx, my);
+        ctx.lineTo(q.x + 0.5, q.y + 0.5);
+        ctx.stroke();
+      }
+      ctx.globalAlpha = 1;
+    }
+    ctx.globalCompositeOperation = "source-over";
+  }
+
+  function panel(ctx, x, y, w, h) {
+    ctx.fillStyle = UI.panel;
+    ctx.fillRect(x, y, w, h);
+    ctx.fillStyle = UI.edge;
+    ctx.fillRect(x, y, w, 1);
+    ctx.fillRect(x, y + h - 1, w, 1);
+    ctx.fillRect(x, y, 1, h);
+    ctx.fillRect(x + w - 1, y, 1, h);
+    ctx.fillStyle = "rgba(255,79,139,0.35)";
+    ctx.fillRect(x + 1, y + 1, w - 2, 1);
+  }
+
+  // static HUD chrome (panels, labels, legend text) rendered once
+  var HUD_STATIC = null;
+  function hudStatic() {
+    if (HUD_STATIC) return HUD_STATIC;
+    var c = canvas(W, H), x = c.getContext("2d");
+    var T = function (s, px, py, o) { Arcade.text(x, s, px, py, o); };
+    T("GEM", 48, 10, { scale: 2, align: "center", color: "#ffffff", shadow: UI.pink });
+    T("CASCADE", 48, 27, { align: "center", color: UI.gold });
+    panel(x, 8, 40, 80, 38);
+    T("SCORE", 48, 45, { align: "center", color: UI.label });
+    panel(x, 8, 82, 80, 24);
+    T("BEST", 14, 87, { color: UI.label });
+    T("CHAIN", 14, 96, { color: UI.label });
+    panel(x, 8, 110, 80, 96);
+    T("SPECIALS", 48, 115, { align: "center", color: UI.label });
+    T("4 IN", 36, 128, { color: UI.text });
+    T("A ROW", 36, 137, { color: UI.dim });
+    T("L OR T", 36, 153, { color: UI.text });
+    T("SHAPE", 36, 162, { color: UI.dim });
+    T("5 IN", 36, 178, { color: UI.text });
+    T("A ROW", 36, 187, { color: UI.dim });
+    panel(x, 296, 12, 80, 58);
+    T("TIME", 336, 17, { align: "center", color: UI.label });
+    panel(x, 296, 76, 80, 40);
+    T("GEMS", 302, 82, { color: UI.label });
+    T("SPECIAL", 302, 92, { color: UI.label });
+    T("SWAPS", 302, 102, { color: UI.label });
+    var hints = IS_TOUCH ? ["DRAG A GEM", "OR TAP TWO", "TO SWAP"] : ["DRAG OR CLICK", "TWO GEMS", "ARROWS+SPACE"];
+    for (var i = 0; i < hints.length; i++) T(hints[i], 336, 128 + i * 10, { align: "center", color: UI.dim });
+    HUD_STATIC = c;
+    return c;
+  }
+  function drawHud(g, ctx) {
+    var t = S.clock;
+    ctx.drawImage(hudStatic(), 0, 0);
+    var s = String(score());
+    G.text(s, 48, 57, { align: "center", color: "#ffffff", scale: s.length <= 6 ? 2 : 1, shadow: "#12061a" });
+    G.text(String(Math.max(g.best, S.demo ? 0 : g.score)), 82, 87, { color: UI.gold, align: "right" });
+    G.text("×" + S.maxChain, 82, 96, { color: "#4fd1ff", align: "right" });
+    // legend of specials
+    drawGem(ctx, LEGEND[0], 22, 135, 0.75);
+    drawGem(ctx, LEGEND[1], 22, 160, 0.75);
+    drawGem(ctx, LEGEND[2], 22, 185, 0.75);
+
+    // right: timer
+    var tl = Math.max(0, S.timeLeft);
+    var low = tl <= 10 && !S.demo;
+    var secs = Math.ceil(tl);
+    var ts = Math.floor(secs / 60) + ":" + String(secs % 60).padStart(2, "0");
+    var pulse = low && Math.floor(t * 4) % 2 === 0;
+    G.text(ts, 336, 29, { align: "center", scale: 3, color: pulse ? "#ff4f6b" : low ? "#ffb0bd" : "#ffffff", shadow: "#12061a" });
+    var frac = tl / TIME_LIMIT;
+    ctx.fillStyle = "#12061a";
+    ctx.fillRect(302, 58, 68, 6);
+    var bar = ctx.createLinearGradient(302, 0, 370, 0);
+    bar.addColorStop(0, low ? "#ff4f6b" : "#ff4f8b");
+    bar.addColorStop(0.5, low ? "#ff4f6b" : "#b06bff");
+    bar.addColorStop(1, low ? "#ff8f5a" : "#4fd1ff");
+    ctx.fillStyle = bar;
+    ctx.fillRect(302, 58, Math.round(68 * frac), 6);
+    ctx.fillStyle = "rgba(255,255,255,0.5)";
+    ctx.fillRect(302, 58, Math.round(68 * frac), 1);
+    // counters
+    G.text(String(S.gems), 370, 82, { color: "#ffffff", align: "right" });
+    G.text(String(S.specials), 370, 92, { color: UI.gold, align: "right" });
+    G.text(String(S.swaps || 0), 370, 102, { color: "#ffffff", align: "right" });
+    // gem roster
+    for (var i = 0; i < NT; i++) {
+      var col = i % 3, row = (i / 3) | 0;
+      drawGem(ctx, { t: i, sp: 0, id: i }, 312 + col * 24, 172 + row * 22, 0.8);
+    }
+  }
+
+  function draw(g, ctx) {
+    ctx.drawImage(BG, 0, 0);
+    drawBoard(g, ctx);
+    drawHud(g, ctx);
+    for (var i = 0; i < S.popups.length; i++) {
+      var p = S.popups[i];
+      var al = 1 - clamp01((p.t - 0.5) / 0.4);
+      G.text(p.text, p.x, Math.round(p.y - 6 - p.t * 22), { align: "center", color: "#ffffff", outline: "#12061a", alpha: al });
+    }
+    if (S.banner) {
+      var b = S.banner;
+      var e = clamp01(b.t / 0.18);
+      var sc = b.text.length > 12 ? 1 : 2;
+      var al2 = 1 - clamp01((b.t - 0.8) / 0.3);
+      var yy = BY + BW / 2 - 8 - Math.round((1 - e) * 10);
+      G.text(b.text, BX + BW / 2, yy, { scale: sc, align: "center", color: S.chain >= 4 ? UI.gold : "#ffffff", outline: "#12061a", alpha: al2 * e });
+    }
+    if (S.ended && !S.demo && S.phase !== "idle") {
+      G.text("TIME UP!", BX + BW / 2, BY + 20, { scale: 2, align: "center", color: "#ff4f6b", outline: "#12061a" });
+    }
+  }
+
+  // ------------------------------------------------------------------ boot
+  var IS_TOUCH = false;
+  try {
+    IS_TOUCH = ("ontouchstart" in window || (navigator.maxTouchPoints || 0) > 0) && !!window.matchMedia && window.matchMedia("(pointer: coarse)").matches;
+  } catch (e) { IS_TOUCH = false; }
+
+  function update(g, dt) {
+    var pt = g.pointer;
+    if (ptrLock && !pt.down && !pt.pressed && !pt.released) ptrLock = false;
+    tickBoard(dt);
+    if (!S.ended) {
+      var before = S.timeLeft;
+      S.timeLeft -= dt;
+      var whole = Math.ceil(S.timeLeft);
+      if (S.timeLeft <= 10 && whole !== Math.ceil(before) && S.timeLeft > 0) SFX.tick(whole <= 3);
+      if (S.timeLeft <= 0) {
+        S.timeLeft = 0;
+        S.ended = true;
+        SFX.timeup();
+        S.sel = -1;
+      }
+    }
+    if (S.ended) {
+      if (S.phase === "idle") {
+        S.overT += dt;
+        if (S.overT > 0.5 && !S.over) {
+          S.over = true;
+          g.gameOver({ message: "TIME UP!", sub: S.gems + " GEMS  ·  BEST CHAIN ×" + S.maxChain + "  ·  " + S.specials + " SPECIALS" });
+        }
+      }
+      return;
+    }
+    handleInput(dt);
+    if (S.phase === "idle") {
+      S.idleT += dt;
+      if (S.idleT > 6 && !S.hint) S.hint = findMove(false);
+    }
+  }
+
+  Arcade.run({
+    id: "gem-cascade",
+    title: "Gem Cascade",
+    tagline: "Line them up. Watch them fall.",
+    accent: "#ff4f8b",
+    width: W,
+    height: H,
+    bg: "#12061a",
+    touch: "pointer",
+    controls: IS_TOUCH ? [["DRAG", "SWAP GEMS"], ["MATCH 3+", "SCORE"], ["90", "SECONDS"]] : [["DRAG / CLICK", "SWAP"], ["ARROWS+SPACE", "SELECT + SWAP"], ["90", "SECONDS"]],
+
+    init: function (g) {
+      G = g;
+      for (var i = 0; i < NT; i++) {
+        GEM.push(makeGem(i));
+        GLOW.push(makeGlow(COL[i], 18, 0.55));
+      }
+      for (i = 0; i < 12; i++) PRISM_F.push(makePrismFrame(i * 30));
+      GLOW_W = makeGlow("#ffffff", 18, 0.7);
+      BG = makeBackground();
+      BOARD_IMG = makeBoard();
+      S = newState(true);
+      fillBoard();
+    },
+    start: function (g) {
+      S = newState(false);
+      fillBoard();
+      ptrLock = true;
+      S.swaps = 0;
+    },
+    attract: function (g, dt) {
+      tickBoard(dt);
+      demoTick(dt);
+    },
+    update: update,
+    draw: draw,
+  });
+})();
+</script>
+</body>
+</html>

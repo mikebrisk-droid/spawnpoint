@@ -1,0 +1,759 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover,user-scalable=no">
+<title>Mole Patrol</title>
+</head>
+<body>
+<script src="../_shared/arcade.js"></script>
+<script src="sprites.js"></script>
+<script>
+(function () {
+  "use strict";
+
+  var ART = window.MP_ART;
+  var W = 320, H = 180, PR = 2;
+  var ROUND = 60;
+  var C = { dark: "#0e1a08", grassD: "#3a6a1e", grass: "#9ad94a", dirt: "#8a5a3c", gold: "#ffd23f", red: "#ff6b6b", sky: "#8fd8ff", white: "#fffdf0", ink: "#1a2a10" };
+  var ROWS_Y = [74, 112, 152];
+  var ROWS_X = [[112, 160, 208], [102, 160, 218], [92, 160, 228]];
+  var RX = [15, 16, 17], RY = [4.5, 5, 5.5];
+  var KEYS = ["KeyQ", "KeyW", "KeyE", "KeyA", "KeyS", "KeyD", "KeyZ", "KeyX", "KeyC"];
+  var KEY_LABEL = ["Q", "W", "E", "A", "S", "D", "Z", "X", "C"];
+  var BONK = ["BONK!", "WHAM!", "POW!", "BOP!", "THWACK!"];
+
+  var g, S;
+  var lawn, spr = {}, glowSpr = {};
+  var keyQueue = [];
+
+  var HOLES = [];
+  for (var r = 0; r < 3; r++) for (var c = 0; c < 3; c++) HOLES.push({ x: ROWS_X[r][c], y: ROWS_Y[r], rx: RX[r], ry: RY[r], row: r, i: r * 3 + c });
+
+  // ------------------------------------------------------------------ utils
+  function cnv(w, h) {
+    var x = document.createElement("canvas");
+    x.width = Math.max(1, w);
+    x.height = Math.max(1, h);
+    return x;
+  }
+  function hexA(hex, a) {
+    var n = parseInt(hex.slice(1), 16);
+    return "rgba(" + (n >> 16) + "," + ((n >> 8) & 255) + "," + (n & 255) + "," + a + ")";
+  }
+  function hash(a, b) {
+    var h = (a * 374761393 + b * 668265263) | 0;
+    h = Math.imul(h ^ (h >>> 13), 1274126177);
+    return ((h ^ (h >>> 16)) >>> 0) / 4294967296;
+  }
+  function ellipse(x, cx, cy, rx, ry, col) {
+    x.fillStyle = col;
+    x.beginPath();
+    x.ellipse(cx, cy, Math.max(0.1, rx), Math.max(0.1, ry), 0, 0, Math.PI * 2);
+    x.fill();
+  }
+  function makeGlow(color, r) {
+    var s = Math.ceil(r * PR);
+    var c2 = cnv(s * 2, s * 2), x = c2.getContext("2d");
+    var gr = x.createRadialGradient(s, s, 0, s, s, s);
+    gr.addColorStop(0, hexA(color, 0.8));
+    gr.addColorStop(0.4, hexA(color, 0.3));
+    gr.addColorStop(1, hexA(color, 0));
+    x.fillStyle = gr;
+    x.fillRect(0, 0, s * 2, s * 2);
+    c2.rad = r;
+    return c2;
+  }
+  function glow(ctx, name, x, y, scale, a) {
+    var sp = glowSpr[name];
+    if (!sp || a <= 0.01) return;
+    var rr = sp.rad * scale;
+    ctx.globalCompositeOperation = "lighter";
+    ctx.globalAlpha = Math.min(1, a);
+    ctx.drawImage(sp, x - rr, y - rr, rr * 2, rr * 2);
+    ctx.globalAlpha = 1;
+    ctx.globalCompositeOperation = "source-over";
+  }
+
+  // ------------------------------------------------------------------ art
+  function makeLawn() {
+    var c2 = cnv(W * PR, H * PR), x = c2.getContext("2d");
+    x.scale(PR, PR);
+    // Sky.
+    var sky = x.createLinearGradient(0, 0, 0, 40);
+    sky.addColorStop(0, "#5ac0f0");
+    sky.addColorStop(1, "#bfeaff");
+    x.fillStyle = sky;
+    x.fillRect(0, 0, W, 40);
+    // Sun.
+    var sg = x.createRadialGradient(280, 12, 2, 280, 12, 40);
+    sg.addColorStop(0, "rgba(255,250,200,1)");
+    sg.addColorStop(0.25, "rgba(255,240,150,0.7)");
+    sg.addColorStop(1, "rgba(255,240,150,0)");
+    x.fillStyle = sg;
+    x.fillRect(220, 0, 100, 40);
+    ellipse(x, 280, 12, 8, 8, "#fff6c0");
+    // Clouds.
+    [[40, 12], [120, 8], [205, 16]].forEach(function (cl, k) {
+      x.fillStyle = "#ffffff";
+      for (var i = 0; i < 4; i++) {
+        x.beginPath();
+        x.arc(cl[0] + i * 7 - 10, cl[1] + (i % 2) * 2, 5 + (i % 2) * 2, 0, Math.PI * 2);
+        x.fill();
+      }
+      x.fillStyle = "#e0f4ff";
+      x.fillRect(cl[0] - 14, cl[1] + 4, 28, 2);
+    });
+    // Distant hedge + trees.
+    x.fillStyle = "#4f8f2a";
+    for (var tx = -6; tx < W + 10; tx += 14) {
+      x.beginPath();
+      x.arc(tx + hash(tx, 1) * 6, 34 + hash(tx, 2) * 3, 9 + hash(tx, 3) * 4, 0, Math.PI * 2);
+      x.fill();
+    }
+    x.fillStyle = "#6aab34";
+    for (tx = -6; tx < W + 10; tx += 14) {
+      x.beginPath();
+      x.arc(tx + 2 + hash(tx, 1) * 6, 33 + hash(tx, 2) * 3, 5, 0, Math.PI * 2);
+      x.fill();
+    }
+    // Lawn with mowing stripes.
+    var lg = x.createLinearGradient(0, 38, 0, H);
+    lg.addColorStop(0, "#7cc23a");
+    lg.addColorStop(1, "#5aa02a");
+    x.fillStyle = lg;
+    x.fillRect(0, 38, W, H - 38);
+    for (var s = 0; s < 8; s++) {
+      x.fillStyle = s % 2 ? "rgba(255,255,255,0.06)" : "rgba(0,40,0,0.05)";
+      x.beginPath();
+      var x0 = s * 40 - 20, x1 = x0 + 40;
+      x.moveTo(160 + (x0 - 160) * 0.55, 38);
+      x.lineTo(160 + (x1 - 160) * 0.55, 38);
+      x.lineTo(160 + (x1 - 160) * 1.5, H);
+      x.lineTo(160 + (x0 - 160) * 1.5, H);
+      x.closePath();
+      x.fill();
+    }
+    // White picket fence.
+    x.fillStyle = "#f4f0e0";
+    x.fillRect(0, 40, W, 2);
+    x.fillRect(0, 46, W, 2);
+    for (var fx = 2; fx < W; fx += 9) {
+      x.fillStyle = "#f4f0e0";
+      x.fillRect(fx, 37, 5, 14);
+      x.beginPath();
+      x.moveTo(fx, 37);
+      x.lineTo(fx + 2.5, 34.5);
+      x.lineTo(fx + 5, 37);
+      x.fill();
+      x.fillStyle = "#c8c0a8";
+      x.fillRect(fx + 4, 37, 1, 14);
+    }
+    x.fillStyle = "rgba(0,40,0,0.18)";
+    x.fillRect(0, 51, W, 2);
+    // Grass tufts + flowers.
+    for (var i2 = 0; i2 < 140; i2++) {
+      var gx = hash(i2, 5) * W, gy = 55 + hash(i2, 6) * (H - 58);
+      var tooClose = HOLES.some(function (h) { return Math.abs(gx - h.x) < h.rx + 10 && Math.abs(gy - h.y) < 12; });
+      if (tooClose) continue;
+      if (i2 % 7 === 0) {
+        var fc = [C.gold, "#ffffff", C.red, "#ff9ad8"][i2 % 4];
+        x.fillStyle = "#3a6a1e";
+        x.fillRect(gx, gy + 1, 0.5, 2);
+        x.fillStyle = fc;
+        x.fillRect(gx - 1, gy - 0.5, 2.5, 1.5);
+        x.fillStyle = "#fff6b0";
+        x.fillRect(gx, gy, 0.5, 0.5);
+      } else {
+        x.fillStyle = i2 % 3 ? "#4f8f2a" : "#a8e060";
+        x.fillRect(gx, gy, 0.5, 2);
+        x.fillRect(gx + 1, gy - 0.5, 0.5, 2.5);
+        x.fillRect(gx + 2, gy + 0.5, 0.5, 1.5);
+      }
+    }
+    // Holes: mound + dark pit.
+    HOLES.forEach(function (h) {
+      ellipse(x, h.x, h.y + 2, h.rx + 8, h.ry + 5, "rgba(20,40,10,0.25)");
+      ellipse(x, h.x, h.y, h.rx + 7, h.ry + 4, "#6a4428");
+      ellipse(x, h.x, h.y - 1, h.rx + 6, h.ry + 3, C.dirt);
+      ellipse(x, h.x - 2, h.y - 2, h.rx + 2, h.ry + 1, "#a8744c");
+      for (var k = 0; k < 6; k++) {
+        var a = (k / 6) * Math.PI * 2;
+        x.fillStyle = "#c08a5c";
+        x.fillRect(h.x + Math.cos(a) * (h.rx + 4), h.y - 1 + Math.sin(a) * (h.ry + 2), 1.5, 1);
+      }
+      ellipse(x, h.x, h.y, h.rx, h.ry, "#3a2412");
+      ellipse(x, h.x, h.y + 0.6, h.rx - 2, h.ry - 1.5, "#1e1208");
+    });
+    return c2;
+  }
+
+  // ------------------------------------------------------------------ state
+  function newState(demo) {
+    return {
+      demo: demo,
+      time: ROUND,
+      countdown: demo ? 0 : 2.4,
+      ending: 0,
+      moles: [],
+      spawnT: 0.5,
+      score: 0,
+      combo: 0,
+      bestCombo: 0,
+      hits: 0,
+      swings: 0,
+      bombsHit: 0,
+      popups: [],
+      mallet: { x: 160, y: 110, swing: 0, target: null },
+      cursor: 4,
+      cursorT: 0,
+      hitStop: 0,
+      ai: { t: 0.6 },
+      lastTick: 99,
+      musicStep: 0,
+      musicT: 0,
+    };
+  }
+  function mult() {
+    return S.combo >= 20 ? 4 : S.combo >= 10 ? 3 : S.combo >= 5 ? 2 : 1;
+  }
+  function elapsed() {
+    return ROUND - S.time;
+  }
+
+  // ------------------------------------------------------------------ spawning
+  function spawn() {
+    var free = HOLES.filter(function (h) { return !S.moles.some(function (m) { return m.hole === h.i; }); });
+    if (!free.length) return;
+    var h = g.pick(free);
+    var e = elapsed();
+    var r = g.rand();
+    var kind = "mole";
+    var bombP = 0.1 + Math.min(0.1, e / 300);
+    if (r < bombP) kind = "bomb";
+    else if (r < bombP + 0.09) kind = "gold";
+    else if (e > 18 && r < bombP + 0.09 + 0.16) kind = "helmet";
+    var up = Math.max(0.55, 1.35 - e * 0.013) * (kind === "gold" ? 0.7 : kind === "bomb" ? 1.25 : 1) * g.rand(0.85, 1.15);
+    S.moles.push({ hole: h.i, kind: kind, state: "rise", t: 0, up: up, hp: kind === "helmet" ? 2 : 1, p: 0, hitT: 0, flash: 0, helmetOff: 0, look: g.rand() < 0.5 ? -1 : 1 });
+    if (!S.demo) g.tone({ freq: kind === "bomb" ? 160 : 320, to: kind === "bomb" ? 120 : 620, dur: 0.07, vol: 0.08, type: "triangle" });
+  }
+
+  function tickMoles(dt) {
+    for (var i = S.moles.length - 1; i >= 0; i--) {
+      var m = S.moles[i];
+      m.t += dt;
+      m.flash = Math.max(0, m.flash - dt);
+      if (m.state === "rise") {
+        m.p = Math.min(1, m.t / 0.12);
+        if (m.t >= 0.12) {
+          m.state = "up";
+          m.t = 0;
+        }
+      } else if (m.state === "up") {
+        m.p = 1;
+        if (m.t >= m.up) {
+          m.state = "hide";
+          m.t = 0;
+          if (m.kind !== "bomb" && !S.demo && S.ending <= 0 && S.countdown <= 0) {
+            // An escaped mole breaks the combo.
+            if (S.combo >= 5) g.tone({ freq: 500, to: 300, dur: 0.15, vol: 0.12, type: "square" });
+            S.combo = 0;
+            popup(HOLES[m.hole].x, HOLES[m.hole].y - 30, "MISSED", "#d8f0c0");
+          }
+        }
+      } else if (m.state === "hit") {
+        m.p = 1 - Math.max(0, (m.t - 0.32) / 0.14);
+        if (m.t >= 0.46) {
+          S.moles.splice(i, 1);
+          continue;
+        }
+      } else if (m.state === "hide") {
+        m.p = 1 - m.t / 0.14;
+        if (m.t >= 0.14) {
+          S.moles.splice(i, 1);
+          continue;
+        }
+      }
+    }
+  }
+
+  // ------------------------------------------------------------------ bonk
+  function popup(x, y, text, color, big) {
+    S.popups.push({ x: x, y: y, text: text, color: color, t: 0, big: !!big });
+    if (S.popups.length > 20) S.popups.shift();
+  }
+
+  function bonk(holeIdx, px, py) {
+    var h = HOLES[holeIdx];
+    var M = S.mallet;
+    M.x = px != null ? px : h.x;
+    M.y = py != null ? py : h.y - 16;
+    M.swing = 1;
+    S.swings++;
+    S.cursor = holeIdx;
+    var m = null;
+    for (var i = 0; i < S.moles.length; i++) {
+      var mm = S.moles[i];
+      if (mm.hole === holeIdx && (mm.state === "up" || (mm.state === "rise" && mm.p > 0.4) || (mm.state === "hide" && mm.p > 0.5))) m = mm;
+    }
+    if (!m || m.state === "hit") {
+      // Whiff: puff of dirt.
+      g.burst(h.x, h.y - 2, { n: 8, colors: [C.dirt, "#c08a5c", "#6a4428"], speed: 40, life: 0.35, angle: -Math.PI / 2, spread: 2.6, gravity: 80 });
+      if (!S.demo) {
+        g.noise({ dur: 0.08, vol: 0.18, filter: 600 });
+        g.tone({ freq: 110, to: 70, dur: 0.07, vol: 0.15, type: "triangle" });
+      }
+      return;
+    }
+    var hx = h.x, hy = h.y - 16;
+    if (m.kind === "bomb") {
+      m.state = "hit";
+      m.t = 0.3;
+      S.moles.splice(S.moles.indexOf(m), 1);
+      S.combo = 0;
+      S.bombsHit++;
+      if (!S.demo) {
+        S.score = Math.max(0, S.score - 25);
+        g.addScore(-Math.min(g.score, 25));
+        S.time = Math.max(0, S.time - 3);
+        g.sfx("explode");
+        g.tone({ freq: 90, to: 30, dur: 0.5, vol: 0.4, type: "square" });
+        g.shake(6, 0.35);
+        g.flash(C.red, 0.25, 0.35);
+        S.hitStop = 0.08;
+      }
+      popup(hx, hy - 10, "-25  -3S", C.red, true);
+      g.burst(hx, hy + 6, { n: 46, colors: [C.red, "#ff9a3a", C.gold, "#3a3a48", "#ffffff"], speed: 150, life: 0.7, drag: 0.85 });
+      return;
+    }
+    if (m.kind === "helmet" && m.hp > 1) {
+      m.hp--;
+      m.flash = 0.12;
+      m.helmetOff = 0.001;
+      m.t = Math.min(m.t, m.up * 0.5);
+      if (!S.demo) {
+        g.tone({ freq: 1200, to: 900, dur: 0.08, vol: 0.2, type: "square" });
+        g.noise({ dur: 0.06, vol: 0.2, filter: 6000 });
+        S.hitStop = 0.03;
+      }
+      g.burst(hx, hy - 6, { n: 10, colors: ["#ffffff", "#b8c0c8"], speed: 90, life: 0.3 });
+      popup(hx, hy - 16, "CLANG!", "#e0e8f0");
+      return;
+    }
+    m.state = "hit";
+    m.t = 0;
+    m.flash = 0.1;
+    S.combo++;
+    S.bestCombo = Math.max(S.bestCombo, S.combo);
+    S.hits++;
+    var base = m.kind === "gold" ? 20 : m.kind === "helmet" ? 15 : 10;
+    var pts = base * mult();
+    S.score += pts;
+    if (!S.demo) g.addScore(pts);
+    var gold = m.kind === "gold";
+    popup(hx + g.rand(-6, 6), hy - 18, g.pick(BONK), gold ? C.gold : C.white, true);
+    popup(hx, hy - 4, "+" + pts, gold ? C.gold : "#e8ffd0");
+    g.burst(hx, hy - 4, { n: gold ? 26 : 14, colors: gold ? [C.gold, "#ffffff", "#fff0a0"] : [C.gold, "#ffffff", "#ffe08a"], speed: gold ? 130 : 100, life: 0.5, drag: 0.86 });
+    if (!S.demo) {
+      var pitch = 1 + Math.min(0.6, S.combo * 0.03);
+      g.tone({ freq: 700 * pitch, to: 180, dur: 0.09, vol: 0.32, type: "square" });
+      g.noise({ dur: 0.05, vol: 0.25, filter: 2500 });
+      if (gold) g.sfx("coin");
+      g.shake(gold ? 3 : 1.5, 0.12);
+      S.hitStop = gold ? 0.06 : 0.035;
+      if (S.combo === 5 || S.combo === 10 || S.combo === 20) {
+        g.sfx("power");
+        popup(160, 60, "COMBO ×" + mult() + "!", C.gold, true);
+      }
+    }
+  }
+
+  // ------------------------------------------------------------------ input
+  function holeAt(px, py) {
+    var best = -1, bd = 1e9;
+    for (var i = 0; i < HOLES.length; i++) {
+      var h = HOLES[i];
+      if (Math.abs(px - h.x) > h.rx + 10 || py < h.y - 34 || py > h.y + h.ry + 8) continue;
+      var d = Math.abs(px - h.x) + Math.abs(py - (h.y - 10)) * 0.6;
+      if (d < bd) {
+        bd = d;
+        best = i;
+      }
+    }
+    return best;
+  }
+  function readInput() {
+    var inp = g.input;
+    // Direct keys (queued from keydown so fast taps never get lost).
+    while (keyQueue.length) {
+      var k = keyQueue.shift();
+      bonk(k);
+    }
+    // Cursor for arrows / d-pad / gamepad.
+    var c2 = S.cursor;
+    var cr = Math.floor(c2 / 3), cc = c2 % 3;
+    var moved = false;
+    if (inp.pressed("left") && cc > 0) { cc--; moved = true; }
+    if (inp.pressed("right") && cc < 2) { cc++; moved = true; }
+    if (inp.pressed("up") && cr > 0) { cr--; moved = true; }
+    if (inp.pressed("down") && cr < 2) { cr++; moved = true; }
+    if (moved) {
+      S.cursor = cr * 3 + cc;
+      S.cursorT = 2.5;
+      S.mallet.x = HOLES[S.cursor].x;
+      S.mallet.y = HOLES[S.cursor].y - 16;
+    }
+    if (inp.pressed("a")) {
+      S.cursorT = 2.5;
+      bonk(S.cursor);
+    }
+    // Mouse / touch.
+    var p = g.pointer;
+    if (p.moved && p.type === "mouse") {
+      S.mallet.x = p.x;
+      S.mallet.y = p.y;
+      S.cursorT = 0;
+    }
+    if (p.pressed) {
+      var hi = holeAt(p.x, p.y);
+      S.cursorT = 0;
+      if (hi >= 0) bonk(hi, p.x, p.y);
+      else {
+        S.mallet.x = p.x;
+        S.mallet.y = p.y;
+        S.mallet.swing = 1;
+      }
+    }
+  }
+
+  // ------------------------------------------------------------------ music
+  var MEL = [72, 0, 76, 79, 0, 76, 74, 0, 72, 0, 67, 0, 69, 71, 72, 0, 77, 0, 76, 74, 0, 72, 71, 0, 74, 0, 72, 71, 69, 0, 67, 0];
+  var BASS = [48, 0, 55, 0, 48, 0, 55, 0, 45, 0, 52, 0, 43, 0, 50, 0, 41, 0, 48, 0, 43, 0, 50, 0, 43, 0, 47, 0, 48, 0, 43, 0];
+  function music(dt) {
+    var A = g.audio;
+    if (!A || S.demo || S.ending > 0) return;
+    var ac = A.ctx;
+    var bpm = S.time < 10 && S.countdown <= 0 ? 168 : 138;
+    var step = 60 / bpm / 2;
+    if (!S.nextNote || S.nextNote < ac.currentTime) S.nextNote = ac.currentTime + 0.05;
+    var guard = 0;
+    while (S.nextNote < ac.currentTime + 0.2 && guard++ < 8) {
+      var i = S.musicStep % MEL.length;
+      if (MEL[i]) note(ac, A.out, S.nextNote, MEL[i], step * 0.9, "triangle", 0.06);
+      if (BASS[i]) note(ac, A.out, S.nextNote, BASS[i], step * 1.6, "square", 0.028);
+      if (i % 2 === 1) hat(ac, A.out, S.nextNote);
+      S.musicStep++;
+      S.nextNote += step;
+    }
+  }
+  function note(ac, out, t, m, dur, type, vol) {
+    try {
+      var o = ac.createOscillator(), gn = ac.createGain();
+      o.type = type;
+      o.frequency.setValueAtTime(440 * Math.pow(2, (m - 69) / 12), t);
+      gn.gain.setValueAtTime(0.0001, t);
+      gn.gain.exponentialRampToValueAtTime(vol, t + 0.006);
+      gn.gain.exponentialRampToValueAtTime(0.0001, t + dur);
+      o.connect(gn);
+      gn.connect(out);
+      o.start(t);
+      o.stop(t + dur + 0.02);
+    } catch (e) { /* ignore */ }
+  }
+  function hat(ac, out, t) {
+    g.noise({ dur: 0.03, vol: 0.04, filter: 9000, delay: Math.max(0, t - ac.currentTime) });
+  }
+
+  // ------------------------------------------------------------------ update
+  function update(dt) {
+    var M = S.mallet;
+    M.swing = Math.max(0, M.swing - dt * 5.5);
+    S.cursorT = Math.max(0, S.cursorT - dt);
+    for (var i = S.popups.length - 1; i >= 0; i--) {
+      S.popups[i].t += dt;
+      if (S.popups[i].t > 0.8) S.popups.splice(i, 1);
+    }
+    if (!S.demo) music(dt);
+    // The round clock runs in real time, even through hit-stop.
+    if (!S.demo && S.countdown <= 0 && S.ending <= 0) {
+      S.time = Math.max(0, S.time - dt);
+      var sec = Math.ceil(S.time);
+      if (sec <= 10 && sec !== S.lastTick && sec > 0) {
+        S.lastTick = sec;
+        g.tone({ freq: 1500, dur: 0.03, vol: 0.12, type: "square" });
+      }
+      if (S.time <= 0) {
+        S.ending = 0.001;
+        S.hitStop = 0;
+        g.tone({ freq: 1250, to: 900, dur: 0.35, vol: 0.3, type: "square" });
+        g.tone({ freq: 1250, to: 900, dur: 0.35, vol: 0.3, type: "square", delay: 0.4 });
+        S.moles.forEach(function (m) { if (m.state === "up" || m.state === "rise") { m.state = "hide"; m.t = 0; } });
+        return;
+      }
+    }
+    if (S.hitStop > 0) {
+      S.hitStop -= dt;
+      return;
+    }
+    if (S.countdown > 0) {
+      var before = Math.ceil(S.countdown - 0.4);
+      S.countdown -= dt;
+      var after = Math.ceil(S.countdown - 0.4);
+      if (after !== before && !S.demo) g.tone({ freq: after > 0 ? 520 : 880, dur: after > 0 ? 0.08 : 0.2, vol: 0.25, type: "square" });
+      readInput();
+      keyQueue.length = 0;
+      return;
+    }
+    if (S.ending > 0) {
+      S.ending += dt;
+      tickMoles(dt);
+      if (S.ending > 1.6) {
+        var acc = S.swings ? Math.round((S.hits / S.swings) * 100) : 0;
+        g.gameOver({ win: true, message: "TIME'S UP!", sub: "BONKED " + S.hits + "  ·  BEST COMBO " + S.bestCombo + "  ·  " + acc + "% ACCURACY" });
+      }
+      return;
+    }
+    // Spawning ramps up across the round.
+    S.spawnT -= dt;
+    var e = S.demo ? 20 : elapsed();
+    var maxUp = e < 15 ? 2 : e < 35 ? 3 : 4;
+    var active = S.moles.filter(function (m) { return m.state !== "hit" && m.state !== "hide"; }).length;
+    if (S.spawnT <= 0) {
+      S.spawnT = Math.max(0.3, 0.85 - e * 0.0095) * g.rand(0.7, 1.3);
+      if (active < maxUp) spawn();
+    }
+    tickMoles(dt);
+    if (S.demo) demoAI(dt);
+    else readInput();
+  }
+
+  function demoAI(dt) {
+    var ai = S.ai;
+    ai.t -= dt;
+    if (ai.t > 0) return;
+    var targets = S.moles.filter(function (m) { return m.state === "up" && m.kind !== "bomb"; });
+    if (!targets.length) {
+      ai.t = 0.1;
+      return;
+    }
+    var m = g.pick(targets);
+    var h = HOLES[m.hole];
+    bonk(m.hole, h.x + g.rand(-4, 4), h.y - 16);
+    ai.t = g.rand(0.25, 0.6);
+  }
+
+  // ------------------------------------------------------------------ drawing
+  function drawMole(ctx, m) {
+    var h = HOLES[m.hole];
+    var ease = m.p < 0 ? 0 : m.p > 1 ? 1 : m.p;
+    ease = m.state === "rise" ? 1 - (1 - ease) * (1 - ease) : ease;
+    var top = Math.round(h.y + 3 - 22 * ease);
+    var x = Math.round(h.x - 11);
+    var squash = m.state === "hit" && m.t < 0.12;
+    ctx.save();
+    ctx.beginPath();
+    ctx.rect(h.x - 30, h.y - 60, 60, 60 + 3);
+    ctx.clip();
+    if (m.kind === "gold" && m.state !== "hit") glow(ctx, "gold", h.x, top + 10, 2, 0.7 + 0.2 * Math.sin(g.clock * 10));
+    var img;
+    if (m.kind === "bomb") img = m.flash > 0 ? spr.bombW : spr.bomb;
+    else if (m.state === "hit") img = m.kind === "gold" ? spr.goldDizzy : spr.dizzy;
+    else if (m.flash > 0) img = spr.white;
+    else if (m.kind === "gold") img = spr.gold;
+    else if (m.kind === "helmet" && m.hp > 1) img = spr.helmet;
+    else img = spr.mole;
+    if (squash) ctx.drawImage(img, x - 1, top + 3, 24, 19);
+    else ctx.drawImage(img, x, top);
+    if (m.kind === "bomb" && m.state !== "hit") {
+      // Fuse spark.
+      var fl = Math.floor(g.clock * 20) % 2;
+      ctx.fillStyle = fl ? C.gold : "#ffffff";
+      ctx.fillRect(x + 15 + fl, top + 0, 2, 2);
+      glow(ctx, "gold", x + 16, top + 1, 0.6, 0.8);
+    }
+    ctx.restore();
+    // Dizzy stars orbiting the head.
+    if (m.state === "hit") {
+      for (var k = 0; k < 3; k++) {
+        var a = g.clock * 9 + (k * Math.PI * 2) / 3;
+        var sx = h.x + Math.cos(a) * 10, sy = top - 2 + Math.sin(a) * 3;
+        ctx.fillStyle = k % 2 ? "#ffffff" : C.gold;
+        ctx.fillRect(Math.round(sx) - 1, Math.round(sy), 3, 1);
+        ctx.fillRect(Math.round(sx), Math.round(sy) - 1, 1, 3);
+      }
+    }
+    // Helmet flying off.
+    if (m.helmetOff > 0 && m.helmetOff < 0.6) {
+      m.helmetOff += 1 / 60;
+      var ht = m.helmetOff;
+      ctx.save();
+      ctx.translate(h.x + ht * 60 * m.look, top - 4 - ht * 70 + ht * ht * 160);
+      ctx.rotate(ht * 12 * m.look);
+      ctx.fillStyle = "#b8c0c8";
+      ctx.beginPath();
+      ctx.arc(0, 2, 7, Math.PI, 0);
+      ctx.fill();
+      ctx.fillStyle = "#7a8088";
+      ctx.fillRect(-9, 2, 18, 2);
+      ctx.restore();
+    }
+  }
+
+  function drawMallet(ctx) {
+    var M = S.mallet;
+    var raised = 0.85, down = -0.05;
+    // Snaps down on the hit frame, then eases back up.
+    var s = M.swing;
+    var ang = s > 0.82 ? down : raised + (down - raised) * Math.pow(s / 0.82, 0.6);
+    ctx.save();
+    ctx.translate(M.x + 19, M.y + 3);
+    ctx.rotate(ang);
+    // Handle.
+    ctx.fillStyle = "#3a2412";
+    ctx.fillRect(-15, -2, 19, 4);
+    ctx.fillStyle = "#8a5a3c";
+    ctx.fillRect(-15, -1.5, 18, 3);
+    ctx.fillStyle = "#c08a5c";
+    ctx.fillRect(-15, -1.5, 18, 1);
+    // Head (barrel).
+    var hx = -24, hy = -8;
+    ctx.fillStyle = "#3a1a14";
+    ctx.fillRect(hx - 1, hy - 1, 12, 18);
+    ctx.fillStyle = C.red;
+    ctx.fillRect(hx, hy, 10, 16);
+    ctx.fillStyle = "#ffa0a0";
+    ctx.fillRect(hx + 1, hy, 3, 16);
+    ctx.fillStyle = "#c83a3a";
+    ctx.fillRect(hx + 7, hy, 3, 16);
+    ctx.fillStyle = "#e8e8f0";
+    ctx.fillRect(hx, hy + 1, 10, 2);
+    ctx.fillRect(hx, hy + 13, 10, 2);
+    ctx.restore();
+    if (s > 0.82) {
+      // Impact flash under the head.
+      glow(ctx, "gold", M.x, M.y + 2, 1.2, (s - 0.82) * 4);
+    }
+  }
+
+  function drawHUD(ctx) {
+    // Score.
+    ctx.fillStyle = "rgba(14,26,8,0.55)";
+    ctx.fillRect(4, 3, 78, 15);
+    g.text("SCORE", 8, 7, { color: "#d8f0c0" });
+    var sc = S.demo ? S.score : g.score;
+    g.text(String(sc), 78, 7, { align: "right", color: C.gold, shadow: C.dark });
+    // Timer.
+    var tsec = Math.ceil(S.time);
+    var low = tsec <= 10 && !S.demo;
+    var pulse = low ? Math.floor(g.clock * 4) % 2 === 0 : false;
+    ctx.fillStyle = low ? "rgba(90,10,10,0.6)" : "rgba(14,26,8,0.55)";
+    ctx.fillRect(138, 2, 44, 19);
+    g.text(String(tsec), 160, 5, { scale: 2, align: "center", color: low ? (pulse ? "#ffffff" : C.red) : C.white, shadow: C.dark });
+    // Time bar.
+    ctx.fillStyle = "rgba(14,26,8,0.5)";
+    ctx.fillRect(100, 23, 120, 2);
+    ctx.fillStyle = low ? C.red : C.gold;
+    ctx.fillRect(100, 23, 120 * (S.time / ROUND), 2);
+    // Combo.
+    ctx.fillStyle = "rgba(14,26,8,0.55)";
+    ctx.fillRect(238, 3, 78, 15);
+    var m = mult();
+    g.text(S.combo > 1 ? "COMBO " + S.combo : "COMBO", 242, 7, { color: "#d8f0c0" });
+    g.text("×" + m, 312, 7, { align: "right", color: m > 1 ? C.gold : "#8aa870" });
+  }
+
+  function draw(ctx) {
+    ctx.drawImage(lawn, 0, 0, W, H);
+    // Moles back to front.
+    var order = S.moles.slice().sort(function (a, b) { return HOLES[a.hole].y - HOLES[b.hole].y; });
+    for (var i = 0; i < order.length; i++) drawMole(ctx, order[i]);
+    // Cursor ring (keyboard / gamepad).
+    if (S.cursorT > 0 && !S.demo) {
+      var h = HOLES[S.cursor];
+      ctx.strokeStyle = hexA(C.gold, Math.min(1, S.cursorT));
+      ctx.lineWidth = 1.2;
+      ctx.beginPath();
+      ctx.ellipse(h.x, h.y, h.rx + 9, h.ry + 6, 0, 0, Math.PI * 2);
+      ctx.stroke();
+    }
+    // Key hints on the holes (keyboard players).
+    if (!g.isTouch && !S.demo && (S.countdown > 0 || elapsed() < 6)) {
+      for (var k = 0; k < 9; k++) {
+        var hh = HOLES[k];
+        g.text(KEY_LABEL[k], hh.x, hh.y + hh.ry + 4, { align: "center", color: "#ffffff", shadow: C.ink, alpha: 0.8 });
+      }
+    }
+    // Popups.
+    for (i = 0; i < S.popups.length; i++) {
+      var p = S.popups[i];
+      var a = p.t < 0.55 ? 1 : 1 - (p.t - 0.55) / 0.25;
+      var rise = Math.round(p.t * 18);
+      g.text(p.text, p.x, p.y - rise, { scale: p.big && p.text.length <= 7 ? 2 : 1, align: "center", color: p.color, outline: C.ink, alpha: a });
+    }
+    drawMallet(ctx);
+    drawHUD(ctx);
+    if (!S.demo && S.countdown > 0) {
+      var n = Math.ceil(S.countdown - 0.4);
+      var txt = n > 0 ? String(n) : "GO!";
+      g.text(txt, 160, 80, { scale: 5, align: "center", color: n > 0 ? C.white : C.gold, outline: C.ink });
+      if (n > 0) g.text("BONK THE MOLES · SKIP THE BOMBS", 160, 120, { align: "center", color: C.white, outline: C.ink });
+    }
+    if (S.ending > 0 && g.state === "play") g.text("TIME'S UP!", 160, 76, { scale: 3, align: "center", color: C.gold, outline: C.ink });
+  }
+
+  // ------------------------------------------------------------------ run
+  Arcade.run({
+    id: "mole-patrol",
+    title: "Mole Patrol",
+    tagline: "Bonk responsibly.",
+    accent: "#9ad94a",
+    width: W,
+    height: H,
+    pixelRatio: PR,
+    bg: "#0e1a08",
+    touch: "pointer",
+    keys: { KeyQ: "none", KeyW: "none", KeyE: "none", KeyA: "none", KeyS: "none", KeyD: "none", KeyZ: "none", KeyX: "none", KeyC: "none" },
+    controls: [["CLICK / TAP", "BONK"], ["Q W E · A S D · Z X C", "HOLES"], ["ARROWS + SPACE", "AIM + BONK"]],
+
+    init: function (rt) {
+      g = rt;
+      lawn = makeLawn();
+      var P = ART.PAL;
+      spr.mole = g.sprite(ART.MOLE, P.mole);
+      spr.dizzy = g.sprite(ART.DIZZY, P.mole);
+      spr.gold = g.sprite(ART.MOLE, P.gold);
+      spr.goldDizzy = g.sprite(ART.DIZZY, P.gold);
+      spr.helmet = g.sprite(ART.MOLE, P.helmet);
+      spr.bomb = g.sprite(ART.BOMB, P.bomb);
+      spr.white = g.sprite(ART.MOLE, P.white);
+      spr.bombW = g.sprite(ART.BOMB, P.white);
+      glowSpr.gold = makeGlow(C.gold, 12);
+      S = newState(true);
+      window.addEventListener("keydown", function (e) {
+        if (!S || S.demo || g.state !== "play" || e.repeat) return;
+        var idx = KEYS.indexOf(e.code);
+        if (idx >= 0 && keyQueue.length < 6) keyQueue.push(idx);
+      });
+      window.__molePatrol = { state: function () { return S; } };
+    },
+    start: function () {
+      S = newState(false);
+      keyQueue.length = 0;
+    },
+    update: function (rt, dt) {
+      update(dt);
+    },
+    attract: function (rt, dt) {
+      update(dt);
+    },
+    overUpdate: function (rt, dt) {
+      S.mallet.swing = Math.max(0, S.mallet.swing - dt * 5);
+    },
+    draw: function (rt, ctx) {
+      draw(ctx);
+    },
+  });
+})();
+</script>
+</body>
+</html>

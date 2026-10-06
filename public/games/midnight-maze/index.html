@@ -1,0 +1,956 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover,user-scalable=no">
+<title>Midnight Maze</title>
+</head>
+<body>
+<script src="../_shared/arcade.js"></script>
+<script>
+(function () {
+  "use strict";
+
+  // ------------------------------------------------------------------ layout
+  var W = 320, H = 180, TS = 8, COLS = 39, ROWS = 21, OX = 4, OY = 12;
+  var TUNNEL_ROW = 10, DOOR_X = 19, DOOR_Y = 8;
+  var DX = [0, -1, 0, 1], DY = [-1, 0, 1, 0], OPP = [2, 3, 0, 1];
+  var BASE = 75; // px/s at 100% speed
+
+  // Left half including the centre column; mirrored to 39 columns.
+  // # wall  . pellet  o power orb  (space) empty  - house door  = house
+  var MAZE_L = [
+    "####################",
+    "#................###",
+    "#.######.#######.###",
+    "#o######.#######.###",
+    "#...................",
+    "#.######.###.######.",
+    "#.######.###.######.",
+    "#........###........",
+    "########.###.######-",
+    "########.###.####===",
+    "    .........####===",
+    "########.###.####===",
+    "########.###.#######",
+    "#...................",
+    "#.######.#######.###",
+    "#o######.#######.###",
+    "#...................",
+    "####.#######.######.",
+    "####.#######.######.",
+    "####................",
+    "####################",
+  ];
+  var GRID = MAZE_L.map(function (l) { return l + l.slice(0, 19).split("").reverse().join(""); });
+
+  var SCHEMES = [
+    { line: "#3d5cff", core: "#b3c2ff", glow: "#1d2bff", fill: "#0b1050", fill2: "#080c3a", door: "#ff9be8" },
+    { line: "#ff4fd8", core: "#ffd0f4", glow: "#c21aa8", fill: "#3a0b40", fill2: "#26072b", door: "#4ff0ff" },
+    { line: "#2fd8ff", core: "#c8f8ff", glow: "#0f8fb8", fill: "#062c3a", fill2: "#041d27", door: "#ffd23f" },
+    { line: "#ff8c42", core: "#ffe0c8", glow: "#c25a14", fill: "#3a1a08", fill2: "#271005", door: "#4ff0ff" },
+  ];
+
+  var WISPS = [
+    { name: "BLAZE", color: "#ff4d4d", light: "#ffb3a8", dark: "#a8202e", corner: [36, -3], home: [19, 7] },
+    { name: "LURE", color: "#ff4fd8", light: "#ffc2f2", dark: "#a8268f", corner: [2, -3], home: [19, 10] },
+    { name: "DRIFT", color: "#4ff0ff", light: "#d0fbff", dark: "#1f96b0", corner: [38, 23], home: [17, 10] },
+    { name: "WICK", color: "#ff8c42", light: "#ffd2b0", dark: "#b0521a", corner: [0, 23], home: [21, 10] },
+  ];
+
+  // ------------------------------------------------------------------ helpers
+  function canvas(w, h) {
+    var c = document.createElement("canvas");
+    c.width = w;
+    c.height = h;
+    return c;
+  }
+  function hexRgb(h) {
+    var n = parseInt(h.slice(1), 16);
+    return [(n >> 16) & 255, (n >> 8) & 255, n & 255];
+  }
+  function hexA(h, a) {
+    var c = hexRgb(h);
+    return "rgba(" + c[0] + "," + c[1] + "," + c[2] + "," + a + ")";
+  }
+  var glowCache = {};
+  function glowSprite(color, r) {
+    var k = color + r;
+    if (glowCache[k]) return glowCache[k];
+    var c = canvas(r * 2, r * 2), x = c.getContext("2d");
+    var gr = x.createRadialGradient(r, r, 0, r, r, r);
+    gr.addColorStop(0, hexA(color, 0.7));
+    gr.addColorStop(0.4, hexA(color, 0.22));
+    gr.addColorStop(1, hexA(color, 0));
+    x.fillStyle = gr;
+    x.fillRect(0, 0, r * 2, r * 2);
+    glowCache[k] = c;
+    return c;
+  }
+  function glow(ctx, x, y, color, r, a) {
+    var s = glowSprite(color, r);
+    ctx.globalAlpha = a;
+    ctx.drawImage(s, Math.round(x - r), Math.round(y - r));
+    ctx.globalAlpha = 1;
+  }
+
+  // ------------------------------------------------------------------ maze data
+  var cells = new Uint8Array(COLS * ROWS); // 0 wall, 1 path, 2 door, 3 house
+  var pel = new Uint8Array(COLS * ROWS); // 0 none, 1 pellet, 2 orb
+  var pelLeft = 0, pelTotal = 0;
+  (function () {
+    for (var y = 0; y < ROWS; y++) for (var x = 0; x < COLS; x++) {
+      var ch = GRID[y][x];
+      cells[y * COLS + x] = ch === "#" ? 0 : ch === "-" ? 2 : ch === "=" ? 3 : 1;
+    }
+  })();
+  function resetPellets() {
+    pelLeft = 0;
+    for (var y = 0; y < ROWS; y++) for (var x = 0; x < COLS; x++) {
+      var ch = GRID[y][x];
+      pel[y * COLS + x] = ch === "." ? 1 : ch === "o" ? 2 : 0;
+      if (pel[y * COLS + x]) pelLeft++;
+    }
+    pelTotal = pelLeft;
+  }
+  function cellAt(tx, ty) {
+    if (ty < 0 || ty >= ROWS) return 0;
+    if (tx < 0 || tx >= COLS) return ty === TUNNEL_ROW ? 1 : 0;
+    return cells[ty * COLS + tx];
+  }
+  function heroCan(tx, ty) { return cellAt(tx, ty) === 1; }
+
+  // ------------------------------------------------------------------ art
+  var mazeLayer = null, mazeWhite = null, schemeIdx = -1;
+  function renderMaze(sc) {
+    var MW = COLS * TS, MH = ROWS * TS;
+    var c = canvas(MW, MH), x = c.getContext("2d");
+    var img = x.createImageData(MW, MH), d = img.data;
+    var D = new Float32Array(MW * MH);
+    var i, px, py;
+    for (py = 0; py < MH; py++) for (px = 0; px < MW; px++) {
+      var cc = cells[Math.floor(py / TS) * COLS + Math.floor(px / TS)];
+      D[py * MW + px] = cc === 0 ? 999 : 0;
+    }
+    // chamfer distance (the outside of the maze counts as wall)
+    for (py = 0; py < MH; py++) for (px = 0; px < MW; px++) {
+      i = py * MW + px;
+      if (!D[i]) continue;
+      var v = D[i];
+      if (px > 0) v = Math.min(v, D[i - 1] + 1);
+      if (py > 0) {
+        v = Math.min(v, D[i - MW] + 1);
+        if (px > 0) v = Math.min(v, D[i - MW - 1] + 1.414);
+        if (px < MW - 1) v = Math.min(v, D[i - MW + 1] + 1.414);
+      }
+      D[i] = v;
+    }
+    for (py = MH - 1; py >= 0; py--) for (px = MW - 1; px >= 0; px--) {
+      i = py * MW + px;
+      if (!D[i]) continue;
+      v = D[i];
+      if (px < MW - 1) v = Math.min(v, D[i + 1] + 1);
+      if (py < MH - 1) {
+        v = Math.min(v, D[i + MW] + 1);
+        if (px < MW - 1) v = Math.min(v, D[i + MW + 1] + 1.414);
+        if (px > 0) v = Math.min(v, D[i + MW - 1] + 1.414);
+      }
+      D[i] = v;
+    }
+    var LINE = hexRgb(sc.line), CORE = hexRgb(sc.core), GLOW = hexRgb(sc.glow), FILL = hexRgb(sc.fill), FILL2 = hexRgb(sc.fill2);
+    for (i = 0; i < D.length; i++) {
+      var dd = D[i], col = null, a = 255;
+      if (dd === 0) {
+        continue;
+      } else if (dd < 1.6) { col = GLOW; a = 50; }
+      else if (dd < 2.6) { col = GLOW; a = 120; }
+      else if (dd < 3.2) { col = CORE; }
+      else if (dd < 3.9) { col = LINE; }
+      else if (dd < 4.6) { col = FILL2; }
+      else if (dd < 5.4) { col = LINE; a = 110; }
+      else { col = ((i % MW) + Math.floor(i / MW)) % 3 === 0 ? FILL2 : FILL; }
+      var o = i * 4;
+      d[o] = col[0]; d[o + 1] = col[1]; d[o + 2] = col[2]; d[o + 3] = a;
+    }
+    x.putImageData(img, 0, 0);
+    // house door
+    x.fillStyle = sc.door;
+    x.fillRect(DOOR_X * TS - 2, DOOR_Y * TS + 3, TS + 4, 2);
+    return c;
+  }
+  function setScheme(n) {
+    if (n === schemeIdx) return;
+    schemeIdx = n;
+    mazeLayer = renderMaze(SCHEMES[n]);
+  }
+
+  var heroFrames = [], deathFrames = [], wispFrames = {}, frightFrames = [], flashFrames = [], lifeIcon, moonSpr, starSpr;
+  function makeHero(dir, open) {
+    var c = canvas(13, 13), x = c.getContext("2d");
+    var ang0 = [-Math.PI / 2, Math.PI, Math.PI / 2, 0][dir];
+    for (var py = 0; py < 13; py++) for (var px = 0; px < 13; px++) {
+      var dx = px - 6, dy = py - 6, r = Math.sqrt(dx * dx + dy * dy);
+      if (r > 6.45) continue;
+      var a = Math.atan2(dy, dx), diff = Math.abs(((a - ang0 + Math.PI * 3) % (Math.PI * 2)) - Math.PI);
+      if (diff < open && r > 0.6) continue;
+      var col = "#ffd23f";
+      if (dx + dy < -5.5) col = "#fff2a8";
+      else if (dx + dy < -3) col = "#ffe270";
+      else if (dx + dy > 6) col = "#d39a12";
+      else if (r > 5.6) col = "#f0b524";
+      x.fillStyle = col;
+      x.fillRect(px, py, 1, 1);
+    }
+    if (open < 2.4) {
+      var ex = 1, ey = -3.3, cs = Math.cos(ang0), sn = Math.sin(ang0);
+      var rx = Math.round(6 + ex * cs - ey * sn), ry = Math.round(6 + ex * sn + ey * cs);
+      x.fillStyle = "#3a2410";
+      x.fillRect(rx, ry, 1, 1);
+    }
+    return c;
+  }
+  // Lantern spirits: ribbed paper-lantern bodies with a flame on top and a tassel.
+  var LANTERN = [
+    [
+      "......f......",
+      ".....fF......",
+      "....kkkkk....",
+      "...bbbbbbb...",
+      "..bLbbbbbbb..",
+      ".bLbbbbbbbbd.",
+      ".bLbbbbbbbbd.",
+      "bLLbbbbbbbbdd",
+      "rrrrrrrrrrrrr",
+      "bLbbbbbbbbbdd",
+      ".bLbbbbbbbbd.",
+      "..bbbbbbbdd..",
+      "...kkkkkkk...",
+      ".....kt......",
+      "......t......",
+    ],
+    [
+      ".......f.....",
+      "......Ff.....",
+      "....kkkkk....",
+      "...bbbbbbb...",
+      "..bLbbbbbbb..",
+      ".bLbbbbbbbbd.",
+      ".bLbbbbbbbbd.",
+      "bLLbbbbbbbbdd",
+      "rrrrrrrrrrrrr",
+      "bLbbbbbbbbbdd",
+      ".bLbbbbbbbbd.",
+      "..bbbbbbbdd..",
+      "...kkkkkkk...",
+      "......tk.....",
+      ".....t.......",
+    ],
+  ];
+  function shadeHex(h, k) {
+    var c = hexRgb(h);
+    var f = function (v) { return Math.max(0, Math.min(255, Math.round(k < 0 ? v * (1 + k) : v + (255 - v) * k))); };
+    return "#" + [f(c[0]), f(c[1]), f(c[2])].map(function (v) { return (v < 16 ? "0" : "") + v.toString(16); }).join("");
+  }
+  function makeWisp(base, light, dark, frame, face) {
+    var pal = {
+      f: face === "fright" ? "#bfe0ff" : "#fffbe0", F: light, k: shadeHex(dark, -0.55),
+      b: base, L: light, d: dark, r: shadeHex(dark, -0.25), t: shadeHex(dark, -0.3),
+    };
+    var c = canvas(13, 15), x = c.getContext("2d");
+    var rows = LANTERN[frame];
+    for (var py = 0; py < rows.length; py++) for (var px = 0; px < 13; px++) {
+      var ch = rows[py][px];
+      if (ch === "." || !pal[ch]) continue;
+      x.fillStyle = pal[ch];
+      x.fillRect(px, py, 1, 1);
+    }
+    if (face === "fright") {
+      x.fillStyle = light;
+      x.fillRect(4, 5, 2, 2);
+      x.fillRect(8, 5, 2, 2);
+      for (var m = 0; m < 9; m++) x.fillRect(2 + m, 10 + (m % 2), 1, 1);
+    }
+    return c;
+  }
+  function buildArt() {
+    var opens = [0.06, 0.38, 0.7, 0.95];
+    for (var d = 0; d < 4; d++) {
+      heroFrames[d] = [];
+      for (var k = 0; k < opens.length; k++) heroFrames[d][k] = makeHero(d, opens[k]);
+    }
+    for (k = 0; k < 10; k++) deathFrames.push(makeHero(0, 0.95 + (k / 9) * 2.2));
+    WISPS.forEach(function (w, i) {
+      wispFrames[i] = [makeWisp(w.color, w.light, w.dark, 0), makeWisp(w.color, w.light, w.dark, 1)];
+    });
+    frightFrames = [makeWisp("#2c3ae0", "#ffcfb0", "#1a238f", 0, "fright"), makeWisp("#2c3ae0", "#ffcfb0", "#1a238f", 1, "fright")];
+    flashFrames = [makeWisp("#e8ecff", "#ff4d6d", "#b8c0e8", 0, "fright"), makeWisp("#e8ecff", "#ff4d6d", "#b8c0e8", 1, "fright")];
+    lifeIcon = makeHero(3, 0.6);
+    moonSpr = g0.sprite([
+      "...yyyy..",
+      ".yyYY....",
+      "yyYY.....",
+      "yyY......",
+      "yyY......",
+      "yyY......",
+      "yyYY.....",
+      ".yyYY..y.",
+      "...yyyy..",
+    ], { y: "#ffd23f", Y: "#fff3b0" });
+    starSpr = g0.sprite([
+      "....w....",
+      "....c....",
+      "...ccc...",
+      "wcccwcccw",
+      ".ccccccc.",
+      "..ccccc..",
+      ".ccc.ccc.",
+      ".cc...cc.",
+      ".c.....c.",
+    ], { c: "#4ff0ff", w: "#ffffff" });
+  }
+
+  // ------------------------------------------------------------------ state
+  var g0, hero, wisps = [], level, lives, phase, phaseT, modeIdx, modeT, frightT, chain, dotsEaten, idleT, demo;
+  var bonus = null, bonusShown = 0, popups = [], wakaAlt = 0, sirenT = 0, nextLifeAt = 10000, ai;
+
+  function lvlSpeed(kind) {
+    var L = level;
+    var t = L === 1 ? 0 : L < 5 ? 1 : 2;
+    var tab = {
+      hero: [0.8, 0.9, 1.0], heroFright: [0.9, 0.95, 1.0], wisp: [0.75, 0.85, 0.95],
+      wispFright: [0.5, 0.55, 0.6], tunnel: [0.4, 0.45, 0.5],
+    };
+    return tab[kind][t] * BASE * (L > 6 ? 1 + Math.min(0.08, (L - 6) * 0.01) : 1);
+  }
+  function schedule() {
+    return level === 1 ? [7, 20, 7, 20, 5, 20, 5, 1e9] : level < 5 ? [7, 20, 7, 20, 5, 30, 1, 1e9] : [5, 20, 5, 20, 5, 40, 1, 1e9];
+  }
+  function frightDur() { return Math.max(1.2, 7 - (level - 1) * 0.9); }
+  function mode() { return modeIdx % 2 === 0 ? "scatter" : "chase"; }
+  function releaseAt() { return level === 1 ? [0, 0, 25, 60] : level === 2 ? [0, 0, 8, 30] : [0, 0, 0, 0]; }
+
+  function cx(tx) { return tx * TS + TS / 2; }
+  function resetActors() {
+    hero = { x: cx(19), y: cx(16), dir: 1, want: 1, face: 1, anim: 0, moving: false };
+    wisps = WISPS.map(function (d, i) {
+      var w = { id: i, x: cx(d.home[0]), y: cx(d.home[1]), dir: i === 0 ? 1 : i === 1 ? 2 : 0, state: i === 0 ? "active" : "house", fright: false, bob: i * 1.3, eaten: false };
+      return w;
+    });
+    modeIdx = 0;
+    modeT = 0;
+    frightT = 0;
+    idleT = 0;
+    chain = 0;
+    ai = { last: -1 };
+  }
+  function newLevel() {
+    resetPellets();
+    setScheme((level - 1) % SCHEMES.length);
+    dotsEaten = 0;
+    bonus = null;
+    bonusShown = 0;
+    resetActors();
+    phase = "ready";
+    phaseT = demo ? 1.2 : 2.2;
+  }
+
+  // ------------------------------------------------------------------ movement
+  function atCenter(e) {
+    return Math.abs(((e.x - 4) % 8 + 8) % 8) < 0.001 && Math.abs(((e.y - 4) % 8 + 8) % 8) < 0.001;
+  }
+  function distToNext(e) {
+    var d = e.dir;
+    if (d === 3) return (Math.floor((e.x - 4) / 8 + 1e-6) + 1) * 8 + 4 - e.x;
+    if (d === 1) return e.x - ((Math.ceil((e.x - 4) / 8 - 1e-6) - 1) * 8 + 4);
+    if (d === 2) return (Math.floor((e.y - 4) / 8 + 1e-6) + 1) * 8 + 4 - e.y;
+    return e.y - ((Math.ceil((e.y - 4) / 8 - 1e-6) - 1) * 8 + 4);
+  }
+  function move(e, dist, onCenter) {
+    for (var guard = 0; guard < 6 && dist > 1e-6; guard++) {
+      if (atCenter(e)) {
+        e.x = Math.round(e.x);
+        e.y = Math.round(e.y);
+        if (e.x < 0) e.x += COLS * TS;
+        else if (e.x > COLS * TS) e.x -= COLS * TS;
+        onCenter(e);
+        if (e.dir < 0 || e.state === "enter") return;
+      }
+      var d = distToNext(e);
+      if (d <= 1e-6) d = 8;
+      var m = Math.min(d, dist);
+      var tx = e.x + DX[e.dir] * d, ty = e.y + DY[e.dir] * d;
+      e.x += DX[e.dir] * m;
+      e.y += DY[e.dir] * m;
+      dist -= m;
+      if (m >= d - 1e-6) { e.x = tx; e.y = ty; }
+    }
+  }
+  function tileOf(e) { return [Math.floor(e.x / TS), Math.floor(e.y / TS)]; }
+
+  function heroCenter(h) {
+    var t = tileOf(h);
+    if (demo) h.want = aiChoose(t[0], t[1]);
+    if (h.want >= 0 && heroCan(t[0] + DX[h.want], t[1] + DY[h.want])) h.dir = h.want;
+    else if (h.dir >= 0 && !heroCan(t[0] + DX[h.dir], t[1] + DY[h.dir])) { h.face = h.dir; h.dir = -1; }
+    if (h.dir >= 0) h.face = h.dir;
+  }
+
+  function wispCan(w, tx, ty) {
+    var c = cellAt(tx, ty);
+    return c === 1 || (w.state === "eyes" && (c === 2 || c === 3));
+  }
+  function targetFor(w) {
+    var d = WISPS[w.id];
+    if (w.state === "eyes") return [DOOR_X, DOOR_Y - 1];
+    var ht = tileOf(hero), hd = hero.dir >= 0 ? hero.dir : hero.face;
+    var elroy = w.id === 0 && pelLeft <= 24 + level * 2;
+    if (mode() === "scatter" && !elroy) return d.corner;
+    if (w.id === 0) return ht;
+    if (w.id === 1) return [ht[0] + DX[hd] * 4, ht[1] + DY[hd] * 4];
+    if (w.id === 2) {
+      var px = ht[0] + DX[hd] * 2, py = ht[1] + DY[hd] * 2, b = tileOf(wisps[0]);
+      return [px * 2 - b[0], py * 2 - b[1]];
+    }
+    var wt = tileOf(w);
+    var dist = Math.hypot(wt[0] - ht[0], wt[1] - ht[1]);
+    return dist > 8 ? ht : d.corner;
+  }
+  function wispCenter(w) {
+    var t = tileOf(w);
+    if (w.state === "eyes" && t[0] === DOOR_X && t[1] === DOOR_Y - 1) {
+      w.state = "enter";
+      return;
+    }
+    var opts = [];
+    for (var d = 0; d < 4; d++) {
+      if (d === OPP[w.dir]) continue;
+      if (wispCan(w, t[0] + DX[d], t[1] + DY[d])) opts.push(d);
+    }
+    if (!opts.length) { w.dir = OPP[w.dir]; return; }
+    if (w.fright && w.state === "active") { w.dir = opts[(Math.random() * opts.length) | 0]; return; }
+    var tg = targetFor(w), best = opts[0], bestD = 1e9;
+    for (var k = 0; k < opts.length; k++) {
+      var nx = t[0] + DX[opts[k]], ny = t[1] + DY[opts[k]];
+      var dd = (nx - tg[0]) * (nx - tg[0]) + (ny - tg[1]) * (ny - tg[1]);
+      if (dd < bestD - 1e-9) { bestD = dd; best = opts[k]; }
+    }
+    w.dir = best;
+  }
+
+  // ------------------------------------------------------------------ attract AI
+  var bfsPrev = new Int16Array(COLS * ROWS), bfsQ = new Int16Array(COLS * ROWS), danger = new Uint8Array(COLS * ROWS);
+  function aiChoose(tx, ty) {
+    danger.fill(0);
+    for (var i = 0; i < wisps.length; i++) {
+      var w = wisps[i];
+      if (w.state !== "active" || (w.fright && frightT > 1.2)) continue;
+      var wt = tileOf(w);
+      for (var dy = -2; dy <= 2; dy++) for (var dx = -2; dx <= 2; dx++) {
+        if (Math.abs(dx) + Math.abs(dy) > 2) continue;
+        var x = wt[0] + dx, y = wt[1] + dy;
+        if (x >= 0 && y >= 0 && x < COLS && y < ROWS) danger[y * COLS + x] = 1;
+      }
+    }
+    bfsPrev.fill(-1);
+    var start = ty * COLS + Math.max(0, Math.min(COLS - 1, tx));
+    var qh = 0, qt = 0;
+    bfsQ[qt++] = start;
+    bfsPrev[start] = start;
+    var found = -1;
+    while (qh < qt) {
+      var c = bfsQ[qh++];
+      var x0 = c % COLS, y0 = (c / COLS) | 0;
+      if (c !== start && pel[c]) { found = c; break; }
+      var huntable = false;
+      for (i = 0; i < wisps.length; i++) {
+        var ww = wisps[i];
+        if (ww.state === "active" && ww.fright && frightT > 1.5) {
+          var t2 = tileOf(ww);
+          if (t2[0] === x0 && t2[1] === y0 && c !== start) huntable = true;
+        }
+      }
+      if (huntable) { found = c; break; }
+      for (var d = 0; d < 4; d++) {
+        var nx = x0 + DX[d], ny = y0 + DY[d];
+        if (nx < 0) nx = COLS - 1; else if (nx >= COLS) nx = 0;
+        if (!heroCan(nx, ny)) continue;
+        var n = ny * COLS + nx;
+        if (bfsPrev[n] !== -1 || danger[n]) continue;
+        bfsPrev[n] = c;
+        bfsQ[qt++] = n;
+      }
+    }
+    if (found >= 0) {
+      var s = found;
+      while (bfsPrev[s] !== start) s = bfsPrev[s];
+      var sx = s % COLS, sy = (s / COLS) | 0;
+      for (d = 0; d < 4; d++) {
+        var ex = tx + DX[d];
+        if (ex < 0) ex = COLS - 1; else if (ex >= COLS) ex = 0;
+        if (ex === sx && ty + DY[d] === sy) return d;
+      }
+    }
+    // flee: pick the open direction farthest from the nearest wisp
+    var best = hero.dir >= 0 ? hero.dir : hero.face, bestS = -1e9;
+    for (d = 0; d < 4; d++) {
+      if (!heroCan(tx + DX[d], ty + DY[d])) continue;
+      var sc = 1e9;
+      for (i = 0; i < wisps.length; i++) {
+        if (wisps[i].state !== "active") continue;
+        var q = tileOf(wisps[i]);
+        sc = Math.min(sc, Math.hypot(tx + DX[d] - q[0], ty + DY[d] - q[1]));
+      }
+      if (sc > bestS) { bestS = sc; best = d; }
+    }
+    return best;
+  }
+
+  // ------------------------------------------------------------------ simulation
+  function eatAt(g) {
+    var t = tileOf(hero);
+    if (t[0] < 0 || t[0] >= COLS) return;
+    var i = t[1] * COLS + t[0];
+    var p = pel[i];
+    if (!p) return;
+    if (Math.abs(hero.x - cx(t[0])) > 3.5 || Math.abs(hero.y - cx(t[1])) > 3.5) return;
+    pel[i] = 0;
+    pelLeft--;
+    dotsEaten++;
+    idleT = 0;
+    if (p === 1) {
+      if (!demo) {
+        g.addScore(10);
+        wakaAlt ^= 1;
+        g.tone({ freq: wakaAlt ? 420 : 300, to: wakaAlt ? 300 : 420, dur: 0.05, vol: 0.13, type: "triangle" });
+      }
+    } else {
+      if (!demo) {
+        g.addScore(50);
+        g.tone({ freq: 160, to: 640, dur: 0.25, vol: 0.25, type: "sawtooth" });
+        g.flash("#4f6bff", 0.15, 0.2);
+      }
+      g.burst(OX + hero.x, OY + hero.y, { n: 16, colors: ["#ffd23f", "#ffffff", "#4ff0ff"], speed: 70, life: 0.45 });
+      frightT = frightDur();
+      chain = 0;
+      for (var k = 0; k < wisps.length; k++) {
+        var w = wisps[k];
+        if (w.state === "eyes" || w.state === "enter") continue;
+        w.fright = true;
+        if (w.state === "active") w.dir = OPP[w.dir];
+      }
+    }
+    if (!demo && g.score >= nextLifeAt) {
+      nextLifeAt += 10000;
+      lives++;
+      g.toast("EXTRA LIFE!");
+      g.sfx("power");
+    }
+    if ((dotsEaten === 70 || dotsEaten === 170) && !bonus) {
+      bonus = { t: 9.5, kind: level % 2 };
+    }
+    if (pelLeft <= 0) {
+      phase = "clear";
+      phaseT = 2.0;
+      if (!demo) g.sfx("win");
+    }
+  }
+
+  function bonusPoints() { return [100, 300, 500, 700, 1000, 2000, 3000, 5000][Math.min(level - 1, 7)]; }
+
+  function updateWisp(g, w, dt) {
+    var d = WISPS[w.id];
+    if (w.state === "house") {
+      w.bob += dt * 6;
+      w.y = cx(d.home[1]) + Math.sin(w.bob) * 2;
+      return;
+    }
+    if (w.state === "leave") {
+      var tx = cx(DOOR_X), sp = 40 * dt;
+      if (Math.abs(w.x - tx) > 0.01) {
+        w.x += Math.max(-sp, Math.min(sp, tx - w.x));
+        w.y += Math.max(-sp, Math.min(sp, cx(10) - w.y));
+        w.dir = w.x < tx ? 3 : 1;
+      } else {
+        w.dir = 0;
+        w.y -= sp;
+        if (w.y <= cx(DOOR_Y - 1)) {
+          w.y = cx(DOOR_Y - 1);
+          w.state = "active";
+          w.dir = Math.random() < 0.5 ? 1 : 3;
+        }
+      }
+      return;
+    }
+    if (w.state === "enter") {
+      w.dir = 2;
+      w.y += 90 * dt;
+      w.x = cx(DOOR_X);
+      if (w.y >= cx(10)) {
+        w.y = cx(10);
+        w.state = "leave";
+        w.fright = false;
+      }
+      return;
+    }
+    var t = tileOf(w);
+    var speed;
+    if (w.state === "eyes") speed = BASE * 1.7;
+    else if (t[1] === TUNNEL_ROW && (t[0] < 5 || t[0] > COLS - 6)) speed = lvlSpeed("tunnel");
+    else if (w.fright) speed = lvlSpeed("wispFright");
+    else {
+      speed = lvlSpeed("wisp");
+      if (w.id === 0 && pelLeft <= 24 + level * 2) speed *= pelLeft <= 12 + level ? 1.12 : 1.06;
+    }
+    move(w, speed * dt, wispCenter);
+  }
+
+  function step(g, dt) {
+    if (phase === "ready") {
+      phaseT -= dt;
+      if (phaseT <= 0) phase = "play";
+      return;
+    }
+    if (phase === "eat") {
+      phaseT -= dt;
+      for (var e = 0; e < wisps.length; e++) if (wisps[e].state === "eyes" || wisps[e].state === "enter") updateWisp(g, wisps[e], dt);
+      if (phaseT <= 0) phase = "play";
+      return;
+    }
+    if (phase === "dying") {
+      phaseT -= dt;
+      if (phaseT <= 0) {
+        if (demo) { lives = 3; resetActors(); phase = "ready"; phaseT = 1.0; return; }
+        lives--;
+        if (lives <= 0) {
+          phase = "over";
+          g.gameOver({ sub: "LEVEL " + level });
+          return;
+        }
+        resetActors();
+        phase = "ready";
+        phaseT = 1.8;
+      }
+      return;
+    }
+    if (phase === "caught") {
+      phaseT -= dt;
+      if (phaseT <= 0) {
+        phase = "dying";
+        phaseT = 1.6;
+        if (!demo) {
+          g.tone({ freq: 700, to: 120, dur: 1.0, vol: 0.25, type: "triangle" });
+          g.tone({ freq: 880, to: 160, dur: 0.9, vol: 0.12, type: "square", delay: 0.05 });
+        }
+      }
+      return;
+    }
+    if (phase === "clear") {
+      phaseT -= dt;
+      if (phaseT <= 0) {
+        level++;
+        newLevel();
+      }
+      return;
+    }
+    if (phase !== "play") return;
+
+    // modes
+    if (frightT > 0) {
+      frightT -= dt;
+      if (frightT <= 0) {
+        frightT = 0;
+        for (var i = 0; i < wisps.length; i++) wisps[i].fright = false;
+      }
+    } else {
+      modeT += dt;
+      var sch = schedule();
+      if (modeT >= sch[modeIdx]) {
+        modeT = 0;
+        modeIdx = Math.min(modeIdx + 1, sch.length - 1);
+        for (i = 0; i < wisps.length; i++) if (wisps[i].state === "active") wisps[i].dir = OPP[wisps[i].dir];
+      }
+    }
+    // releases
+    idleT += dt;
+    var rel = releaseAt();
+    for (i = 1; i < wisps.length; i++) {
+      var w = wisps[i];
+      if (w.state !== "house") continue;
+      if (dotsEaten >= rel[i] || idleT > (level < 5 ? 4 : 3)) {
+        w.state = "leave";
+        idleT = 0;
+      }
+      break;
+    }
+
+    // hero
+    var hsp = frightT > 0 ? lvlSpeed("heroFright") : lvlSpeed("hero");
+    if (hero.dir >= 0 && hero.want === OPP[hero.dir]) hero.dir = hero.want;
+    else if (hero.dir >= 0 && hero.want >= 0 && hero.want !== hero.dir) {
+      // late-turn grace: a turn pressed just after passing an opening still takes it
+      var gt = tileOf(hero);
+      var past = (hero.x - cx(gt[0])) * DX[hero.dir] + (hero.y - cx(gt[1])) * DY[hero.dir];
+      if (past > 0 && past <= 3 && heroCan(gt[0] + DX[hero.want], gt[1] + DY[hero.want])) {
+        hero.x = cx(gt[0]);
+        hero.y = cx(gt[1]);
+        hero.dir = hero.want;
+      }
+    }
+    if (hero.dir < 0) {
+      var ht = tileOf(hero);
+      if (demo) hero.want = aiChoose(ht[0], ht[1]);
+      if (hero.want >= 0 && heroCan(ht[0] + DX[hero.want], ht[1] + DY[hero.want])) hero.dir = hero.want;
+    }
+    var bx = hero.x, by = hero.y;
+    if (hero.dir >= 0) move(hero, hsp * dt, heroCenter);
+    hero.moving = Math.abs(hero.x - bx) + Math.abs(hero.y - by) > 0.01;
+    if (hero.moving) hero.anim += dt;
+    if (hero.dir >= 0) hero.face = hero.dir;
+    eatAt(g);
+    if (phase !== "play") return;
+
+    for (i = 0; i < wisps.length; i++) updateWisp(g, wisps[i], dt);
+
+    // bonus
+    if (bonus) {
+      bonus.t -= dt;
+      if (bonus.t <= 0) bonus = null;
+      else if (Math.abs(hero.x - cx(19)) < 5 && Math.abs(hero.y - cx(13)) < 5) {
+        var pts = bonusPoints();
+        if (!demo) {
+          g.addScore(pts);
+          g.sfx("coin");
+        }
+        popups.push({ x: cx(19), y: cx(13), text: String(pts), t: 0, c: bonus.kind ? "#4ff0ff" : "#ffd23f" });
+        g.burst(OX + cx(19), OY + cx(13), { n: 18, colors: ["#ffd23f", "#ffffff", "#4ff0ff"], speed: 80, life: 0.5 });
+        bonus = null;
+      }
+    }
+
+    // collisions
+    for (i = 0; i < wisps.length; i++) {
+      w = wisps[i];
+      if (w.state !== "active") continue;
+      var dx = Math.abs(w.x - hero.x);
+      if (dx > COLS * TS / 2) dx = COLS * TS - dx;
+      if (dx < 6 && Math.abs(w.y - hero.y) < 6) {
+        if (w.fright) {
+          chain++;
+          var p = 100 * Math.pow(2, Math.min(chain, 4));
+          w.state = "eyes";
+          w.fright = false;
+          if (!demo) {
+            g.addScore(p);
+            g.tone({ freq: 300, to: 1600, dur: 0.3, vol: 0.25, type: "square" });
+            g.shake(2, 0.15);
+          }
+          popups.push({ x: w.x, y: w.y, text: String(p), t: 0, c: "#4ff0ff" });
+          g.burst(OX + w.x, OY + w.y, { n: 20, colors: [WISPS[w.id].color, "#ffffff", "#2c3ae0"], speed: 90, life: 0.5 });
+          phase = "eat";
+          phaseT = 0.55;
+          snapToGrid(w);
+          return;
+        }
+        phase = "caught";
+        phaseT = 0.7;
+        if (!demo) {
+          g.shake(4, 0.3);
+          g.flash(WISPS[w.id].color, 0.2, 0.35);
+          g.noise({ dur: 0.25, vol: 0.3, filter: 1600 });
+        }
+        return;
+      }
+    }
+
+    // ambience: a soft pulse that quickens as the maze empties; a warble when frightened
+    sirenT -= dt;
+    if (sirenT <= 0 && !demo) {
+      if (frightT > 0) {
+        sirenT = 0.16;
+        g.tone({ freq: 220, to: 330, dur: 0.12, vol: 0.06, type: "triangle" });
+      } else {
+        var k = 1 - pelLeft / pelTotal;
+        sirenT = 0.42 - k * 0.18;
+        g.tone({ freq: 140 + k * 90, to: 190 + k * 110, dur: 0.18, vol: 0.05, type: "sine" });
+      }
+    }
+  }
+  function snapToGrid(w) {
+    // keep eyes on the lane grid after the catch
+    var t = tileOf(w);
+    if (w.dir === 1 || w.dir === 3) w.y = cx(t[1]); else w.x = cx(t[0]);
+  }
+
+  // ------------------------------------------------------------------ drawing
+  function drawWisp(ctx, w, t) {
+    var sx = Math.round(OX + w.x), sy = Math.round(OY + w.y);
+    if (w.state === "eyes" || w.state === "enter") {
+      drawEyes(ctx, sx - 6, sy - 8, w.dir);
+      return;
+    }
+    var fr = Math.floor(t * 7 + w.id * 0.5) % 2;
+    var img;
+    if (w.fright) {
+      var flashing = frightT < 2 && Math.floor(t * 8) % 2 === 0;
+      img = flashing ? flashFrames[fr] : frightFrames[fr];
+    } else img = wispFrames[w.id][fr];
+    ctx.globalCompositeOperation = "lighter";
+    glow(ctx, sx, sy, w.fright ? "#3d5cff" : WISPS[w.id].color, 15, 0.55);
+    ctx.globalCompositeOperation = "source-over";
+    ctx.drawImage(img, sx - 6, sy - 8);
+    if (!w.fright) drawEyes(ctx, sx - 6, sy - 8, w.dir);
+  }
+  function drawEyes(ctx, x, y, dir) {
+    var px = dir === 1 ? 0 : dir === 3 ? 1 : (dir === 0 ? 1 : 0), py = dir === 0 ? 0 : dir === 2 ? 2 : 1;
+    ctx.fillStyle = "#ffffff";
+    ctx.fillRect(x + 3, y + 4, 3, 4);
+    ctx.fillRect(x + 7, y + 4, 3, 4);
+    ctx.fillStyle = "#14123a";
+    ctx.fillRect(x + 3 + px, y + 4 + py, 2, 2);
+    ctx.fillRect(x + 7 + px, y + 4 + py, 2, 2);
+  }
+
+  function drawHero(ctx, t) {
+    var sx = Math.round(OX + hero.x), sy = Math.round(OY + hero.y);
+    ctx.globalCompositeOperation = "lighter";
+    glow(ctx, sx, sy, "#ffd23f", 14, 0.45);
+    ctx.globalCompositeOperation = "source-over";
+    if (phase === "dying") {
+      var k = Math.min(deathFrames.length - 1, Math.floor((1 - phaseT / 1.6) * 1.4 * deathFrames.length));
+      if (phaseT > 0.45) ctx.drawImage(deathFrames[k], sx - 6, sy - 6);
+      return;
+    }
+    var seq = [0, 1, 2, 3, 2, 1];
+    var fi = hero.moving || phase !== "play" ? seq[Math.floor(hero.anim * 18) % seq.length] : 1;
+    if (phase === "ready") fi = 2;
+    ctx.drawImage(heroFrames[hero.face][fi], sx - 6, sy - 6);
+  }
+
+  function drawPellets(ctx, t) {
+    ctx.fillStyle = "#ffcfa0";
+    for (var y = 0; y < ROWS; y++) for (var x = 0; x < COLS; x++) {
+      var p = pel[y * COLS + x];
+      if (p === 1) ctx.fillRect(OX + x * TS + 3, OY + y * TS + 3, 2, 2);
+    }
+    var on = Math.floor(t * 4) % 2 === 0 || phase !== "play";
+    for (y = 0; y < ROWS; y++) for (x = 0; x < COLS; x++) {
+      if (pel[y * COLS + x] !== 2) continue;
+      var px = OX + x * TS + 4, py = OY + y * TS + 4;
+      ctx.globalCompositeOperation = "lighter";
+      glow(ctx, px, py, "#ffd23f", 10, on ? 0.6 : 0.3);
+      ctx.globalCompositeOperation = "source-over";
+      if (on) {
+        ctx.fillStyle = "#fff0c8";
+        ctx.fillRect(px - 2, py - 3, 4, 6);
+        ctx.fillRect(px - 3, py - 2, 6, 4);
+        ctx.fillStyle = "#ffffff";
+        ctx.fillRect(px - 1, py - 2, 1, 1);
+      }
+    }
+  }
+
+  function drawHUD(g, ctx) {
+    ctx.fillStyle = "#020414";
+    ctx.fillRect(0, 0, W, OY - 1);
+    g.text("SCORE", 4, 2, { color: "#8a93ff" });
+    g.text(String(g.score).padStart(6, "0"), 38, 2, { color: "#ffffff" });
+    var hi = Math.max(g.best, g.score);
+    g.text("HI " + String(hi).padStart(6, "0"), W / 2, 2, { align: "center", color: "#ffd23f" });
+    g.text("L" + level, W - 4, 2, { align: "right", color: "#ff4fd8" });
+    var n = Math.min(5, Math.max(0, lives - (phase === "ready" || phase === "play" || phase === "eat" ? 1 : 0)));
+    for (var i = 0; i < n; i++) ctx.drawImage(lifeIcon, W - 30 - i * 10, 0, 9, 9);
+  }
+
+  // ------------------------------------------------------------------ run
+  function begin(isDemo) {
+    demo = isDemo;
+    level = 1;
+    lives = 3;
+    nextLifeAt = 10000;
+    popups.length = 0;
+    newLevel();
+  }
+
+  Arcade.run({
+    id: "midnight-maze",
+    title: "Midnight Maze",
+    tagline: "Four wisps. One hungry hero.",
+    accent: "#ffd23f",
+    width: W,
+    height: H,
+    bg: "#020414",
+    touch: "swipe",
+    controls: [["ARROWS/WASD", "MOVE"], ["SWIPE", "TOUCH"], ["P", "PAUSE"]],
+
+    init: function (g) {
+      g0 = g;
+      buildArt();
+      begin(true);
+    },
+    start: function (g) {
+      begin(false);
+      g.tone({ freq: 523, dur: 0.12, vol: 0.2, delay: 0.15 });
+      g.tone({ freq: 659, dur: 0.12, vol: 0.2, delay: 0.3 });
+      g.tone({ freq: 784, dur: 0.12, vol: 0.2, delay: 0.45 });
+      g.tone({ freq: 1047, dur: 0.25, vol: 0.2, delay: 0.6 });
+    },
+    attract: function (g, dt) {
+      step(g, dt);
+      if (phase === "clear" && phaseT < 0.05) { /* next level handled in step */ }
+      for (var i = popups.length - 1; i >= 0; i--) if ((popups[i].t += dt) > 1) popups.splice(i, 1);
+    },
+    update: function (g, dt) {
+      var inp = g.input;
+      if (inp.pressed("up")) hero.want = 0;
+      else if (inp.pressed("left")) hero.want = 1;
+      else if (inp.pressed("down")) hero.want = 2;
+      else if (inp.pressed("right")) hero.want = 3;
+      else if (inp.up && !inp.down) hero.want = 0;
+      else if (inp.down && !inp.up) hero.want = 2;
+      else if (inp.left && !inp.right) hero.want = 1;
+      else if (inp.right && !inp.left) hero.want = 3;
+      step(g, dt);
+      for (var i = popups.length - 1; i >= 0; i--) if ((popups[i].t += dt) > 1) popups.splice(i, 1);
+    },
+    draw: function (g, ctx) {
+      var t = g.clock;
+      ctx.save();
+      ctx.setTransform(1, 0, 0, 1, 0, 0);
+      ctx.fillStyle = "#020414";
+      ctx.fillRect(0, 0, g.canvas.width, g.canvas.height);
+      ctx.restore();
+      // maze (flashes white when cleared)
+      var flash = phase === "clear" && phaseT < 1.6 && Math.floor(phaseT * 6) % 2 === 0;
+      ctx.drawImage(mazeLayer, OX, OY);
+      if (flash) {
+        ctx.globalCompositeOperation = "lighter";
+        ctx.drawImage(mazeLayer, OX, OY);
+        ctx.drawImage(mazeLayer, OX, OY);
+        ctx.globalCompositeOperation = "source-over";
+      }
+      drawPellets(ctx, t);
+      if (bonus && (bonus.t > 2 || Math.floor(t * 8) % 2 === 0)) {
+        var bx = OX + cx(19), by = OY + cx(13);
+        ctx.globalCompositeOperation = "lighter";
+        glow(ctx, bx, by, bonus.kind ? "#4ff0ff" : "#ffd23f", 14, 0.6);
+        ctx.globalCompositeOperation = "source-over";
+        ctx.drawImage(bonus.kind ? starSpr : moonSpr, bx - 4, by - 4 + Math.round(Math.sin(t * 4)));
+      }
+      var showWisps = phase !== "dying" && phase !== "clear";
+      if (showWisps) for (var i = 0; i < wisps.length; i++) drawWisp(ctx, wisps[i], t);
+      if (phase !== "over") drawHero(ctx, t);
+      for (i = 0; i < popups.length; i++) {
+        var p = popups[i];
+        g.text(p.text, Math.round(OX + p.x), Math.round(OY + p.y - 4 - p.t * 8), { align: "center", color: p.c, alpha: Math.min(1, (1 - p.t) * 3), shadow: "#020414" });
+      }
+      if (phase === "ready") {
+        g.text("READY!", OX + cx(19), OY + 13 * TS - 0, { align: "center", color: "#ffd23f", shadow: "#020414" });
+        if (!demo && level > 1) g.text("LEVEL " + level, OX + cx(19), OY + 7 * TS - 1, { align: "center", color: "#4ff0ff", shadow: "#020414" });
+      }
+      if (g.state !== "title") drawHUD(g, ctx);
+    },
+  });
+})();
+</script>
+</body>
+</html>

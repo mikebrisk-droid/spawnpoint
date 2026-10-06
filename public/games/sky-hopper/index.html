@@ -1,0 +1,660 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover,user-scalable=no">
+<title>Sky Hopper</title>
+</head>
+<body>
+<script src="../_shared/arcade.js"></script>
+<script>
+(function () {
+  "use strict";
+
+  var W = 320, H = 180, GROUND = 160, BIRD_X = 92, PW = 28;
+  var GRAV = 820, FLAP = -226, MAX_FALL = 330, HIT = 4.5;
+  var MEDALS = [
+    { at: 10, name: "BRONZE", c: "#e0915a", d: "#9a5a2e", l: "#ffd0a8" },
+    { at: 20, name: "SILVER", c: "#c8d4e0", d: "#7a8a9a", l: "#ffffff" },
+    { at: 40, name: "GOLD", c: "#ffd23f", d: "#b88a12", l: "#fff3b0" },
+    { at: 80, name: "PLATINUM", c: "#9ff0ff", d: "#3a9ab8", l: "#ffffff" },
+  ];
+
+  function canvas(w, h) { var c = document.createElement("canvas"); c.width = w; c.height = h; return c; }
+  function clamp(v, a, b) { return v < a ? a : v > b ? b : v; }
+  function hexA(h, a) {
+    var n = parseInt(h.slice(1), 16);
+    return "rgba(" + (n >> 16) + "," + ((n >> 8) & 255) + "," + (n & 255) + "," + a + ")";
+  }
+
+  // ------------------------------------------------------------------ bird art
+  // The bird is a shape function sampled per pixel, so every tilt stays crisp.
+  var BIRD = { k: "#3a2410", y: "#ffd23f", Y: "#fff0a0", o: "#e89a1a", c: "#fff6d8", w: "#ffffff", b: "#1a1a2a", r: "#ff7a5a", R: "#c84a32", W: "#fffbe8", G: "#d8d0b8" };
+  function inEllipse(u, v, cx, cy, rx, ry, ang) {
+    var du = u - cx, dv = v - cy;
+    if (ang) {
+      var c = Math.cos(-ang), s = Math.sin(-ang);
+      var t = du * c - dv * s;
+      dv = du * s + dv * c;
+      du = t;
+    }
+    return (du * du) / (rx * rx) + (dv * dv) / (ry * ry) <= 1;
+  }
+  function birdColor(u, v, wing) {
+    // wing (drawn on top)
+    var wy = [-2.4, 0.6, 2.8][wing], wa = [-0.6, 0, 0.55][wing];
+    if (inEllipse(u, v, -2, wy, 4, 2.3, wa)) return inEllipse(u, v, -2.4, wy + 0.8, 3.2, 1.3, wa) ? "G" : "W";
+    // eye
+    if (inEllipse(u, v, 3.9, -1.9, 1.0, 1.0, 0)) return "b";
+    if (inEllipse(u, v, 3.2, -1.9, 2.3, 2.2, 0)) return "w";
+    // beak
+    if (u >= 4.6 && u <= 9.2) {
+      var top = 0.2 + (u - 4.6) * 0.18, bot = 3.2 - (u - 4.6) * 0.42;
+      if (v >= top && v <= bot) return v > 1.6 ? "R" : "r";
+    }
+    // tail
+    if (u <= -5.5 && u >= -8.6 && Math.abs(v + 0.6 + (u + 5.5) * 0.25) <= 1.4 - (u + 5.5) * -0.1) return "o";
+    // body
+    if (inEllipse(u, v, 0, 0, 6.3, 5.3, 0)) {
+      if (inEllipse(u, v, 0.8, 2.6, 4.2, 2.4, 0)) return "c";
+      if (u + v < -5) return "Y";
+      if (v > 3.4 || u < -4.6) return "o";
+      return "y";
+    }
+    return null;
+  }
+  var birdCache = {};
+  function birdSprite(angleIdx, wing) {
+    var key = angleIdx + ":" + wing;
+    if (birdCache[key]) return birdCache[key];
+    var S = 22, c = canvas(S, S), x = c.getContext("2d");
+    var ang = (angleIdx * 15 - 30) * Math.PI / 180;
+    var cs = Math.cos(-ang), sn = Math.sin(-ang);
+    var grid = [];
+    for (var py = 0; py < S; py++) {
+      grid.push([]);
+      for (var px = 0; px < S; px++) {
+        var dx = px + 0.5 - S / 2, dy = py + 0.5 - S / 2;
+        var u = dx * cs - dy * sn, v = dx * sn + dy * cs;
+        grid[py].push(birdColor(u, v, wing));
+      }
+    }
+    for (py = 0; py < S; py++) for (px = 0; px < S; px++) {
+      var ch = grid[py][px];
+      if (!ch) {
+        var near = (px > 0 && grid[py][px - 1]) || (px < S - 1 && grid[py][px + 1]) || (py > 0 && grid[py - 1][px]) || (py < S - 1 && grid[py + 1][px]);
+        if (!near) continue;
+        ch = "k";
+      }
+      x.fillStyle = BIRD[ch];
+      x.fillRect(px, py, 1, 1);
+    }
+    birdCache[key] = c;
+    return c;
+  }
+
+  // ------------------------------------------------------------------ scenery
+  var sky, hillsFar, hillsNear, groundTile, clouds = [], pillarTex, capTop, capBot, medalSpr = [];
+  function buildScenery(g) {
+    sky = canvas(W, H);
+    var x = sky.getContext("2d");
+    var gr = x.createLinearGradient(0, 0, 0, GROUND);
+    gr.addColorStop(0, "#2a7ac0");
+    gr.addColorStop(0.55, "#58bdf0");
+    gr.addColorStop(1, "#bdf0ff");
+    x.fillStyle = gr;
+    x.fillRect(0, 0, W, H);
+    // sun
+    var sg = x.createRadialGradient(250, 34, 0, 250, 34, 46);
+    sg.addColorStop(0, "rgba(255,250,210,0.95)");
+    sg.addColorStop(0.25, "rgba(255,240,170,0.55)");
+    sg.addColorStop(1, "rgba(255,240,170,0)");
+    x.fillStyle = sg;
+    x.fillRect(200, 0, 100, 90);
+    x.fillStyle = "#fff8d0";
+    x.beginPath();
+    x.arc(250, 34, 9, 0, Math.PI * 2);
+    x.fill();
+
+    function hills(w, base, amp, f1, f2, col, light, seed) {
+      var c = canvas(w, H), hx = c.getContext("2d");
+      for (var px = 0; px < w; px++) {
+        var a = px / w * Math.PI * 2;
+        var hgt = base + Math.sin(a * f1 + seed) * amp + Math.sin(a * f2 + seed * 2) * amp * 0.45;
+        var top = Math.round(GROUND - hgt);
+        hx.fillStyle = col;
+        hx.fillRect(px, top, 1, GROUND - top);
+        hx.fillStyle = light;
+        hx.fillRect(px, top, 1, 1);
+      }
+      return c;
+    }
+    hillsFar = hills(480, 34, 12, 3, 7, "#4fa8b8", "#7fd0d8", 1.1);
+    hillsNear = hills(400, 20, 9, 2, 5, "#3fae5a", "#7ae07a", 2.3);
+    var hn = hillsNear.getContext("2d");
+    for (var i = 0; i < 26; i++) {
+      // little round trees on the near hills
+      var tx = (i * 61) % 400, a2 = tx / 400 * Math.PI * 2;
+      var ty = Math.round(GROUND - (20 + Math.sin(a2 * 2 + 2.3) * 9 + Math.sin(a2 * 5 + 4.6) * 4)) + 2;
+      hn.fillStyle = "#2a8a4a";
+      hn.beginPath();
+      hn.arc(tx, ty - 3, 4, 0, Math.PI * 2);
+      hn.fill();
+      hn.fillStyle = "#4fc26a";
+      hn.fillRect(tx - 2, ty - 6, 2, 2);
+    }
+    // ground tile (repeats every 32 px)
+    groundTile = canvas(32, H - GROUND);
+    x = groundTile.getContext("2d");
+    x.fillStyle = "#3f9a3a";
+    x.fillRect(0, 0, 32, H - GROUND);
+    x.fillStyle = "#5ad15a";
+    x.fillRect(0, 0, 32, 5);
+    x.fillStyle = "#9af07a";
+    x.fillRect(0, 0, 32, 1);
+    for (i = 0; i < 32; i += 8) {
+      x.fillStyle = "#4fbf4a";
+      x.fillRect(i, 5, 4, 2);
+    }
+    x.fillStyle = "#2f7a3a";
+    x.fillRect(0, 8, 32, H - GROUND - 8);
+    for (i = 0; i < 12; i++) {
+      x.fillStyle = i % 2 ? "#28683a" : "#3a8a44";
+      x.fillRect((i * 11) % 32, 10 + ((i * 5) % 9), 3, 1);
+    }
+    x.fillStyle = "#ffffff";
+    x.fillRect(6, 2, 1, 1);
+    x.fillStyle = "#ffd23f";
+    x.fillRect(22, 3, 1, 1);
+    x.fillStyle = "#ff7a5a";
+    x.fillRect(14, 2, 1, 1);
+
+    // sandstone pillar texture: offset blocks, sunlit left edge, shaded right edge
+    pillarTex = canvas(PW, 64);
+    x = pillarTex.getContext("2d");
+    for (var by = 0; by < 64; by += 8) {
+      var off = (by / 8) % 2 ? 7 : 0;
+      for (var bx = -off; bx < PW; bx += 14) {
+        x.fillStyle = (bx + by) % 3 ? "#f0d8a8" : "#e8cc98";
+        x.fillRect(bx, by, 14, 8);
+        x.fillStyle = "#fff0cc";
+        x.fillRect(bx, by, 14, 1);
+        x.fillStyle = "#c49a64";
+        x.fillRect(bx, by + 7, 14, 1);
+        x.fillRect(bx + 13, by, 1, 8);
+      }
+    }
+    for (i = 0; i < 10; i++) {
+      x.fillStyle = "#d4b07a";
+      x.fillRect(3 + ((i * 7) % 18), (i * 13) % 62, 2, 1);
+    }
+    x.fillStyle = "#b8895a";
+    x.fillRect(PW - 6, 0, 6, 64);
+    x.fillStyle = "#d4aa74";
+    x.fillRect(PW - 7, 0, 1, 64);
+    x.fillStyle = "#fff6dc";
+    x.fillRect(1, 0, 2, 64);
+    x.fillStyle = "#6a4a2e";
+    x.fillRect(0, 0, 1, 64);
+    x.fillRect(PW - 1, 0, 1, 64);
+    // moss streaks
+    x.fillStyle = "#7ac25a";
+    x.fillRect(4, 20, 1, 6);
+    x.fillRect(17, 44, 1, 5);
+    // mossy caps (k = 0 hangs above the gap, k = 1 sits below it)
+    capTop = canvas(PW + 6, 16);
+    capBot = canvas(PW + 6, 12);
+    [capTop, capBot].forEach(function (cv, k) {
+      var cx = cv.getContext("2d");
+      var y0 = k === 0 ? 2 : 1;
+      cx.fillStyle = "#6a4a2e";
+      cx.fillRect(0, y0, PW + 6, 10);
+      cx.fillStyle = "#e8c890";
+      cx.fillRect(1, y0 + 1, PW + 4, 8);
+      cx.fillStyle = "#fff0cc";
+      cx.fillRect(1, y0 + 1, PW + 4, 1);
+      cx.fillStyle = "#b8895a";
+      cx.fillRect(1, y0 + 8, PW + 4, 1);
+      cx.fillRect(PW + 1, y0 + 1, 4, 8);
+      cx.fillStyle = "#5ad15a";
+      var my = k === 0 ? y0 + 8 : y0;
+      cx.fillRect(0, my, PW + 6, 2);
+      cx.fillStyle = "#a8f080";
+      cx.fillRect(0, k === 0 ? my + 1 : my, PW + 6, 1);
+      cx.fillStyle = "#3f9a3a";
+      for (var v = 1; v < PW + 5; v += 3) {
+        if (k === 0) cx.fillRect(v, y0 + 10, 1, 1 + ((v * 7) % 4));
+        else if (v % 2) cx.fillRect(v, 0, 1, 1);
+      }
+      if (k === 0) {
+        // dangling vines
+        cx.fillStyle = "#4fbf4a";
+        cx.fillRect(5, y0 + 10, 1, 4);
+        cx.fillRect(22, y0 + 10, 1, 3);
+        cx.fillStyle = "#ff8ad8";
+        cx.fillRect(5, y0 + 13, 1, 1);
+      }
+    });
+    MEDALS.forEach(function (m) {
+      var c = canvas(20, 26), mx = c.getContext("2d");
+      // ribbon
+      mx.fillStyle = "#ff7a5a";
+      mx.fillRect(5, 0, 4, 9);
+      mx.fillStyle = "#2a7ac0";
+      mx.fillRect(11, 0, 4, 9);
+      for (var py = 0; py < 18; py++) for (var px = 0; px < 18; px++) {
+        var dx = px - 8.5, dy = py - 8.5, r = Math.sqrt(dx * dx + dy * dy);
+        if (r > 8.6) continue;
+        mx.fillStyle = r > 7.6 ? m.d : r > 6.4 ? m.c : dx + dy < -2 ? m.l : m.c;
+        mx.fillRect(px + 1, py + 7, 1, 1);
+      }
+      // star
+      mx.fillStyle = m.l;
+      [[9, 11], [10, 11], [8, 13], [9, 13], [10, 13], [11, 13], [12, 13], [7, 13], [9, 14], [10, 14], [9, 15], [10, 15], [8, 16], [11, 16], [9, 12], [10, 12]].forEach(function (p) { mx.fillRect(p[0], p[1] + 1, 1, 1); });
+      medalSpr.push(c);
+    });
+    for (i = 0; i < 9; i++) clouds.push({ x: Math.random() * 420, y: 14 + Math.random() * 70, s: 0.6 + Math.random() * 0.9, layer: i % 3 === 0 ? 0 : 1, seed: i * 7 + 3 });
+    clouds.forEach(function (cl) { cl.img = makeCloud(cl.s, cl.seed, cl.layer); });
+  }
+  function makeCloud(s, seed, layer) {
+    var w = Math.round(48 * s) + 8, h = Math.round(22 * s) + 6;
+    var c = canvas(w, h), x = c.getContext("2d");
+    var puffs = [[0.25, 0.62, 0.22], [0.45, 0.42, 0.3], [0.68, 0.55, 0.24], [0.84, 0.68, 0.15], [0.12, 0.74, 0.13]];
+    function pass(col, dy, shrink) {
+      x.fillStyle = col;
+      puffs.forEach(function (p, i) {
+        var r = (p[2] * w * (1 + ((seed + i) % 3) * 0.08)) - shrink;
+        if (r <= 0) return;
+        for (var py = -r; py <= r; py++) {
+          var span = Math.floor(Math.sqrt(r * r - py * py));
+          x.fillRect(Math.round(p[0] * w - span), Math.round(p[1] * h + py + dy), span * 2 + 1, 1);
+        }
+      });
+    }
+    pass(layer ? "#a8dcf4" : "#c8eaf8", 1, 0);
+    pass("#ffffff", 0, 1);
+    x.fillStyle = layer ? "#d8f2ff" : "#eef8ff";
+    x.fillRect(Math.round(w * 0.12), h - 5, Math.round(w * 0.76), 2);
+    x.globalCompositeOperation = "source-atop";
+    x.fillStyle = layer ? "rgba(160,215,245,0.6)" : "rgba(190,228,248,0.5)";
+    x.fillRect(0, Math.round(h * 0.72), w, h);
+    return c;
+  }
+
+  // ------------------------------------------------------------------ state
+  var bird, pillars, scroll, speed, phase, phaseT, demo, scorePop, medalGot, nextMedal, groundX, bestBefore, flashT, medalShow = 0;
+  var feathers = [];
+
+  function resetRun(isDemo) {
+    demo = isDemo;
+    bird = { y: 84, vy: 0, wing: 1, wingT: 0, flapT: 0, rot: 0, dead: false, bob: 0 };
+    pillars = [];
+    scroll = 0;
+    speed = 76;
+    phase = isDemo ? "play" : "ready";
+    phaseT = 0;
+    scorePop = 0;
+    medalGot = -1;
+    nextMedal = 0;
+    medalShow = 0;
+    feathers.length = 0;
+    if (isDemo) spawnPillar(W + 30);
+  }
+  function gapSize(score) { return Math.max(48, 62 - score * 0.4); }
+  function spawnPillar(x) {
+    var sc = demo ? 0 : g0.score;
+    var prev = pillars.length ? pillars[pillars.length - 1].cy : 92;
+    var gap = demo ? 58 : gapSize(sc);
+    var lo = 30 + gap / 2, hi = GROUND - 14 - gap / 2;
+    var cy = clamp(prev + (Math.random() * 2 - 1) * 52, lo, hi);
+    var moving = !demo && sc >= 15 && Math.random() < (sc >= 30 ? 0.6 : 0.35);
+    pillars.push({ x: x, cy: cy, base: cy, gap: gap, passed: false, amp: moving ? 9 + Math.random() * 8 : 0, ph: Math.random() * 6, rocks: [Math.random(), Math.random(), Math.random()] });
+  }
+  function pillarCy(p, t) {
+    if (!p.amp) return p.cy;
+    var lo = 26 + p.gap / 2, hi = GROUND - 12 - p.gap / 2;
+    return clamp(p.base + Math.sin(t * 1.6 + p.ph) * p.amp, lo, hi);
+  }
+
+  function flap(g) {
+    bird.vy = FLAP;
+    bird.flapT = 0.12;
+    bird.wingT = 0;
+    for (var i = 0; i < 3; i++) feathers.push({ x: BIRD_X - 4, y: bird.y + 1, vx: -30 - Math.random() * 40, vy: -10 + Math.random() * 30, t: 0, c: i % 2 ? "#ffffff" : "#ffe680" });
+    if (feathers.length > 40) feathers.splice(0, feathers.length - 40);
+    if (!demo) {
+      g.noise({ dur: 0.08, vol: 0.12, filter: 1600, to: 500 });
+      g.tone({ freq: 520, to: 700, dur: 0.05, vol: 0.08, type: "triangle" });
+    }
+  }
+
+  function crash(g, ground) {
+    if (bird.dead) return;
+    bird.dead = true;
+    phase = "dead";
+    phaseT = 0;
+    flashT = 0.12;
+    if (!demo) {
+      g.flash("#ffffff", 0.25, 0.75);
+      g.shake(4, 0.3);
+      g.noise({ dur: 0.18, vol: 0.4, filter: 900 });
+      g.tone({ freq: 160, to: 60, dur: 0.18, vol: 0.3, type: "square" });
+      if (!ground) g.tone({ freq: 900, to: 180, dur: 0.5, vol: 0.12, type: "triangle", delay: 0.2 });
+    }
+    g.burst(BIRD_X, bird.y, { n: 14, colors: ["#ffd23f", "#ffffff", "#ff7a5a"], speed: 90, life: 0.5 });
+    if (ground) bird.vy = 0;
+    else bird.vy = Math.min(bird.vy, -60);
+  }
+
+  function step(g, dt) {
+    var t = g.clock;
+    if (phase === "ready") {
+      bird.bob += dt;
+      bird.y = 84 + Math.sin(bird.bob * 5) * 3;
+      bird.wingT += dt;
+      bird.wing = Math.floor(bird.wingT * 8) % 3;
+      scroll += speed * dt;
+      groundX = scroll;
+      return;
+    }
+    if (phase === "dead") {
+      phaseT += dt;
+      if (bird.y < GROUND - 5) {
+        bird.vy = Math.min(MAX_FALL * 1.2, bird.vy + GRAV * 1.2 * dt);
+        bird.y = Math.min(GROUND - 5, bird.y + bird.vy * dt);
+        bird.rot = Math.min(6, bird.rot + dt * 12);
+        if (bird.y >= GROUND - 5 && !demo) { g.noise({ dur: 0.08, vol: 0.2, filter: 600 }); g.shake(2, 0.12); }
+      }
+      if (phaseT > 0.9 && bird.y >= GROUND - 5) {
+        if (demo) resetRun(true);
+        else if (g.state === "play") g.gameOver({ silent: true });
+      }
+      updateFeathers(dt);
+      return;
+    }
+    // play
+    speed = demo ? 78 : 76 + Math.min(24, g.score * 0.6);
+    scroll += speed * dt;
+    groundX = scroll;
+    bird.vy = Math.min(MAX_FALL, bird.vy + GRAV * dt);
+    bird.y += bird.vy * dt;
+    if (bird.y < -14) { bird.y = -14; bird.vy = Math.max(0, bird.vy); }
+    bird.flapT -= dt;
+    bird.wingT += dt;
+    bird.wing = bird.flapT > 0 ? (bird.flapT > 0.06 ? 2 : 0) : bird.vy < 0 ? Math.floor(bird.wingT * 14) % 3 : 1;
+    // tilt: nose up after a flap, dive when falling fast
+    var target = bird.vy < 40 ? 0 : clamp((bird.vy - 40) / 170, 0, 1) * 8;
+    bird.rot = bird.vy < 40 ? Math.max(0, bird.rot - dt * 18) : bird.rot + (target - bird.rot) * Math.min(1, dt * 7);
+    // pillars
+    for (var i = pillars.length - 1; i >= 0; i--) {
+      var p = pillars[i];
+      p.x -= speed * dt;
+      if (p.x < -PW - 12) pillars.splice(i, 1);
+    }
+    var last = pillars[pillars.length - 1];
+    if (!last || last.x < W - (demo ? 128 : 118 + Math.random() * 22)) spawnPillar(W + 10);
+    // scoring & collisions
+    for (i = 0; i < pillars.length; i++) {
+      p = pillars[i];
+      var cy = pillarCy(p, t);
+      if (!p.passed && p.x + PW / 2 < BIRD_X) {
+        p.passed = true;
+        if (!demo) {
+          g.addScore(1);
+          scorePop = 1;
+          g.tone({ freq: 880, dur: 0.06, vol: 0.18, type: "square" });
+          g.tone({ freq: 1320, dur: 0.12, vol: 0.16, type: "square", delay: 0.06 });
+          checkMedal(g);
+        }
+      }
+      var top = cy - p.gap / 2, bot = cy + p.gap / 2;
+      if (BIRD_X + HIT > p.x + 1 && BIRD_X - HIT < p.x + PW - 1 && (bird.y - HIT < top || bird.y + HIT > bot)) {
+        crash(g, false);
+        return;
+      }
+    }
+    if (bird.y + 5 >= GROUND) { bird.y = GROUND - 5; crash(g, true); return; }
+    if (scorePop > 0) scorePop = Math.max(0, scorePop - dt * 4);
+    if (medalShow > 0) medalShow -= dt;
+    updateFeathers(dt);
+  }
+  function updateFeathers(dt) {
+    for (var i = feathers.length - 1; i >= 0; i--) {
+      var f = feathers[i];
+      f.t += dt;
+      f.vy += 60 * dt;
+      f.x += f.vx * dt;
+      f.y += f.vy * dt;
+      if (f.t > 0.7) feathers.splice(i, 1);
+    }
+  }
+  function checkMedal(g) {
+    while (nextMedal < MEDALS.length && g.score >= MEDALS[nextMedal].at) {
+      medalGot = nextMedal;
+      nextMedal++;
+      medalShow = 2.2;
+      g.sfx("power");
+      g.burst(160, 30, { n: 30, colors: [MEDALS[medalGot].c, MEDALS[medalGot].l, "#ffffff"], speed: 120, life: 0.8 });
+    }
+  }
+
+  // attract AI: flap when below the next gap's sweet spot
+  function aiFlap(g) {
+    if (phase !== "play") return;
+    var next = null;
+    for (var i = 0; i < pillars.length; i++) if (pillars[i].x + PW > BIRD_X - 6) { next = pillars[i]; break; }
+    var target = next ? pillarCy(next, g.clock + 0.25) + next.gap / 2 - 10 : 100;
+    if (bird.y > target && bird.vy > -10) flap(g);
+  }
+
+  // ------------------------------------------------------------------ drawing
+  function drawPillar(ctx, p, t) {
+    var x = Math.round(p.x), cy = pillarCy(p, t);
+    var top = Math.round(cy - p.gap / 2), bot = Math.round(cy + p.gap / 2);
+    // upper column hangs from above, lower column rises from the ground
+    for (var yy = top - 6; yy > 0; yy -= 64) ctx.drawImage(pillarTex, x, yy - 64);
+    ctx.drawImage(capTop, x - 3, top - 12);
+    for (var by = bot + 6; by < GROUND; by += 64) ctx.drawImage(pillarTex, x, by);
+    ctx.drawImage(capBot, x - 3, bot);
+    // floating stone chips near the gap
+    for (var k = 0; k < 3; k++) {
+      var r = p.rocks[k];
+      var rx = x - 8 + Math.round(r * (PW + 16));
+      var ry = (k % 2 ? top - 20 - k * 4 : bot + 18 + k * 4) + Math.round(Math.sin(t * 2 + k + p.ph) * 2);
+      ctx.fillStyle = "#6a4a2e";
+      ctx.fillRect(rx - 2, ry - 1, 5, 4);
+      ctx.fillRect(rx - 1, ry - 2, 3, 6);
+      ctx.fillStyle = "#e8c890";
+      ctx.fillRect(rx - 1, ry - 1, 3, 3);
+      ctx.fillStyle = "#fff0cc";
+      ctx.fillRect(rx - 1, ry - 1, 2, 1);
+    }
+    // ground shadow
+    ctx.fillStyle = "rgba(20,60,30,0.35)";
+    ctx.fillRect(x + 2, GROUND, PW - 2, 2);
+  }
+
+  function drawWorld(g, ctx) {
+    var t = g.clock;
+    ctx.drawImage(sky, 0, 0);
+    // clouds (far, then near)
+    for (var layer = 0; layer < 2; layer++) {
+      for (var i = 0; i < clouds.length; i++) {
+        var c = clouds[i];
+        if (c.layer !== layer) continue;
+        var par = layer === 0 ? 0.08 : 0.18;
+        var cx = ((c.x - scroll * par - t * (layer ? 4 : 2)) % 440 + 440) % 440 - 60;
+        ctx.drawImage(c.img, Math.round(cx), Math.round(c.y));
+      }
+      if (layer === 0) {
+        var hx = Math.round(scroll * 0.25) % hillsFar.width;
+        ctx.drawImage(hillsFar, -hx, 0);
+        ctx.drawImage(hillsFar, -hx + hillsFar.width, 0);
+      }
+    }
+    var nx = Math.round(scroll * 0.5) % hillsNear.width;
+    ctx.drawImage(hillsNear, -nx, 0);
+    ctx.drawImage(hillsNear, -nx + hillsNear.width, 0);
+    for (i = 0; i < pillars.length; i++) drawPillar(ctx, pillars[i], t);
+    // ground
+    var gx = Math.round(groundX) % 32;
+    for (var x = -gx; x < W; x += 32) ctx.drawImage(groundTile, x, GROUND);
+    // feathers
+    for (i = 0; i < feathers.length; i++) {
+      var f = feathers[i];
+      ctx.globalAlpha = 1 - f.t / 0.7;
+      ctx.fillStyle = f.c;
+      ctx.fillRect(Math.round(f.x), Math.round(f.y), 2, 1);
+    }
+    ctx.globalAlpha = 1;
+    // bird
+    var ai = clamp(Math.round(bird.rot + 2), 0, 8);
+    if (bird.dead && bird.y >= GROUND - 5) ai = 8;
+    var spr = birdSprite(ai, bird.dead ? 1 : bird.wing);
+    var squash = bird.flapT > 0.06 ? 1 : 0;
+    ctx.drawImage(spr, Math.round(BIRD_X - 11), Math.round(bird.y - 11) + squash);
+  }
+
+  function drawScore(g, ctx) {
+    if (medalShow > 0 && medalGot >= 0) {
+      var m = MEDALS[medalGot];
+      var k = Math.min(1, (2.2 - medalShow) / 0.25), out = Math.min(1, medalShow / 0.3);
+      var my = Math.round(40 - (1 - k) * 20 + (1 - out) * -20);
+      ctx.globalAlpha = out;
+      ctx.fillStyle = "#0a2a4a";
+      ctx.fillRect(W / 2 - 46, my - 1, 92, 28);
+      ctx.fillStyle = "#fff4d6";
+      ctx.fillRect(W / 2 - 45, my, 90, 26);
+      ctx.drawImage(medalSpr[medalGot], W / 2 - 42, my);
+      g.text(m.name, W / 2 + 12, my + 5, { align: "center", color: m.d });
+      g.text("MEDAL!", W / 2 + 12, my + 15, { align: "center", color: "#e07a3a" });
+      ctx.globalAlpha = 1;
+    }
+    var s = String(g.score);
+    var sc = 3;
+    var y = 10 - Math.round(scorePop * 3);
+    g.text(s, W / 2, y, { scale: sc, align: "center", color: "#ffffff", outline: "#0a2a4a" });
+    g.text(s, W / 2, y, { scale: sc, align: "center", color: "#ffffff", shadow: "#0a2a4a" });
+  }
+
+  function drawReady(g, ctx, t) {
+    g.text("GET READY", W / 2, 36, { scale: 2, align: "center", color: "#ffd23f", outline: "#0a2a4a" });
+    var hint = g.isTouch ? "TAP TO FLAP" : "SPACE / CLICK TO FLAP";
+    if (Math.floor(t * 2.5) % 2 === 0) g.text(hint, W / 2, 118, { align: "center", color: "#ffffff", outline: "#0a2a4a" });
+    // a little tap icon
+    var bx = BIRD_X + 26, by = 80 + Math.round(Math.sin(t * 6) * 2);
+    ctx.fillStyle = "#ffffff";
+    ctx.fillRect(bx, by, 2, 6);
+    ctx.fillRect(bx - 2, by + 4, 6, 4);
+    ctx.fillStyle = "#0a2a4a";
+    ctx.fillRect(bx - 3, by + 8, 8, 1);
+  }
+
+  function drawOver(g, ctx) {
+    var st = g.stateTime;
+    var a = Math.min(1, st / 0.35);
+    ctx.fillStyle = "rgba(10,42,74," + (0.35 * a) + ")";
+    ctx.fillRect(0, 0, W, H);
+    var drop = Math.round((1 - Math.min(1, st / 0.3)) * -16);
+    g.text("GAME OVER", W / 2, 22 + drop, { scale: 3, align: "center", color: "#ffd23f", outline: "#0a2a4a", alpha: a });
+    // panel slides up
+    var py = 56 + Math.round(Math.max(0, 1 - Math.min(1, (st - 0.15) / 0.3)) * 120);
+    var px = W / 2 - 80;
+    ctx.fillStyle = "#0a2a4a";
+    ctx.fillRect(px - 1, py - 1, 162, 72);
+    ctx.fillStyle = "#fff4d6";
+    ctx.fillRect(px, py, 160, 70);
+    ctx.fillStyle = "#e8d6a8";
+    ctx.fillRect(px, py + 66, 160, 4);
+    ctx.fillStyle = "#ffffff";
+    ctx.fillRect(px, py, 160, 2);
+    g.text("MEDAL", px + 12, py + 8, { color: "#e07a3a" });
+    if (medalGot >= 0) {
+      ctx.drawImage(medalSpr[medalGot], px + 14, py + 20);
+      if (Math.floor(g.clock * 3) % 3 === 0) {
+        ctx.fillStyle = "#ffffff";
+        ctx.fillRect(px + 20, py + 31, 1, 3);
+        ctx.fillRect(px + 19, py + 32, 3, 1);
+      }
+      g.text(MEDALS[medalGot].name, px + 24, py + 54, { align: "center", color: "#8a6a3a" });
+    } else {
+      ctx.fillStyle = "#e8dcc0";
+      ctx.fillRect(px + 15, py + 27, 18, 18);
+      g.text("NONE", px + 24, py + 54, { align: "center", color: "#b8a888" });
+    }
+    var shown = Math.min(g.score, Math.floor(Math.max(0, st - 0.4) * 40));
+    g.text("SCORE", px + 148, py + 8, { align: "right", color: "#e07a3a" });
+    g.text(String(shown), px + 148, py + 18, { scale: 2, align: "right", color: "#0a2a4a" });
+    g.text("BEST", px + 148, py + 38, { align: "right", color: "#e07a3a" });
+    g.text(String(Math.max(g.best, g.score)), px + 148, py + 48, { scale: 2, align: "right", color: "#0a2a4a" });
+    if (g.score > bestBefore && g.score > 0 && st > 0.6) {
+      ctx.fillStyle = "#ff7a5a";
+      ctx.fillRect(px + 52, py + 46, 26, 9);
+      g.text("NEW", px + 65, py + 47, { align: "center", color: "#ffffff" });
+    }
+    var next = nextMedal < MEDALS.length ? MEDALS[nextMedal] : null;
+    if (next && st > 0.6) g.text("NEXT: " + next.name + " AT " + next.at, W / 2, py + 74, { align: "center", color: "#ffffff", outline: "#0a2a4a" });
+    if (st > 0.8 && Math.floor(g.clock * 2.2) % 2 === 0) {
+      var msg = g.gamepad ? "PRESS A TO PLAY AGAIN" : g.isTouch ? "TAP TO PLAY AGAIN" : "PRESS ENTER TO PLAY AGAIN";
+      g.text(msg, W / 2, 162, { align: "center", color: "#ffffff", outline: "#0a2a4a" });
+    }
+  }
+
+  // ------------------------------------------------------------------ run
+  var g0;
+  Arcade.run({
+    id: "sky-hopper",
+    title: "Sky Hopper",
+    tagline: "Flap. Breathe. Flap again.",
+    accent: "#6fd3ff",
+    width: W,
+    height: H,
+    bg: "#0a2a4a",
+    touch: "tap",
+    customOver: true,
+    controls: [["SPACE/CLICK/TAP", "FLAP"], ["P", "PAUSE"]],
+
+    init: function (g) {
+      g0 = g;
+      buildScenery(g);
+      groundX = 0;
+      resetRun(true);
+    },
+    start: function (g) {
+      bestBefore = g.best;
+      resetRun(false);
+    },
+    attract: function (g, dt) {
+      aiFlap(g);
+      step(g, dt);
+    },
+    update: function (g, dt) {
+      var i = g.input;
+      var press = i.pressed("a") || i.pressed("up") || i.pressed("start");
+      if (phase === "ready") {
+        if (press) {
+          phase = "play";
+          spawnPillar(W + 40);
+          flap(g);
+        }
+      } else if (phase === "play" && press) flap(g);
+      step(g, dt);
+    },
+    draw: function (g, ctx) {
+      ctx.save();
+      ctx.setTransform(1, 0, 0, 1, 0, 0);
+      ctx.fillStyle = "#0a2a4a";
+      ctx.fillRect(0, 0, g.canvas.width, g.canvas.height);
+      ctx.restore();
+      drawWorld(g, ctx);
+      if (g.state === "play" || g.state === "pause") {
+        if (phase === "ready") drawReady(g, ctx, g.clock);
+        else drawScore(g, ctx);
+      }
+      if (g.state === "over") drawOver(g, ctx);
+    },
+  });
+})();
+</script>
+</body>
+</html>

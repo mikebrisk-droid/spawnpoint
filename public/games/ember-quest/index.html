@@ -1,0 +1,2053 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover,user-scalable=no">
+<title>Ember Quest</title>
+</head>
+<body>
+<script src="../_shared/arcade.js"></script>
+<script src="data.js"></script>
+<script>
+(function () {
+  "use strict";
+
+  var EQ = window.EQ;
+  var W = 320, H = 180, TS = 16, COLS = 20, ROWS = 10, TOP = 20;
+  var PW = COLS * TS, PH = ROWS * TS;
+  var OUT = "#0f1a0f";
+  var GR = { base: "#4f9a3e", dark: "#2f5d2a", mid: "#3f8034", light: "#7fbf4d" };
+  var PATH = { base: "#c4955c", dark: "#8a5a3c", light: "#dcb07a" };
+  var WATER = { deep: "#2f7fd0", base: "#4aa6f0", light: "#5ab9ff", foam: "#c8ecff" };
+  var TREE = { dark: "#1f4a22", mid: "#2f6a2c", light: "#4f8f3a", hi: "#7fbf4d" };
+  var WOOD = { dark: "#5a3a24", mid: "#8a5a3c", light: "#b07a4c" };
+  var CAVE = { floor: "#4a3a2c", speck: "#3a2c21", pebble: "#5e4a38", wall: "#6a5442", mortar: "#3a2c22", top: "#8a7056" };
+  var AMBER = "#f5b13d", SKY = "#5ab9ff";
+  var SOLID = { T: 1, b: 1, w: 1, r: 1, H: 1, d: 1, F: 1, o: 1, S: 1, "#": 1, L: 1, X: 1, t: 1, P: 1, k: 1, B: 1 };
+  var DIRS = { up: [0, -1], down: [0, 1], left: [-1, 0], right: [1, 0] };
+  var HERO_BOX = { x: 3, y: 9, w: 10, h: 6 };
+  var LEVELS = [0, 10, 25, 45, 70];
+  var STATS = {
+    slime: { hp: 2, xp: 3, speed: 66, box: [2, 6, 12, 9] },
+    amber: { hp: 3, xp: 5, speed: 82, box: [2, 6, 12, 9] },
+    bat: { hp: 1, xp: 4, speed: 52, box: [2, 5, 12, 8] },
+  };
+
+  var g, S;
+  var roomCache = {};
+  var spr = {};
+  var dark, darkCtx;
+
+  // ------------------------------------------------------------------ utils
+  function cnv(w, h) {
+    var c = document.createElement("canvas");
+    c.width = Math.max(1, w);
+    c.height = Math.max(1, h);
+    return c;
+  }
+  function hash(a, b, c) {
+    var h = (a * 374761393 + b * 668265263 + (c || 0) * 1442695041) | 0;
+    h = Math.imul(h ^ (h >>> 13), 1274126177);
+    return ((h ^ (h >>> 16)) >>> 0) / 4294967296;
+  }
+  function R(x, a, b, w, h, c) {
+    x.fillStyle = c;
+    x.fillRect(a, b, w, h);
+  }
+  function pdisc(x, cx, cy, r, c) {
+    x.fillStyle = c;
+    var y0 = Math.floor(cy - r), y1 = Math.ceil(cy + r);
+    for (var y = y0; y <= y1; y++) {
+      var dy = y + 0.5 - cy;
+      var s = r * r - dy * dy;
+      if (s < 0) continue;
+      var hw = Math.sqrt(s);
+      var a = Math.round(cx - hw), b = Math.round(cx + hw);
+      if (b > a) x.fillRect(a, y, b - a, 1);
+    }
+  }
+  function hexA(hex, a) {
+    var n = parseInt(hex.slice(1), 16);
+    return "rgba(" + (n >> 16) + "," + ((n >> 8) & 255) + "," + (n & 255) + "," + a + ")";
+  }
+  function overlap(ax, ay, aw, ah, bx, by, bw, bh) {
+    return ax < bx + bw && ax + aw > bx && ay < by + bh && ay + ah > by;
+  }
+  function pixelLine(x, x0, y0, x1, y1, c) {
+    x.fillStyle = c;
+    x0 = Math.round(x0); y0 = Math.round(y0); x1 = Math.round(x1); y1 = Math.round(y1);
+    var dx = Math.abs(x1 - x0), dy = -Math.abs(y1 - y0), sx = x0 < x1 ? 1 : -1, sy = y0 < y1 ? 1 : -1, err = dx + dy;
+    for (var i = 0; i < 64; i++) {
+      x.fillRect(x0, y0, 1, 1);
+      if (x0 === x1 && y0 === y1) break;
+      var e2 = 2 * err;
+      if (e2 >= dy) { err += dy; x0 += sx; }
+      if (e2 <= dx) { err += dx; y0 += sy; }
+    }
+  }
+
+  // ------------------------------------------------------------------ tiles
+  function mapOf(key) { return EQ.ROOMS[key].map; }
+  function chAt(map, tx, ty) {
+    if (tx < 0) tx = 0;
+    if (ty < 0) ty = 0;
+    if (tx >= COLS) tx = COLS - 1;
+    if (ty >= ROWS) ty = ROWS - 1;
+    return map[ty][tx];
+  }
+
+  function paintGrass(x, px, py, tx, ty) {
+    R(x, px, py, TS, TS, GR.base);
+    if ((tx + ty) % 2 === 0) R(x, px, py, TS, TS, "rgba(255,255,160,0.025)");
+    for (var i = 0; i < 4; i++) {
+      var gx = px + 1 + Math.floor(hash(tx, ty, 10 + i) * 13);
+      var gy = py + 2 + Math.floor(hash(tx, ty, 20 + i) * 12);
+      var k = hash(tx, ty, 30 + i);
+      if (k < 0.45) {
+        R(x, gx, gy, 1, 2, GR.mid);
+        R(x, gx + 2, gy, 1, 2, GR.mid);
+        R(x, gx + 1, gy + 1, 1, 2, GR.dark);
+      } else if (k < 0.75) {
+        R(x, gx, gy, 1, 1, GR.light);
+        R(x, gx + 1, gy - 1, 1, 1, GR.light);
+      } else R(x, gx, gy, 1, 1, GR.dark);
+    }
+  }
+  function paintFlowers(x, px, py, tx, ty) {
+    paintGrass(x, px, py, tx, ty);
+    var cols = ["#ffffff", AMBER, SKY, "#ff8fb0"];
+    for (var i = 0; i < 3; i++) {
+      var fx = px + 2 + Math.floor(hash(tx, ty, 40 + i) * 11);
+      var fy = py + 2 + Math.floor(hash(tx, ty, 50 + i) * 11);
+      var c = cols[Math.floor(hash(tx, ty, 60 + i) * cols.length)];
+      R(x, fx, fy + 2, 1, 2, GR.dark);
+      R(x, fx - 1, fy, 3, 1, c);
+      R(x, fx, fy - 1, 1, 3, c);
+      R(x, fx, fy, 1, 1, "#fff6b0");
+    }
+  }
+  function paintPath(x, px, py, tx, ty, map) {
+    R(x, px, py, TS, TS, PATH.base);
+    for (var i = 0; i < 5; i++) {
+      var gx = px + Math.floor(hash(tx, ty, 70 + i) * 15);
+      var gy = py + Math.floor(hash(tx, ty, 80 + i) * 15);
+      R(x, gx, gy, i < 2 ? 2 : 1, 1, i % 2 ? PATH.light : PATH.dark);
+    }
+    var isP = function (c) { return c === ":" || c === "S" || c === "=" || c === "C" || c === "L"; };
+    // Soft grass borders where the path ends.
+    for (var j = 0; j < TS; j++) {
+      var jag = hash(tx * 7 + j, ty, 90) < 0.5 ? 1 : 2;
+      if (!isP(chAt(map, tx, ty - 1)) && ty > 0) R(x, px + j, py, 1, jag, GR.base);
+      if (!isP(chAt(map, tx, ty + 1)) && ty < ROWS - 1) R(x, px + j, py + TS - jag, 1, jag, GR.base);
+      if (!isP(chAt(map, tx - 1, ty)) && tx > 0) R(x, px, py + j, jag, 1, GR.base);
+      if (!isP(chAt(map, tx + 1, ty)) && tx < COLS - 1) R(x, px + TS - jag, py + j, jag, 1, GR.base);
+    }
+  }
+  function paintWater(x, px, py, tx, ty, map) {
+    R(x, px, py, TS, TS, WATER.base);
+    R(x, px, py + 8, TS, 8, hexA(WATER.deep, 0.35));
+    var land = function (c) { return c !== "w" && c !== "="; };
+    if (land(chAt(map, tx, ty - 1))) {
+      R(x, px, py, TS, 3, "rgba(15,26,15,0.35)");
+      R(x, px, py + 3, TS, 1, WATER.foam);
+    }
+    if (land(chAt(map, tx, ty + 1)) && ty < ROWS - 1) R(x, px, py + 15, TS, 1, WATER.foam);
+    if (land(chAt(map, tx - 1, ty)) && tx > 0) R(x, px, py, 1, TS, WATER.foam);
+    if (land(chAt(map, tx + 1, ty)) && tx < COLS - 1) R(x, px + 15, py, 1, TS, WATER.foam);
+  }
+  function paintBridge(x, px, py) {
+    R(x, px, py, TS, TS, WATER.base);
+    R(x, px, py + 2, TS, 12, WOOD.mid);
+    for (var i = 0; i < 4; i++) {
+      R(x, px + i * 4, py + 2, 1, 12, WOOD.dark);
+      R(x, px + i * 4 + 1, py + 3, 2, 1, WOOD.light);
+    }
+    R(x, px, py + 1, TS, 2, WOOD.dark);
+    R(x, px, py + 13, TS, 2, WOOD.dark);
+    R(x, px, py + 15, TS, 1, "rgba(0,0,0,0.25)");
+  }
+  function paintTree(x, px, py, tx, ty) {
+    var cx = px + 8, cy = py + 6.5;
+    R(x, px + 2, py + 13, 12, 3, "rgba(15,26,15,0.35)");
+    R(x, px + 6, py + 11, 4, 5, OUT);
+    R(x, px + 7, py + 11, 2, 4, WOOD.mid);
+    pdisc(x, cx, cy + 0.5, 7.8, OUT);
+    pdisc(x, cx, cy, 7, TREE.dark);
+    pdisc(x, cx - 0.6, cy - 0.8, 5.8, TREE.mid);
+    pdisc(x, cx - 1.6, cy - 2, 3.6, TREE.light);
+    var v = hash(tx, ty, 5);
+    R(x, cx - 4 + Math.round(v * 2), cy - 4, 2, 1, TREE.hi);
+    R(x, cx - 2, cy - 5, 1, 1, TREE.hi);
+    R(x, cx + 2, cy + 2, 2, 1, TREE.dark);
+    R(x, cx - 5, cy + 1, 1, 1, TREE.light);
+  }
+  function paintRock(x, px, py, tx, ty) {
+    R(x, px + 3, py + 13, 11, 2, "rgba(15,26,15,0.35)");
+    pdisc(x, px + 8, py + 9, 6.6, OUT);
+    pdisc(x, px + 8, py + 8.6, 5.8, "#7d7a68");
+    pdisc(x, px + 7, py + 7.6, 4, "#a3a08a");
+    R(x, px + 5, py + 5, 2, 1, "#d4d1b8");
+    R(x, px + 9, py + 11, 3, 1, "#5a5848");
+  }
+  function paintRoof(x, px, py, tx, ty, map) {
+    R(x, px, py, TS, TS, "#a83228");
+    for (var r = 0; r < 4; r++) {
+      var yy = py + r * 4;
+      R(x, px, yy + 3, TS, 1, "#7a2018");
+      for (var k = (r % 2) * 3; k < TS; k += 6) R(x, px + k, yy, 1, 3, "#8e2a20");
+      R(x, px, yy, TS, 1, "#c94a3a");
+    }
+    if (chAt(map, tx, ty - 1) !== "r") {
+      R(x, px, py, TS, 2, "#5e1810");
+      R(x, px, py + 2, TS, 1, "#e0604a");
+    }
+    if (chAt(map, tx - 1, ty) !== "r") R(x, px, py, 1, TS, OUT);
+    if (chAt(map, tx + 1, ty) !== "r") R(x, px + 15, py, 1, TS, OUT);
+    R(x, px, py + 14, TS, 2, "#5e1810");
+  }
+  function paintWall(x, px, py, tx, ty, map, door) {
+    R(x, px, py, TS, TS, "#ead6a6");
+    R(x, px, py, TS, 2, "rgba(0,0,0,0.25)");
+    R(x, px, py + 14, TS, 2, WOOD.dark);
+    if (chAt(map, tx - 1, ty) !== "H" && chAt(map, tx - 1, ty) !== "d") R(x, px, py, 2, TS, WOOD.dark);
+    if (chAt(map, tx + 1, ty) !== "H" && chAt(map, tx + 1, ty) !== "d") R(x, px + 14, py, 2, TS, WOOD.dark);
+    if (door) {
+      R(x, px + 4, py + 3, 8, 13, OUT);
+      R(x, px + 5, py + 4, 6, 12, "#6a4228");
+      R(x, px + 7, py + 4, 1, 12, "#5a3420");
+      R(x, px + 9, py + 10, 1, 1, AMBER);
+      R(x, px + 3, py + 15, 10, 1, WOOD.mid);
+    } else {
+      R(x, px + 4, py + 4, 8, 7, WOOD.dark);
+      R(x, px + 5, py + 5, 6, 5, SKY);
+      R(x, px + 5, py + 5, 2, 2, "#c8ecff");
+      R(x, px + 7, py + 5, 1, 5, WOOD.dark);
+      R(x, px + 5, py + 7, 6, 1, WOOD.dark);
+      R(x, px + 3, py + 11, 10, 1, WOOD.mid);
+    }
+  }
+  function paintFence(x, px, py, tx, ty) {
+    paintGrass(x, px, py, tx, ty);
+    R(x, px, py + 5, TS, 2, WOOD.mid);
+    R(x, px, py + 10, TS, 2, WOOD.mid);
+    R(x, px, py + 7, TS, 1, WOOD.dark);
+    R(x, px, py + 12, TS, 1, WOOD.dark);
+    R(x, px + 6, py + 2, 4, 13, OUT);
+    R(x, px + 7, py + 3, 2, 11, WOOD.light);
+  }
+  function paintSign(x, px, py, tx, ty) {
+    R(x, px + 7, py + 8, 2, 7, WOOD.dark);
+    R(x, px + 4, py + 14, 8, 2, "rgba(15,26,15,0.35)");
+    R(x, px + 1, py + 2, 14, 8, OUT);
+    R(x, px + 2, py + 3, 12, 6, WOOD.light);
+    R(x, px + 2, py + 8, 12, 1, WOOD.mid);
+    R(x, px + 4, py + 4, 8, 1, WOOD.dark);
+    R(x, px + 4, py + 6, 6, 1, WOOD.dark);
+  }
+  function paintCliff(x, px, py, tx, ty, map) {
+    var isC = function (c) { return c === "#" || c === "C"; };
+    R(x, px, py, TS, TS, "#4a2e1a");
+    for (var r = 0; r < 3; r++) {
+      var off = ((ty * 3 + r) % 2) * 4 + Math.floor(hash(tx, ty, 160 + r) * 3);
+      for (var k = -1; k < 3; k++) {
+        var bx = px + off + k * 7 - 3, by = py + r * 5 + 1;
+        var x0 = Math.max(px, bx), x1 = Math.min(px + TS, bx + 6);
+        if (x1 <= x0) continue;
+        var tone = hash(tx * 5 + k, ty * 3 + r, 170);
+        R(x, x0, by, x1 - x0, 4, tone < 0.3 ? "#7a4e32" : tone < 0.7 ? "#8a5a3c" : "#956446");
+        R(x, x0, by, x1 - x0, 1, "#b07a4c");
+        if (bx >= px) R(x, bx, by, 1, 4, "#a06a44");
+      }
+    }
+    if (!isC(chAt(map, tx, ty - 1)) && ty > 0) {
+      R(x, px, py, TS, 3, "#5aa043");
+      R(x, px, py, TS, 1, "#7fbf4d");
+      R(x, px, py + 3, TS, 1, OUT);
+      for (var j = 0; j < 4; j++) R(x, px + 1 + Math.floor(hash(tx, ty, 180 + j) * 14), py + 3, 1, 2, "#3f8034");
+    }
+    if (!isC(chAt(map, tx, ty + 1)) && ty < ROWS - 1) {
+      R(x, px, py + 13, TS, 3, "#3a2212");
+      R(x, px, py + 12, TS, 1, "#5a3a24");
+    }
+    if (!isC(chAt(map, tx - 1, ty))) {
+      R(x, px, py, 2, TS, "#3a2212");
+      R(x, px + 2, py, 1, TS, "#5a3a24");
+    }
+  }
+  function paintCaveMouth(x, px, py, tx, ty, map) {
+    paintCliff(x, px, py, tx, ty, map);
+    R(x, px + 1, py + 3, 14, 13, "#3a2418");
+    R(x, px + 3, py + 1, 10, 2, "#3a2418");
+    R(x, px + 3, py + 4, 10, 12, "#05070a");
+    R(x, px + 2, py + 6, 12, 10, "#05070a");
+    R(x, px + 4, py + 3, 8, 1, "#05070a");
+  }
+  function paintCaveFloor(x, px, py, tx, ty) {
+    R(x, px, py, TS, TS, CAVE.floor);
+    for (var i = 0; i < 5; i++) {
+      var gx = px + Math.floor(hash(tx, ty, 130 + i) * 15);
+      var gy = py + Math.floor(hash(tx, ty, 140 + i) * 15);
+      R(x, gx, gy, i === 0 ? 2 : 1, 1, i % 2 ? CAVE.speck : CAVE.pebble);
+    }
+    if (hash(tx, ty, 150) < 0.15) {
+      var cx = px + 3 + Math.floor(hash(tx, ty, 151) * 8);
+      R(x, cx, py + 6, 3, 1, CAVE.speck);
+      R(x, cx + 3, py + 7, 2, 1, CAVE.speck);
+    }
+  }
+  function paintCaveWall(x, px, py, tx, ty, map) {
+    R(x, px, py, TS, TS, CAVE.mortar);
+    for (var r = 0; r < 4; r++) {
+      var off = (r + ty) % 2 ? 4 : 0;
+      for (var k = -1; k < 2; k++) {
+        var bx = px + off + k * 8;
+        var x0 = Math.max(px, bx), x1 = Math.min(px + TS, bx + 7);
+        if (x1 <= x0) continue;
+        R(x, x0, py + r * 4, x1 - x0, 3, CAVE.wall);
+        R(x, x0, py + r * 4, x1 - x0, 1, "#6a5442");
+      }
+    }
+    var below = chAt(map, tx, ty + 1);
+    if (below !== "X" && below !== "t" && ty < ROWS - 1) {
+      R(x, px, py + 13, TS, 3, "#241a13");
+      R(x, px, py + 12, TS, 1, CAVE.top);
+    }
+    var above = chAt(map, tx, ty - 1);
+    if (above !== "X" && above !== "t" && ty > 0) R(x, px, py, TS, 1, CAVE.top);
+  }
+  function paintPillar(x, px, py, tx, ty) {
+    paintCaveFloor(x, px, py, tx, ty);
+    R(x, px + 2, py + 12, 13, 3, "rgba(0,0,0,0.4)");
+    R(x, px + 3, py + 1, 10, 14, OUT);
+    R(x, px + 4, py + 2, 8, 12, "#6a5848");
+    R(x, px + 4, py + 2, 2, 12, "#8a7460");
+    R(x, px + 10, py + 2, 2, 12, "#4a3a2c");
+    R(x, px + 3, py + 1, 10, 2, "#9a8470");
+    R(x, px + 3, py + 13, 10, 2, "#4a3a2c");
+  }
+  function paintStairs(x, px, py, tx, ty) {
+    paintCaveFloor(x, px, py, tx, ty);
+    R(x, px + 1, py + 1, 14, 14, OUT);
+    for (var i = 0; i < 4; i++) {
+      R(x, px + 2, py + 2 + i * 3, 12, 3, i % 2 ? "#8a7058" : "#9a8068");
+      R(x, px + 2, py + 4 + i * 3, 12, 1, "#4a3a2c");
+    }
+    R(x, px + 2, py + 2, 12, 1, "#c8b090");
+  }
+
+  function buildRoom(key) {
+    var room = EQ.ROOMS[key];
+    var map = room.map;
+    var c = cnv(PW, PH);
+    var x = c.getContext("2d");
+    var tx, ty, ch, px, py;
+    // Ground pass.
+    for (ty = 0; ty < ROWS; ty++) {
+      for (tx = 0; tx < COLS; tx++) {
+        ch = map[ty][tx];
+        px = tx * TS;
+        py = ty * TS;
+        if (room.cave) {
+          if (ch === "X" || ch === "t") paintCaveWall(x, px, py, tx, ty, map);
+          else if (ch === "P") paintPillar(x, px, py, tx, ty);
+          else if (ch === "U") paintStairs(x, px, py, tx, ty);
+          else paintCaveFloor(x, px, py, tx, ty);
+        } else if (ch === ":" || ch === "L") paintPath(x, px, py, tx, ty, map);
+        else if (ch === "w") paintWater(x, px, py, tx, ty, map);
+        else if (ch === "=") paintBridge(x, px, py);
+        else if (ch === '"') paintFlowers(x, px, py, tx, ty);
+        else if (ch === "#") paintCliff(x, px, py, tx, ty, map);
+        else if (ch === "C") paintCaveMouth(x, px, py, tx, ty, map);
+        else if (ch === "r") paintRoof(x, px, py, tx, ty, map);
+        else if (ch === "H") paintWall(x, px, py, tx, ty, map, false);
+        else if (ch === "d") paintWall(x, px, py, tx, ty, map, true);
+        else if (ch === "F") paintFence(x, px, py, tx, ty);
+        else if (ch === "S") {
+          var under = chAt(map, tx - 1, ty) === ":" || chAt(map, tx + 1, ty) === ":";
+          if (under) paintPath(x, px, py, tx, ty, map);
+          else paintGrass(x, px, py, tx, ty);
+        } else paintGrass(x, px, py, tx, ty);
+      }
+    }
+    // Object pass (in row order so canopies overlap naturally).
+    for (ty = 0; ty < ROWS; ty++) {
+      for (tx = 0; tx < COLS; tx++) {
+        ch = map[ty][tx];
+        px = tx * TS;
+        py = ty * TS;
+        if (ch === "T") paintTree(x, px, py, tx, ty);
+        else if (ch === "o") paintRock(x, px, py, tx, ty);
+        else if (ch === "S") paintSign(x, px, py, tx, ty);
+      }
+    }
+    // Soft shadows under house walls.
+    for (ty = 0; ty < ROWS - 1; ty++) {
+      for (tx = 0; tx < COLS; tx++) {
+        ch = map[ty][tx];
+        if ((ch === "H" || ch === "d") && map[ty + 1][tx] !== "H") R(x, tx * TS, (ty + 1) * TS, TS, 3, "rgba(15,26,15,0.28)");
+      }
+    }
+    return c;
+  }
+  function roomLayer(key) {
+    if (!roomCache[key]) roomCache[key] = buildRoom(key);
+    return roomCache[key];
+  }
+
+  // ------------------------------------------------------------------ sprites
+  function makeSprites() {
+    var P = EQ.PAL;
+    spr.hero = {};
+    Object.keys(EQ.HERO).forEach(function (k) { spr.hero[k] = g.sprite(EQ.HERO[k], P.hero); });
+    spr.slime = { a: g.sprite(EQ.SLIME.a, P.slime), b: g.sprite(EQ.SLIME.b, P.slime) };
+    spr.amber = { a: g.sprite(EQ.SLIME.a, P.amber), b: g.sprite(EQ.SLIME.b, P.amber) };
+    var white = { o: "#ffffff", b: "#ffffff", B: "#ffffff", w: "#ffffff", e: "#ffffff" };
+    spr.slimeWhite = { a: g.sprite(EQ.SLIME.a, white), b: g.sprite(EQ.SLIME.b, white) };
+    spr.bat = { a: g.sprite(EQ.BAT.a, P.bat), b: g.sprite(EQ.BAT.b, P.bat) };
+    spr.batWhite = { a: g.sprite(EQ.BAT.a, white), b: g.sprite(EQ.BAT.b, white) };
+    spr.npc = {};
+    Object.keys(EQ.NPC_SPRITES).forEach(function (k) { spr.npc[k] = g.sprite(EQ.NPC_SPRITES[k], P[k]); });
+    spr.item = {};
+    Object.keys(EQ.ITEMS).forEach(function (k) { spr.item[k] = g.sprite(EQ.ITEMS[k], EQ.ITEM_PAL); });
+    var hp = { o: OUT, r: "#e8443a", w: "#ffd0c8", g: "#3a4a3a", y: AMBER };
+    spr.hud = {};
+    Object.keys(EQ.HUD_ICONS).forEach(function (k) { spr.hud[k] = g.sprite(EQ.HUD_ICONS[k], hp); });
+    // Bush.
+    var b = cnv(TS, TS), bx = b.getContext("2d");
+    R(bx, 2, 12, 12, 3, "rgba(15,26,15,0.35)");
+    pdisc(bx, 8, 9, 6.6, OUT);
+    pdisc(bx, 8, 8.6, 5.8, "#3a7a30");
+    pdisc(bx, 7, 7.6, 3.8, "#5aa043");
+    R(bx, 5, 5, 2, 1, GR.light);
+    R(bx, 9, 6, 1, 1, GR.light);
+    R(bx, 10, 11, 2, 1, "#2a5a24");
+    R(bx, 4, 10, 1, 1, "#ff8fb0");
+    spr.bush = b;
+    // Chest (closed / open).
+    spr.chest = [chestSprite(false), chestSprite(true)];
+    // Gate (closed) & boss door (closed).
+    var gt = cnv(TS, TS), gx = gt.getContext("2d");
+    R(gx, 0, 0, TS, TS, "#2a1a10");
+    for (var i = 0; i < 4; i++) {
+      R(gx, 1 + i * 4, 0, 2, TS, "#8a9098");
+      R(gx, 1 + i * 4, 0, 1, TS, "#c0c6ce");
+    }
+    R(gx, 0, 3, TS, 2, "#5a5f66");
+    R(gx, 0, 11, TS, 2, "#5a5f66");
+    R(gx, 5, 6, 6, 5, AMBER);
+    R(gx, 7, 7, 2, 3, OUT);
+    spr.gate = gt;
+    var bd = cnv(TS, TS), dx = bd.getContext("2d");
+    R(dx, 0, 0, TS, TS, "#3a2418");
+    R(dx, 1, 0, 14, TS, "#5a3420");
+    for (i = 0; i < 4; i++) R(dx, 1 + i * 4, 0, 1, TS, "#4a2a18");
+    R(dx, 0, 3, TS, 2, "#c47f1e");
+    R(dx, 0, 11, TS, 2, "#c47f1e");
+    spr.bossDoor = bd;
+    spr.ember = emberSprite();
+  }
+  function chestSprite(open) {
+    var c = cnv(TS, TS), x = c.getContext("2d");
+    R(x, 1, 13, 14, 3, "rgba(0,0,0,0.35)");
+    R(x, 1, 5, 14, 10, OUT);
+    R(x, 2, 6, 12, 8, WOOD.mid);
+    R(x, 2, 10, 12, 4, WOOD.dark);
+    if (open) {
+      R(x, 1, 1, 14, 5, OUT);
+      R(x, 2, 2, 12, 3, WOOD.light);
+      R(x, 3, 6, 10, 3, "#1a0e08");
+    } else {
+      R(x, 2, 6, 12, 1, WOOD.light);
+      R(x, 1, 9, 14, 1, OUT);
+      R(x, 6, 8, 4, 4, AMBER);
+      R(x, 7, 9, 2, 2, OUT);
+    }
+    R(x, 2, 6, 1, 8, AMBER);
+    R(x, 13, 6, 1, 8, AMBER);
+    return c;
+  }
+  function emberSprite() {
+    return g.sprite(
+      [
+        "....oo....",
+        "...oyyo...",
+        "..oyYyyo..",
+        "..oywyyo..",
+        ".oyywwyyo.",
+        "oyywwwwyyo",
+        "oyywwwwyyo",
+        "oYyywwyyYo",
+        ".oYyyyyYo.",
+        "..oooooo..",
+      ],
+      { o: "#7a2a08", y: AMBER, Y: "#ff7a2a", w: "#fff6c8" }
+    );
+  }
+
+  // ------------------------------------------------------------------ music
+  var NOTE = function (m) { return 440 * Math.pow(2, (m - 69) / 12); };
+  var TRACKS = {
+    field: {
+      bpm: 116,
+      voices: [
+        { type: "square", vol: 0.032, len: 0.85, notes: [72, 76, 79, 76, 81, 79, 76, 72, 74, 77, 81, 77, 79, 0, 76, 74, 72, 76, 79, 84, 83, 81, 79, 76, 77, 76, 74, 71, 72, 0, 0, 0] },
+        { type: "triangle", vol: 0.075, len: 1.6, notes: [48, 0, 48, 0, 43, 0, 43, 0, 41, 0, 41, 0, 43, 0, 43, 0, 45, 0, 45, 0, 40, 0, 40, 0, 41, 0, 43, 0, 48, 0, 48, 0] },
+      ],
+    },
+    cave: {
+      bpm: 84,
+      voices: [
+        { type: "triangle", vol: 0.05, len: 1.4, notes: [57, 60, 64, 60, 55, 59, 64, 59, 53, 57, 60, 57, 52, 56, 59, 56] },
+        { type: "sine", vol: 0.06, len: 7.5, notes: [45, 0, 0, 0, 0, 0, 0, 0, 41, 0, 0, 0, 0, 0, 0, 0] },
+      ],
+    },
+    boss: {
+      bpm: 150,
+      voices: [
+        { type: "sawtooth", vol: 0.03, len: 0.8, notes: [45, 45, 57, 45, 45, 45, 55, 43, 41, 41, 53, 41, 40, 40, 44, 52] },
+        { type: "square", vol: 0.026, len: 0.9, notes: [69, 0, 72, 0, 76, 0, 74, 72, 71, 0, 0, 69, 68, 0, 71, 0] },
+      ],
+    },
+  };
+  var Music = {
+    name: null, step: 0, nextT: 0,
+    play: function (name) {
+      if (this.name === name) return;
+      this.name = name;
+      this.step = 0;
+      this.nextT = 0;
+    },
+    stop: function () { this.name = null; },
+    update: function () {
+      if (!this.name || S.demo) return;
+      var A = g.audio;
+      if (!A) return;
+      var ac = A.ctx, now = ac.currentTime;
+      var tr = TRACKS[this.name];
+      var spb = 60 / tr.bpm / 2;
+      if (this.nextT < now) this.nextT = now + 0.06;
+      var guard = 0;
+      while (this.nextT < now + 0.22 && guard++ < 16) {
+        for (var v = 0; v < tr.voices.length; v++) {
+          var vo = tr.voices[v];
+          var n = vo.notes[this.step % vo.notes.length];
+          if (n) playNote(ac, A.out, this.nextT, NOTE(n), spb * vo.len, vo.type, vo.vol);
+        }
+        this.step++;
+        this.nextT += spb;
+      }
+    },
+  };
+  function playNote(ac, out, t, f, dur, type, vol) {
+    try {
+      var o = ac.createOscillator();
+      var gn = ac.createGain();
+      o.type = type;
+      o.frequency.setValueAtTime(f, t);
+      gn.gain.setValueAtTime(0.0001, t);
+      gn.gain.exponentialRampToValueAtTime(vol, t + 0.01);
+      gn.gain.exponentialRampToValueAtTime(vol * 0.5, t + dur * 0.5);
+      gn.gain.exponentialRampToValueAtTime(0.0001, t + dur);
+      o.connect(gn);
+      gn.connect(out);
+      o.start(t);
+      o.stop(t + dur + 0.02);
+    } catch (e) { /* ignore */ }
+  }
+
+  // ------------------------------------------------------------------ sfx
+  function sfx(name) {
+    if (S.demo) return;
+    switch (name) {
+      case "swing": g.noise({ dur: 0.07, vol: 0.16, filter: 3500, to: 900 }); g.tone({ freq: 880, to: 420, dur: 0.06, vol: 0.08, type: "triangle" }); break;
+      case "hit": g.tone({ freq: 320, to: 110, dur: 0.08, vol: 0.3, type: "square" }); g.noise({ dur: 0.05, vol: 0.25, filter: 4000 }); break;
+      case "kill": g.noise({ dur: 0.22, vol: 0.3, filter: 2400, to: 300 }); g.tone({ freq: 500, to: 80, dur: 0.18, vol: 0.2, type: "square" }); break;
+      case "hurt": g.tone({ freq: 240, to: 90, dur: 0.2, vol: 0.32, type: "sawtooth" }); g.noise({ dur: 0.1, vol: 0.2, filter: 1500 }); break;
+      case "coin": g.sfx("coin"); break;
+      case "heart": g.tone({ freq: 660, dur: 0.06, vol: 0.25, type: "triangle" }); g.tone({ freq: 990, dur: 0.1, vol: 0.25, type: "triangle", delay: 0.06 }); break;
+      case "bush": g.noise({ dur: 0.12, vol: 0.22, filter: 5000, to: 1200 }); break;
+      case "blip": g.tone({ freq: 520 + g.rand() * 80, dur: 0.025, vol: 0.06, type: "square" }); break;
+      case "open": [523, 659, 784, 1047].forEach(function (f, i) { g.tone({ freq: f, dur: 0.12, vol: 0.25, type: "square", delay: i * 0.09 }); }); break;
+      case "unlock": g.noise({ dur: 0.18, vol: 0.35, filter: 1200, to: 300 }); g.tone({ freq: 140, to: 70, dur: 0.2, vol: 0.3, type: "square" }); g.tone({ freq: 880, dur: 0.08, vol: 0.2, type: "triangle", delay: 0.18 }); break;
+      case "locked": g.tone({ freq: 160, dur: 0.08, vol: 0.2, type: "square" }); g.tone({ freq: 120, dur: 0.1, vol: 0.2, type: "square", delay: 0.08 }); break;
+      case "level": [392, 523, 659, 784, 1047].forEach(function (f, i) { g.tone({ freq: f, dur: 0.14, vol: 0.28, type: "square", delay: i * 0.08 }); }); break;
+      case "slam": g.noise({ dur: 0.5, vol: 0.55, filter: 700, to: 60 }); g.tone({ freq: 90, to: 35, dur: 0.4, vol: 0.4, type: "square" }); break;
+      case "roar": g.tone({ freq: 140, to: 55, dur: 0.9, vol: 0.32, type: "sawtooth" }); g.noise({ dur: 0.7, vol: 0.3, filter: 900, to: 200 }); break;
+      case "fire": g.tone({ freq: 520, to: 180, dur: 0.16, vol: 0.18, type: "sawtooth" }); break;
+      case "deflect": g.tone({ freq: 1400, to: 900, dur: 0.06, vol: 0.2, type: "triangle" }); break;
+      case "step": g.noise({ dur: 0.03, vol: 0.05, filter: 900 }); break;
+    }
+  }
+
+  // ------------------------------------------------------------------ state
+  function newState(demo) {
+    return {
+      demo: demo,
+      room: "o:0,0",
+      roomData: EQ.ROOMS["o:0,0"],
+      hero: { x: 9 * TS, y: 6 * TS, dir: "down", walkT: 0, moving: false, attackT: 0, swing: 0, invT: 0, kbx: 0, kby: 0, kbT: 0, holdT: 0 },
+      hp: 6, maxHp: 6, lvl: 1, xp: 0, coins: 0, keys: 0, bossKey: false, lives: 3, kills: 0,
+      flags: { chests: {}, gateOpen: false, bossDoorOpen: false, bossDead: false, boughtHeart: false },
+      visited: {},
+      hasEmber: false,
+      enemies: [], items: [], shots: [], waves: [], npcs: [],
+      cut: {},
+      trans: null,
+      dialog: null,
+      banner: null,
+      hitStop: 0,
+      dead: 0,
+      win: 0,
+      sealed: false,
+      boss: null,
+      entry: { room: "o:0,0", x: 9 * TS, y: 6 * TS },
+      bumpT: 0,
+      ai: { t: 0, tx: 0, ty: 0, respawn: 0 },
+      swingId: 0,
+      emberDrop: null,
+      objective: "",
+    };
+  }
+
+  function objective() {
+    if (S.hasEmber) return "RETURN TO GLORY";
+    if (S.flags.bossDead) return "TAKE THE EMBER";
+    if (S.bossKey || S.flags.bossDoorOpen) return "DEFEAT THE GUARDIAN";
+    if (S.flags.gateOpen) return "FIND THE GUARDIAN'S KEY";
+    if (S.keys > 0) return "OPEN THE CAVE GATE (EAST)";
+    return "FIND THE KEY IN THE WOODS";
+  }
+
+  function enterRoom(key, hx, hy, dir) {
+    S.room = key;
+    S.roomData = EQ.ROOMS[key];
+    S.enemies = [];
+    S.items = [];
+    S.shots = [];
+    S.waves = [];
+    S.cut = {};
+    S.boss = null;
+    S.sealed = false;
+    S.emberDrop = null;
+    var h = S.hero;
+    h.x = hx;
+    h.y = hy;
+    if (dir) h.dir = dir;
+    h.kbT = 0;
+    S.entry = { room: key, x: hx, y: hy, dir: h.dir };
+    var room = S.roomData;
+    (room.enemies || []).forEach(function (e) { spawnEnemy(e.type, e.x * TS, e.y * TS); });
+    (room.items || []).forEach(function (it) {
+      var id = key + ":item:" + it.x + "," + it.y;
+      if (!S.flags.chests[id]) S.items.push({ type: it.type, x: it.x * TS + 4, y: it.y * TS + 4, z: 0, vz: 0, t: 0, perm: id });
+    });
+    S.npcs = (room.npcs || []).map(function (n) { return { id: n.id, x: n.x * TS, y: n.y * TS, t: g.rand() * 3 }; });
+    if (room.boss) {
+      if (!S.flags.bossDead) startBoss();
+      else if (!S.hasEmber) S.emberDrop = { x: 152, y: 64, t: 0 };
+    }
+    if (!S.demo) {
+      Music.play(room.boss && !S.flags.bossDead ? "boss" : room.cave ? "cave" : "field");
+      if (!S.visited[key]) {
+        S.visited[key] = true;
+        S.banner = { text: room.name, sub: objective(), t: 0 };
+      }
+    }
+  }
+
+  function spawnEnemy(type, x, y) {
+    var st = STATS[type];
+    S.enemies.push({
+      type: type, x: x, y: y, hp: st.hp, maxHp: st.hp, vx: 0, vy: 0, t: g.rand() * 1.2, state: type === "bat" ? (S.roomData.cave ? "sleep" : "fly") : "idle",
+      hurtT: 0, kbx: 0, kby: 0, kbT: 0, hitSwing: -1, z: 0, phase: g.rand() * 6, homeX: x, homeY: y, retreat: 0,
+    });
+  }
+
+  // ------------------------------------------------------------------ collision
+  function solidTile(tx, ty, enemy) {
+    if (enemy && (tx < 0 || ty < 0 || tx >= COLS || ty >= ROWS)) return true;
+    var ch = chAt(S.roomData.map, tx, ty);
+    if (S.sealed && ty >= ROWS - 1 && (tx === 9 || tx === 10)) return true;
+    if (ch === "b") return !S.cut[tx + "," + ty];
+    if (ch === "L") return !S.flags.gateOpen;
+    if (ch === "B") return !S.flags.bossDoorOpen;
+    if (enemy && (ch === "C" || ch === "U")) return true;
+    return !!SOLID[ch];
+  }
+  function boxBlocked(x, y, w, h, enemy) {
+    var x0 = Math.floor(x / TS), x1 = Math.floor((x + w - 0.01) / TS);
+    var y0 = Math.floor(y / TS), y1 = Math.floor((y + h - 0.01) / TS);
+    for (var ty = y0; ty <= y1; ty++) for (var tx = x0; tx <= x1; tx++) if (solidTile(tx, ty, enemy)) return true;
+    return false;
+  }
+  function heroBlocked(x, y) {
+    var bx = x + HERO_BOX.x, by = y + HERO_BOX.y;
+    if (boxBlocked(bx, by, HERO_BOX.w, HERO_BOX.h, false)) return true;
+    for (var i = 0; i < S.npcs.length; i++) {
+      var n = S.npcs[i];
+      if (overlap(bx, by, HERO_BOX.w, HERO_BOX.h, n.x + 2, n.y + 7, 12, 10)) return true;
+    }
+    return false;
+  }
+  function moveHero(dx, dy) {
+    var h = S.hero;
+    var k;
+    if (dx) {
+      if (!heroBlocked(h.x + dx, h.y)) h.x += dx;
+      else {
+        bump(dx > 0 ? 1 : -1, 0);
+        if (!dy) {
+          for (k = 1; k <= 6; k++) {
+            if (!heroBlocked(h.x + dx, h.y - k)) { if (!heroBlocked(h.x, h.y - 0.75)) h.y -= 0.75; break; }
+            if (!heroBlocked(h.x + dx, h.y + k)) { if (!heroBlocked(h.x, h.y + 0.75)) h.y += 0.75; break; }
+          }
+        }
+      }
+    }
+    if (dy) {
+      if (!heroBlocked(h.x, h.y + dy)) h.y += dy;
+      else {
+        bump(0, dy > 0 ? 1 : -1);
+        if (!dx) {
+          for (k = 1; k <= 6; k++) {
+            if (!heroBlocked(h.x - k, h.y + dy)) { if (!heroBlocked(h.x - 0.75, h.y)) h.x -= 0.75; break; }
+            if (!heroBlocked(h.x + k, h.y + dy)) { if (!heroBlocked(h.x + 0.75, h.y)) h.x += 0.75; break; }
+          }
+        }
+      }
+    }
+  }
+  function moveEnemy(e, dx, dy, box) {
+    var bx = e.x + box[0], by = e.y + box[1];
+    var hit = false;
+    if (dx) {
+      if (!boxBlocked(bx + dx, by, box[2], box[3], true)) e.x += dx;
+      else hit = true;
+    }
+    bx = e.x + box[0];
+    if (dy) {
+      if (!boxBlocked(bx, by + dy, box[2], box[3], true)) e.y += dy;
+      else hit = true;
+    }
+    return hit;
+  }
+
+  // Walking into a locked gate or door with the right key opens it.
+  function bump(dx, dy) {
+    if (S.bumpT > 0 || S.demo) return;
+    var h = S.hero;
+    var cx = h.x + 8 + dx * 9, cy = h.y + 12 + dy * 8;
+    var tx = Math.floor(cx / TS), ty = Math.floor(cy / TS);
+    var ch = chAt(S.roomData.map, tx, ty);
+    if (ch === "L" && !S.flags.gateOpen) {
+      S.bumpT = 0.8;
+      if (S.keys > 0) {
+        S.keys--;
+        S.flags.gateOpen = true;
+        sfx("unlock");
+        g.shake(2, 0.2);
+        g.burst(tx * TS + 8, TOP + ty * TS + 8, { n: 18, colors: ["#c0c6ce", AMBER, "#ffffff"], speed: 70, life: 0.5 });
+        say([["THE CAVE GATE GROANS OPEN."]]);
+      } else {
+        sfx("locked");
+        flashBanner("LOCKED. A KEY IS NEEDED.");
+      }
+    } else if (ch === "B" && !S.flags.bossDoorOpen) {
+      S.bumpT = 0.8;
+      if (S.bossKey) {
+        S.bossKey = false;
+        S.flags.bossDoorOpen = true;
+        sfx("unlock");
+        g.shake(3, 0.3);
+        g.burst(tx * TS + 8, TOP + ty * TS + 8, { n: 24, colors: [AMBER, "#ff7a2a", "#ffffff"], speed: 90, life: 0.6 });
+        say([["THE GUARDIAN'S DOOR SLIDES OPEN..."]]);
+      } else {
+        sfx("locked");
+        flashBanner("SEALED. FIND THE GUARDIAN'S KEY.");
+      }
+    }
+  }
+
+  function flashBanner(text) {
+    S.banner = { text: text, sub: "", t: 0, small: true };
+  }
+
+  // ------------------------------------------------------------------ dialog
+  function say(pages, done) {
+    S.dialog = { pages: pages, page: 0, shown: 0, done: done || null, blip: 0 };
+  }
+  function updateDialog(dt) {
+    var d = S.dialog;
+    var txt = d.pages[d.page].join("\n");
+    if (d.shown < txt.length) {
+      var before = Math.floor(d.shown);
+      d.shown = Math.min(txt.length, d.shown + dt * 48);
+      if (Math.floor(d.shown / 3) !== Math.floor(before / 3)) sfx("blip");
+    }
+    if (g.input.pressed("a") || g.input.pressed("start") || g.pointer.pressed) {
+      if (d.shown < txt.length) d.shown = txt.length;
+      else if (d.page < d.pages.length - 1) {
+        d.page++;
+        d.shown = 0;
+      } else {
+        S.dialog = null;
+        if (d.done) d.done();
+      }
+    }
+  }
+
+  // ------------------------------------------------------------------ interaction
+  function facingTile() {
+    var h = S.hero, d = DIRS[h.dir];
+    var cx = h.x + 8 + d[0] * 12, cy = h.y + 12 + d[1] * 11;
+    return { tx: Math.floor(cx / TS), ty: Math.floor(cy / TS), cx: cx, cy: cy };
+  }
+  function tryInteract() {
+    var h = S.hero, f = facingTile();
+    // NPCs.
+    for (var i = 0; i < S.npcs.length; i++) {
+      var n = S.npcs[i];
+      if (Math.abs(n.x + 8 - f.cx) < 13 && Math.abs(n.y + 10 - f.cy) < 13) {
+        talkTo(n);
+        return true;
+      }
+    }
+    var room = S.roomData;
+    var ch = chAt(room.map, f.tx, f.ty);
+    var key = f.tx + "," + f.ty;
+    if (ch === "S" && room.signs && room.signs[key]) {
+      say([room.signs[key]]);
+      return true;
+    }
+    if (ch === "k" && room.chests && room.chests[key]) {
+      var id = S.room + ":" + key;
+      if (!S.flags.chests[id]) openChest(id, room.chests[key], f.tx, f.ty);
+      else say([["IT'S EMPTY."]]);
+      return true;
+    }
+    return false;
+  }
+  function talkTo(n) {
+    var def = EQ.NPCS[n.id];
+    var h = S.hero;
+    n.face = h.x + 8 < n.x + 8 ? -1 : 1;
+    var pages = def.talk(S);
+    var buy = def.after === "buyHeart" && !S.flags.boughtHeart && S.coins >= 30;
+    say(pages, function () {
+      if (buy) {
+        S.coins -= 30;
+        S.flags.boughtHeart = true;
+        S.maxHp += 2;
+        S.hp = S.maxHp;
+        sfx("level");
+        g.burst(h.x + 8, TOP + h.y + 4, { n: 24, colors: ["#e8443a", "#ffd0c8", "#ffffff"], speed: 80, life: 0.7 });
+      }
+    });
+  }
+  function openChest(id, def, tx, ty) {
+    S.flags.chests[id] = true;
+    sfx("open");
+    g.burst(tx * TS + 8, TOP + ty * TS + 4, { n: 20, colors: [AMBER, "#fff6c8", "#ffffff"], speed: 70, life: 0.6 });
+    var h = S.hero;
+    h.holdT = 1.6;
+    if (def.item === "key") {
+      S.keys++;
+      h.holdItem = "key";
+      say([["YOU FOUND THE CAVE KEY!", "IT SHOULD OPEN THE GATE TO THE EAST."]]);
+    } else if (def.item === "bosskey") {
+      S.bossKey = true;
+      h.holdItem = "bosskey";
+      say([["YOU FOUND THE GUARDIAN'S KEY!", "A GREAT DOOR WAITS TO THE EAST."]]);
+    } else if (def.item === "coins") {
+      S.coins += def.amount;
+      g.addScore(def.amount * 10);
+      h.holdItem = "coin0";
+      say([["YOU FOUND " + def.amount + " COINS!"]]);
+    }
+  }
+
+  // ------------------------------------------------------------------ combat
+  function swordBox() {
+    var h = S.hero;
+    switch (h.dir) {
+      case "right": return [h.x + 11, h.y + 2, 15, 14];
+      case "left": return [h.x - 10, h.y + 2, 15, 14];
+      case "up": return [h.x + 1, h.y - 9, 14, 15];
+      default: return [h.x + 1, h.y + 10, 14, 15];
+    }
+  }
+  function damage() {
+    return S.lvl >= 5 ? 3 : S.lvl >= 3 ? 2 : 1;
+  }
+  function hitEnemy(e, dmg) {
+    var h = S.hero;
+    e.hp -= dmg;
+    e.hurtT = 0.22;
+    var ex = e.x + 8 - (h.x + 8), ey = e.y + 10 - (h.y + 10);
+    var l = Math.sqrt(ex * ex + ey * ey) || 1;
+    e.kbx = (ex / l) * 210;
+    e.kby = (ey / l) * 210;
+    e.kbT = 0.16;
+    if (e.state === "sleep") e.state = "fly";
+    S.hitStop = 0.045;
+    sfx("hit");
+    g.burst(e.x + 8, TOP + e.y + 10, { n: 8, colors: ["#ffffff", AMBER], speed: 90, life: 0.25 });
+    if (e.hp <= 0) killEnemy(e);
+  }
+  function killEnemy(e) {
+    e.dead = true;
+    S.kills++;
+    sfx("kill");
+    var col = e.type === "bat" ? ["#8a5a3c", "#5a3a24", "#ffd84a"] : e.type === "amber" ? [AMBER, "#c47f1e", "#fff1c8"] : [SKY, "#2f7fc4", "#e8f6ff"];
+    g.burst(e.x + 8, TOP + e.y + 10, { n: 22, colors: col, speed: 100, life: 0.5, drag: 0.85 });
+    if (S.demo) return;
+    gainXp(STATS[e.type].xp);
+    g.addScore(STATS[e.type].xp * 10);
+    var r = g.rand();
+    var wantHeart = S.hp < S.maxHp ? 0.28 : 0.08;
+    if (r < wantHeart) dropItem("heart", e.x + 4, e.y + 6);
+    else if (r < wantHeart + 0.5) dropItem("coin", e.x + 4, e.y + 6);
+  }
+  function dropItem(type, x, y) {
+    if (S.items.length > 30) return;
+    S.items.push({ type: type, x: x, y: y, z: 0, vz: 90, t: 0 });
+  }
+  function gainXp(n) {
+    S.xp += n;
+    while (S.lvl < LEVELS.length && S.xp >= LEVELS[S.lvl]) {
+      S.lvl++;
+      S.maxHp += 2;
+      S.hp = S.maxHp;
+      sfx("level");
+      S.banner = { text: "LEVEL UP!", sub: "LV " + S.lvl + (S.lvl === 3 || S.lvl === 5 ? " · SWORD POWER UP" : " · +1 HEART"), t: 0, gold: true };
+      g.flash(AMBER, 0.2, 0.25);
+      var h = S.hero;
+      g.burst(h.x + 8, TOP + h.y + 8, { n: 30, colors: [AMBER, "#fff6c8", "#ffffff"], speed: 110, life: 0.8 });
+    }
+  }
+  function hurtHero(dmg, fromX, fromY) {
+    var h = S.hero;
+    if (h.invT > 0 || S.dead > 0 || S.win > 0) return;
+    if (S.demo) {
+      h.invT = 0.8;
+      return;
+    }
+    S.hp = Math.max(0, S.hp - dmg);
+    h.invT = 1.1;
+    var ex = h.x + 8 - fromX, ey = h.y + 10 - fromY;
+    var l = Math.sqrt(ex * ex + ey * ey) || 1;
+    h.kbx = (ex / l) * 170;
+    h.kby = (ey / l) * 170;
+    h.kbT = 0.16;
+    sfx("hurt");
+    g.shake(3, 0.2);
+    g.flash("#e8443a", 0.15, 0.3);
+    S.hitStop = 0.06;
+    if (S.hp <= 0) {
+      S.dead = 0.001;
+      Music.stop();
+      g.tone({ freq: 400, to: 60, dur: 1.0, vol: 0.3, type: "triangle" });
+    }
+  }
+
+  // ------------------------------------------------------------------ boss
+  function startBoss() {
+    S.sealed = true;
+    S.boss = { x: 160, y: 64, hp: 24, maxHp: 24, state: "intro", t: 0, flash: 0, vx: 0, vy: 0, phase2: false, arms: 0, shake: 0, hitSwing: -1, glow: 0 };
+    if (!S.demo) {
+      S.banner = { text: "THE STONE GUARDIAN", sub: "STOP IT. TAKE BACK THE EMBER!", t: 0, gold: true };
+      sfx("roar");
+      g.shake(4, 0.8);
+    }
+  }
+  function bossBox() {
+    var b = S.boss;
+    return [b.x - 13, b.y - 12, 26, 26];
+  }
+  function updateBoss(dt) {
+    var b = S.boss, h = S.hero;
+    if (!b) return;
+    b.t += dt;
+    b.flash = Math.max(0, b.flash - dt);
+    b.glow = Math.max(0, b.glow - dt);
+    var hx = h.x + 8, hy = h.y + 10;
+    var dx = hx - b.x, dy = hy - b.y, dist = Math.sqrt(dx * dx + dy * dy) || 1;
+    var fast = b.phase2 ? 1.35 : 1;
+    if (b.state === "dying") {
+      b.shake = 2;
+      if (Math.floor(b.t * 10) !== Math.floor((b.t - dt) * 10)) {
+        g.burst(b.x + g.rand(-14, 14), TOP + b.y + g.rand(-14, 14), { n: 14, colors: [AMBER, "#ff7a2a", "#fff6c8", "#7a6048"], speed: 110, life: 0.5 });
+        sfx("hit");
+        g.shake(3, 0.15);
+      }
+      if (b.t > 2) {
+        g.burst(b.x, TOP + b.y, { n: 60, colors: [AMBER, "#ff7a2a", "#fff6c8", "#ffffff"], speed: 170, life: 1 });
+        g.flash("#fff6c8", 0.4, 0.6);
+        g.shake(6, 0.5);
+        sfx("slam");
+        S.flags.bossDead = true;
+        S.sealed = false;
+        S.emberDrop = { x: b.x - 5, y: b.y - 5, t: 0 };
+        S.boss = null;
+        g.addScore(2000);
+        Music.play("cave");
+      }
+      return;
+    }
+    // Movement with knock-back.
+    if (b.kbT > 0) {
+      b.kbT -= dt;
+      bossMove(b.kbx * dt, b.kby * dt);
+    }
+    if (b.state === "intro") {
+      b.arms = Math.sin(b.t * 12) * 0.5 + 0.5;
+      if (b.t > 1.6) setBoss("walk");
+    } else if (b.state === "walk") {
+      b.arms = 0;
+      var sp = 30 * fast;
+      bossMove((dx / dist) * sp * dt, (dy / dist) * sp * dt);
+      if (b.t > 1.5 / fast) setBoss(dist < 70 || g.chance(0.4) ? "windup" : "aim");
+    } else if (b.state === "windup") {
+      b.arms = Math.min(1, b.t / 0.5);
+      b.shake = 1;
+      if (b.t > 0.65 / fast) {
+        b.shake = 0;
+        S.waves.push({ x: b.x, y: b.y + 8, r: 10, t: 0, hit: false });
+        if (b.phase2) S.waves.push({ x: b.x, y: b.y + 8, r: -24, t: 0, hit: false });
+        sfx("slam");
+        g.shake(5, 0.3);
+        g.burst(b.x, TOP + b.y + 14, { n: 26, colors: ["#7a6048", "#a8754c", "#3b2d23"], speed: 120, life: 0.5, gravity: 200 });
+        setBoss("recover");
+      }
+    } else if (b.state === "recover") {
+      b.arms = Math.max(0, 1 - b.t * 3);
+      if (b.t > 0.8 / fast) setBoss(g.chance(0.5) ? "aim" : "walk");
+    } else if (b.state === "aim") {
+      b.glow = 0.2;
+      if (b.t > 0.55 / fast) {
+        var n = b.phase2 ? 5 : 3;
+        var base = Math.atan2(dy, dx);
+        for (var i = 0; i < n; i++) {
+          var a = base + (i - (n - 1) / 2) * 0.32;
+          S.shots.push({ x: b.x, y: b.y + 2, vx: Math.cos(a) * 92, vy: Math.sin(a) * 92, t: 0 });
+        }
+        sfx("fire");
+        setBoss("recover");
+      }
+    }
+    // Phase two: summon bats once.
+    if (!b.phase2 && b.hp <= b.maxHp / 2) {
+      b.phase2 = true;
+      setBoss("intro");
+      b.t = 0.6;
+      sfx("roar");
+      g.shake(5, 0.6);
+      g.flash("#ff7a2a", 0.25, 0.3);
+      spawnEnemy("bat", 2 * TS, 1 * TS);
+      spawnEnemy("bat", 17 * TS, 1 * TS);
+      S.enemies.forEach(function (e) { if (e.type === "bat") e.state = "fly"; });
+      S.banner = { text: "THE GUARDIAN IS ENRAGED!", sub: "", t: 0, small: true };
+    }
+    // Contact.
+    var bb = bossBox();
+    if (overlap(h.x + 4, h.y + 5, 8, 10, bb[0] + 3, bb[1] + 3, bb[2] - 6, bb[3] - 6)) hurtHero(2, b.x, b.y);
+  }
+  function setBoss(s) {
+    S.boss.state = s;
+    S.boss.t = 0;
+  }
+  function bossMove(dx, dy) {
+    var b = S.boss;
+    var nx = b.x + dx, ny = b.y + dy;
+    if (!boxBlocked(nx - 12, b.y - 4, 24, 16, true)) b.x = nx;
+    if (!boxBlocked(b.x - 12, ny - 4, 24, 16, true)) b.y = ny;
+  }
+  function hitBoss(dmg) {
+    var b = S.boss, h = S.hero;
+    if (b.state === "dying" || b.state === "intro" && !b.phase2 && b.t < 1.2) return;
+    b.hp -= dmg;
+    b.flash = 0.15;
+    var ex = b.x - (h.x + 8), ey = b.y - (h.y + 10), l = Math.sqrt(ex * ex + ey * ey) || 1;
+    b.kbx = (ex / l) * 90;
+    b.kby = (ey / l) * 90;
+    b.kbT = 0.1;
+    S.hitStop = 0.06;
+    sfx("hit");
+    g.shake(2, 0.1);
+    g.burst(h.x + 8 + DIRS[h.dir][0] * 14, TOP + h.y + 10 + DIRS[h.dir][1] * 12, { n: 10, colors: ["#ffffff", AMBER, "#a8754c"], speed: 100, life: 0.3 });
+    if (b.hp <= 0) {
+      b.hp = 0;
+      setBoss("dying");
+      sfx("roar");
+      S.enemies.forEach(function (e) { if (!e.dead) killEnemy(e); });
+      S.shots.length = 0;
+      S.waves.length = 0;
+    }
+  }
+
+  // ------------------------------------------------------------------ update
+  function update(dt) {
+    var h = S.hero;
+    if (S.banner) {
+      S.banner.t += dt;
+      if (S.banner.t > (S.banner.small ? 1.8 : 2.4)) S.banner = null;
+    }
+    if (!S.demo) Music.update();
+    if (S.hitStop > 0) {
+      S.hitStop -= dt;
+      return;
+    }
+    if (S.trans) {
+      updateTransition(dt);
+      return;
+    }
+    if (S.dialog) {
+      updateDialog(dt);
+      return;
+    }
+    if (S.dead > 0) {
+      S.dead += dt;
+      if (S.dead > 1.6) respawn();
+      return;
+    }
+    if (S.win > 0) {
+      S.win += dt;
+      if (S.win > 1.2 && !S.winSaid) {
+        S.winSaid = true;
+        say([["YOU RECLAIMED THE EMBER!", "ITS WARMTH FILLS THE CAVE..."], ["EMBER VILLAGE WILL BURN BRIGHT AGAIN.", "THANK YOU, HERO!"]], function () { finish(); });
+      }
+      return;
+    }
+    S.bumpT = Math.max(0, S.bumpT - dt);
+    if (h.holdT > 0) h.holdT -= dt;
+
+    // ---- hero input
+    var ix = 0, iy = 0;
+    if (S.demo) {
+      var ai = demoAI(dt);
+      ix = ai[0];
+      iy = ai[1];
+      if (ai[2] && h.attackT <= 0) startAttack();
+    } else {
+      ix = g.input.x;
+      iy = g.input.y;
+      if (Math.abs(ix) < 0.25) ix = 0;
+      if (Math.abs(iy) < 0.25) iy = 0;
+      if (g.input.pressed("a")) {
+        if (!tryInteract() && h.attackT <= 0) startAttack();
+      } else if (g.input.pressed("start")) tryInteract();
+      if (g.pointer.pressed && !g.isTouch && h.attackT <= 0) startAttack();
+    }
+    if (h.attackT > 0) h.attackT -= dt;
+    if (h.invT > 0) h.invT -= dt;
+
+    var speed = 74;
+    if (h.attackT > 0.06) speed = 18;
+    var mag = Math.sqrt(ix * ix + iy * iy);
+    if (mag > 1) {
+      ix /= mag;
+      iy /= mag;
+    }
+    h.moving = mag > 0.1;
+    if (h.moving && h.attackT <= 0) {
+      if (Math.abs(ix) > Math.abs(iy) + 0.1) h.dir = ix > 0 ? "right" : "left";
+      else if (Math.abs(iy) > Math.abs(ix) + 0.1) h.dir = iy > 0 ? "down" : "up";
+      else if (!(DIRS[h.dir][0] === Math.sign(ix) && ix) && !(DIRS[h.dir][1] === Math.sign(iy) && iy)) h.dir = Math.abs(ix) >= Math.abs(iy) ? (ix > 0 ? "right" : "left") : iy > 0 ? "down" : "up";
+    }
+    if (h.kbT > 0) {
+      h.kbT -= dt;
+      moveHero(h.kbx * dt, 0);
+      moveHero(0, h.kby * dt);
+    } else if (h.moving) {
+      moveHero(ix * speed * dt, iy * speed * dt);
+      h.walkT += dt;
+    }
+
+    // ---- sword
+    if (h.attackT > 0.07) {
+      var sb = swordBox();
+      for (var i = 0; i < S.enemies.length; i++) {
+        var e = S.enemies[i];
+        if (e.dead || e.hitSwing === S.swingId) continue;
+        var bx = STATS[e.type].box;
+        if (overlap(sb[0], sb[1], sb[2], sb[3], e.x + bx[0], e.y + bx[1] - e.z, bx[2], bx[3])) {
+          e.hitSwing = S.swingId;
+          hitEnemy(e, damage());
+        }
+      }
+      if (S.boss && S.boss.hitSwing !== S.swingId) {
+        var bb = bossBox();
+        if (overlap(sb[0], sb[1], sb[2], sb[3], bb[0], bb[1], bb[2], bb[3])) {
+          S.boss.hitSwing = S.swingId;
+          hitBoss(damage());
+        }
+      }
+      for (i = S.shots.length - 1; i >= 0; i--) {
+        var s = S.shots[i];
+        if (overlap(sb[0], sb[1], sb[2], sb[3], s.x - 4, s.y - 4, 8, 8)) {
+          S.shots.splice(i, 1);
+          sfx("deflect");
+          g.burst(s.x, TOP + s.y, { n: 10, colors: [AMBER, "#fff6c8"], speed: 80, life: 0.3 });
+        }
+      }
+      cutBushes(sb);
+    }
+
+    // ---- enemies
+    for (i = 0; i < S.enemies.length; i++) updateEnemy(S.enemies[i], dt);
+    for (i = S.enemies.length - 1; i >= 0; i--) if (S.enemies[i].dead) S.enemies.splice(i, 1);
+    if (S.boss) updateBoss(dt);
+    updateShots(dt);
+
+    // ---- items
+    for (i = S.items.length - 1; i >= 0; i--) {
+      var it = S.items[i];
+      it.t += dt;
+      if (it.vz || it.z > 0) {
+        it.vz -= 320 * dt;
+        it.z = Math.max(0, it.z + it.vz * dt);
+        if (it.z === 0 && it.vz < 0) it.vz = Math.abs(it.vz) > 40 ? -it.vz * 0.4 : 0;
+      }
+      if (!it.perm && it.t > 12) {
+        S.items.splice(i, 1);
+        continue;
+      }
+      // Coins drift toward the hero when close.
+      var cx = h.x + 8 - (it.x + 4), cy = h.y + 10 - (it.y + 4);
+      var d2 = cx * cx + cy * cy;
+      if (it.type === "coin" && d2 < 900 && it.t > 0.3) {
+        var dl = Math.sqrt(d2) || 1;
+        it.x += (cx / dl) * 60 * dt;
+        it.y += (cy / dl) * 60 * dt;
+      }
+      if (it.t > 0.25 && overlap(h.x + 3, h.y + 4, 10, 12, it.x, it.y, 8, 8)) {
+        pickup(it);
+        S.items.splice(i, 1);
+      }
+    }
+
+    // ---- NPCs idle
+    for (i = 0; i < S.npcs.length; i++) S.npcs[i].t += dt;
+
+    // ---- ember pickup
+    if (S.emberDrop) {
+      S.emberDrop.t += dt;
+      var ed = S.emberDrop;
+      if (!S.demo && overlap(h.x + 3, h.y + 4, 10, 12, ed.x, ed.y, 10, 10)) {
+        S.emberDrop = null;
+        S.hasEmber = true;
+        S.win = 0.001;
+        h.holdT = 99;
+        h.holdItem = "ember";
+        h.dir = "down";
+        Music.stop();
+        g.sfx("win");
+        g.flash(AMBER, 0.5, 0.5);
+        g.burst(h.x + 8, TOP + h.y, { n: 60, colors: [AMBER, "#ff7a2a", "#fff6c8", "#ffffff"], speed: 140, life: 1 });
+      }
+    }
+
+    // ---- portals & room edges
+    if (!S.demo) checkExits();
+    else {
+      h.x = g.clamp(h.x, 0, PW - 16);
+      h.y = g.clamp(h.y, 0, PH - 16);
+    }
+  }
+
+  function startAttack() {
+    var h = S.hero;
+    h.attackT = 0.24;
+    S.swingId++;
+    sfx("swing");
+  }
+
+  function cutBushes(sb) {
+    var x0 = Math.floor(sb[0] / TS), x1 = Math.floor((sb[0] + sb[2]) / TS);
+    var y0 = Math.floor(sb[1] / TS), y1 = Math.floor((sb[1] + sb[3]) / TS);
+    for (var ty = y0; ty <= y1; ty++) {
+      for (var tx = x0; tx <= x1; tx++) {
+        if (tx < 0 || ty < 0 || tx >= COLS || ty >= ROWS) continue;
+        if (S.roomData.map[ty][tx] !== "b" || S.cut[tx + "," + ty]) continue;
+        S.cut[tx + "," + ty] = true;
+        sfx("bush");
+        g.burst(tx * TS + 8, TOP + ty * TS + 8, { n: 14, colors: ["#3a7a30", "#5aa043", GR.light], speed: 70, life: 0.5, gravity: 120 });
+        if (!S.demo) {
+          var r = g.rand();
+          if (r < 0.35) dropItem("coin", tx * TS + 4, ty * TS + 4);
+          else if (r < 0.5 && S.hp < S.maxHp) dropItem("heart", tx * TS + 4, ty * TS + 4);
+        }
+      }
+    }
+  }
+
+  function pickup(it) {
+    var h = S.hero;
+    if (it.perm) S.flags.chests[it.perm] = true;
+    if (it.type === "coin") {
+      S.coins++;
+      g.addScore(10);
+      sfx("coin");
+      g.burst(it.x + 4, TOP + it.y + 4, { n: 6, colors: [AMBER, "#fff6c8"], speed: 50, life: 0.3 });
+    } else if (it.type === "heart") {
+      S.hp = Math.min(S.maxHp, S.hp + 2);
+      sfx("heart");
+      g.burst(it.x + 4, TOP + it.y + 4, { n: 8, colors: ["#e8443a", "#ffd0c8"], speed: 50, life: 0.3 });
+    }
+  }
+
+  function updateEnemy(e, dt) {
+    if (e.dead) return;
+    var h = S.hero;
+    var st = STATS[e.type];
+    e.t += dt;
+    e.hurtT = Math.max(0, e.hurtT - dt);
+    var hx = h.x + 8, hy = h.y + 10;
+    var ex = e.x + 8, ey = e.y + 10;
+    var dx = hx - ex, dy = hy - ey, dist = Math.sqrt(dx * dx + dy * dy) || 1;
+    if (e.kbT > 0) {
+      e.kbT -= dt;
+      if (e.type === "bat") {
+        e.x = g.clamp(e.x + e.kbx * dt, 0, PW - 16);
+        e.y = g.clamp(e.y + e.kby * dt, 0, PH - 16);
+      } else moveEnemy(e, e.kbx * dt, e.kby * dt, st.box);
+    } else if (e.type === "slime" || e.type === "amber") {
+      if (e.state === "idle") {
+        e.z = 0;
+        if (e.t > (e.type === "amber" ? 0.75 : 1.05)) {
+          var chase = dist < 110;
+          var a = chase ? Math.atan2(dy, dx) + g.rand(-0.5, 0.5) : g.rand(0, Math.PI * 2);
+          e.vx = Math.cos(a) * st.speed;
+          e.vy = Math.sin(a) * st.speed;
+          e.state = "hop";
+          e.t = 0;
+        }
+      } else {
+        var p = e.t / 0.36;
+        e.z = Math.sin(Math.min(1, p) * Math.PI) * 5;
+        if (moveEnemy(e, e.vx * dt, e.vy * dt, st.box)) {
+          e.vx *= -0.5;
+          e.vy *= -0.5;
+        }
+        if (p >= 1) {
+          e.state = "idle";
+          e.t = g.rand(0, 0.4);
+          e.z = 0;
+        }
+      }
+    } else if (e.type === "bat") {
+      if (e.state === "sleep") {
+        if (dist < 64) e.state = "fly";
+        e.z = 0;
+      } else {
+        e.phase += dt * 7;
+        var tx, ty;
+        if (e.retreat > 0) {
+          e.retreat -= dt;
+          tx = -dx;
+          ty = -dy;
+        } else if (dist < 120 || S.roomData.cave) {
+          tx = dx;
+          ty = dy;
+        } else {
+          tx = e.homeX + Math.cos(e.t) * 30 - e.x;
+          ty = e.homeY + Math.sin(e.t * 1.3) * 20 - e.y;
+        }
+        var tl = Math.sqrt(tx * tx + ty * ty) || 1;
+        var sp2 = st.speed * (S.boss ? 1.2 : 1);
+        e.vx = g.lerp(e.vx, (tx / tl) * sp2 + Math.cos(e.phase) * 35, Math.min(1, dt * 3));
+        e.vy = g.lerp(e.vy, (ty / tl) * sp2 + Math.sin(e.phase * 1.3) * 35, Math.min(1, dt * 3));
+        e.x = g.clamp(e.x + e.vx * dt, 0, PW - 16);
+        e.y = g.clamp(e.y + e.vy * dt, 0, PH - 16);
+        e.z = 4 + Math.sin(e.phase) * 2;
+      }
+    }
+    // Contact damage.
+    var b = st.box;
+    if (e.state !== "sleep" && overlap(h.x + 4, h.y + 5, 8, 10, e.x + b[0] + 1, e.y + b[1] + 1 - e.z * 0.5, b[2] - 2, b[3] - 2)) {
+      hurtHero(1, ex, ey);
+      if (e.type === "bat") e.retreat = 0.7;
+    }
+  }
+
+  function updateShots(dt) {
+    var h = S.hero;
+    for (var i = S.shots.length - 1; i >= 0; i--) {
+      var s = S.shots[i];
+      s.t += dt;
+      s.x += s.vx * dt;
+      s.y += s.vy * dt;
+      if (s.t > 4 || s.x < -8 || s.y < -8 || s.x > PW + 8 || s.y > PH + 8 || (s.t > 0.15 && solidTile(Math.floor(s.x / TS), Math.floor(s.y / TS), true) && chAt(S.roomData.map, Math.floor(s.x / TS), Math.floor(s.y / TS)) !== "_")) {
+        g.burst(s.x, TOP + s.y, { n: 6, colors: [AMBER, "#ff7a2a"], speed: 50, life: 0.25 });
+        S.shots.splice(i, 1);
+        continue;
+      }
+      if (overlap(h.x + 4, h.y + 5, 8, 10, s.x - 3, s.y - 3, 6, 6)) {
+        hurtHero(2, s.x, s.y);
+        S.shots.splice(i, 1);
+      }
+    }
+    for (i = S.waves.length - 1; i >= 0; i--) {
+      var w = S.waves[i];
+      w.t += dt;
+      w.r += 130 * dt;
+      if (w.r > 0 && !w.hit) {
+        var ddx = h.x + 8 - w.x, ddy = (h.y + 12 - w.y) * 1.6;
+        var d = Math.sqrt(ddx * ddx + ddy * ddy);
+        if (Math.abs(d - w.r) < 7) {
+          w.hit = true;
+          hurtHero(2, w.x, w.y);
+        }
+      }
+      if (w.r > 72) S.waves.splice(i, 1);
+    }
+  }
+
+  function demoAI(dt) {
+    var h = S.hero, ai = S.ai;
+    ai.t += dt;
+    // Unstick: if we wanted to move but made no progress, sidestep for a moment.
+    ai.chk = (ai.chk || 0) + dt;
+    if (ai.chk > 0.5) {
+      var moved = Math.abs(h.x - (ai.lx || 0)) + Math.abs(h.y - (ai.ly || 0));
+      if (moved < 2 && ai.wanted) {
+        ai.detour = 0.7;
+        ai.dx = g.pick([-1, 1]);
+        ai.dy = g.pick([-1, 1]);
+        ai.stuck = (ai.stuck || 0) + 1;
+        if (ai.stuck > 6) {
+          S.enemies.length = 0;
+          ai.stuck = 0;
+        }
+      } else if (moved >= 2) ai.stuck = 0;
+      ai.chk = 0;
+      ai.lx = h.x;
+      ai.ly = h.y;
+    }
+    if (ai.detour > 0) {
+      ai.detour -= dt;
+      ai.wanted = true;
+      return [ai.dx, ai.dy, false];
+    }
+    var res = demoSteer(dt);
+    ai.wanted = res[0] !== 0 || res[1] !== 0;
+    return res;
+  }
+  function demoSteer(dt) {
+    var h = S.hero, ai = S.ai;
+    var target = null, best = 1e9;
+    for (var i = 0; i < S.enemies.length; i++) {
+      var e = S.enemies[i];
+      var d = Math.abs(e.x - h.x) + Math.abs(e.y - h.y);
+      if (d < best) { best = d; target = e; }
+    }
+    if (!target) {
+      ai.respawn += dt;
+      if (ai.respawn > 2.5) {
+        ai.respawn = 0;
+        spawnEnemy(g.chance(0.5) ? "slime" : "amber", g.pick([5, 12, 14]) * TS, g.pick([3, 5, 8]) * TS);
+        spawnEnemy("slime", g.pick([6, 13, 16]) * TS, g.pick([3, 5, 8]) * TS);
+      }
+      if (ai.t > 1.4 || (!ai.tx && !ai.ty)) {
+        ai.t = 0;
+        ai.tx = g.pick([4, 9, 12, 15]) * TS;
+        ai.ty = g.pick([4, 5]) * TS;
+      }
+      var wx = ai.tx - h.x, wy = ai.ty - h.y;
+      return [Math.abs(wx) > 3 ? Math.sign(wx) : 0, Math.abs(wy) > 3 ? Math.sign(wy) : 0, false];
+    }
+    var dx = target.x - h.x, dy = target.y - h.y;
+    var close = Math.abs(dx) < 20 && Math.abs(dy) < 20;
+    if (close) {
+      h.dir = Math.abs(dx) > Math.abs(dy) ? (dx > 0 ? "right" : "left") : dy > 0 ? "down" : "up";
+      return [0, 0, g.chance(0.25)];
+    }
+    var mx = Math.abs(dx) > 10 ? Math.sign(dx) : 0, my = Math.abs(dy) > 10 ? Math.sign(dy) : 0;
+    return [mx, my, false];
+  }
+
+  // ------------------------------------------------------------------ rooms & transitions
+  function checkExits() {
+    var h = S.hero;
+    var cx = h.x + 8, cy = h.y + 12;
+    var tx = Math.floor(cx / TS), ty = Math.floor(cy / TS);
+    var ch = chAt(S.roomData.map, tx, ty);
+    if (ch === "C" && S.flags.gateOpen) {
+      startFade("d:0,1", 3 * TS, 7 * TS, "up");
+      return;
+    }
+    if (ch === "U") {
+      startFade("o:2,1", 16 * TS, 5 * TS, "down");
+      return;
+    }
+    var parts = S.room.split(":");
+    var xy = parts[1].split(",").map(Number);
+    var dir = null;
+    if (cx < 0) dir = [-1, 0];
+    else if (cx > PW) dir = [1, 0];
+    else if (cy - 4 < 0) dir = [0, -1];
+    else if (cy > PH) dir = [0, 1];
+    if (!dir) return;
+    var key = parts[0] + ":" + (xy[0] + dir[0]) + "," + (xy[1] + dir[1]);
+    if (!EQ.ROOMS[key]) {
+      h.x = g.clamp(h.x, -6, PW - 10);
+      h.y = g.clamp(h.y, -6, PH - 14);
+      return;
+    }
+    S.trans = { kind: "slide", dir: dir, t: 0, dur: 0.42, from: S.room, to: key, fromX: h.x, fromY: h.y };
+    S.enemies = [];
+    S.items = [];
+    S.shots = [];
+    S.waves = [];
+    S.npcs = [];
+  }
+  function startFade(key, x, y, dir) {
+    S.trans = { kind: "fade", t: 0, dur: 0.7, to: key, x: x, y: y, dir: dir, done: false };
+    sfx("step");
+    g.tone({ freq: 300, to: 120, dur: 0.3, vol: 0.15, type: "triangle" });
+  }
+  function updateTransition(dt) {
+    var tr = S.trans;
+    tr.t += dt;
+    if (tr.kind === "slide") {
+      if (tr.t >= tr.dur) {
+        var h = S.hero;
+        var nx = h.x - tr.dir[0] * (PW - 4);
+        var ny = h.y - tr.dir[1] * (PH - 6);
+        if (tr.dir[0]) nx = tr.dir[0] > 0 ? -4 : PW - 12;
+        if (tr.dir[1]) ny = tr.dir[1] > 0 ? -8 : PH - 16;
+        S.trans = null;
+        enterRoom(tr.to, nx, ny);
+      }
+    } else {
+      if (!tr.done && tr.t >= tr.dur / 2) {
+        tr.done = true;
+        enterRoom(tr.to, tr.x, tr.y, tr.dir);
+      }
+      if (tr.t >= tr.dur) S.trans = null;
+    }
+  }
+
+  function respawn() {
+    S.lives--;
+    if (S.lives <= 0) {
+      g.gameOver({ message: "YOU FELL...", sub: "LV " + S.lvl + "  ·  " + S.coins + " COINS  ·  " + S.kills + " FOES" });
+      return;
+    }
+    S.dead = 0;
+    S.hp = S.maxHp;
+    var e = S.entry;
+    S.hero.invT = 1.5;
+    if (S.boss) S.flags.bossDead = false;
+    enterRoom(e.room, e.x, e.y, e.dir);
+    S.banner = { text: "TRY AGAIN!", sub: S.lives + (S.lives === 1 ? " FLAME LEFT" : " FLAMES LEFT"), t: 0, small: false };
+  }
+
+  function finish() {
+    var secs = Math.floor(g.time);
+    var bonus = Math.max(0, 6000 - secs * 10);
+    g.addScore(5000 + bonus + S.lvl * 200);
+    var mm = Math.floor(secs / 60), ss = secs % 60;
+    g.gameOver({ win: true, message: "QUEST COMPLETE!", sub: "TIME " + mm + ":" + (ss < 10 ? "0" : "") + ss + "  ·  LV " + S.lvl + "  ·  " + S.coins + " COINS" });
+  }
+
+  // ------------------------------------------------------------------ drawing
+  function drawWorld(ctx, key, ox, oy, live) {
+    ctx.drawImage(roomLayer(key), ox, oy);
+    var room = EQ.ROOMS[key];
+    var map = room.map;
+    var t = g.clock;
+    for (var ty = 0; ty < ROWS; ty++) {
+      for (var tx = 0; tx < COLS; tx++) {
+        var ch = map[ty][tx];
+        var px = ox + tx * TS, py = oy + ty * TS;
+        if (ch === "w") {
+          var ph = Math.floor(t * 2 + hash(tx, ty, 3) * 4) % 4;
+          var wy = py + 5 + ((tx + ph) % 3) * 3;
+          R(ctx, px + 2 + ph * 2, wy, 4, 1, WATER.foam);
+          R(ctx, px + 9 - ph, wy + 4, 3, 1, hexA(WATER.foam, 0.6));
+        } else if (ch === "b") {
+          if (!live || !S.cut[tx + "," + ty]) ctx.drawImage(spr.bush, px, py);
+          else {
+            R(ctx, px + 5, py + 10, 6, 3, "#3a6a2a");
+            R(ctx, px + 6, py + 10, 1, 1, "#5aa043");
+          }
+        } else if (ch === "k") {
+          ctx.drawImage(spr.chest[S.flags.chests[key + ":" + tx + "," + ty] ? 1 : 0], px, py);
+        } else if (ch === "L") {
+          if (!S.flags.gateOpen) ctx.drawImage(spr.gate, px, py);
+          else {
+            R(ctx, px, py, TS, 3, "#5a5f66");
+            R(ctx, px, py, TS, 1, "#c0c6ce");
+          }
+        } else if (ch === "B") {
+          if (!S.flags.bossDoorOpen) {
+            ctx.drawImage(spr.bossDoor, px, py);
+            if (tx === 9) {
+              R(ctx, px + 12, py + 5, 8, 7, "#7a2a08");
+              R(ctx, px + 13, py + 6, 6, 5, AMBER);
+              R(ctx, px + 15, py + 7, 2, 3, "#fff6c8");
+            }
+          } else R(ctx, px, py, TS, TS, "#120c08");
+        } else if (ch === "t") {
+          var fl = Math.floor(t * 9 + tx * 3) % 3;
+          R(ctx, px + 7, py + 8, 2, 5, WOOD.dark);
+          R(ctx, px + 6, py + 7, 4, 2, "#8a9098");
+          R(ctx, px + 6, py + 2 + fl % 2, 4, 5 - (fl % 2), "#ff7a2a");
+          R(ctx, px + 7, py + 1 + fl, 2, 5 - fl, AMBER);
+          R(ctx, px + 7, py + 4, 2, 2, "#fff6c8");
+        }
+      }
+    }
+    if (live && S.sealed) {
+      for (var k = 9; k <= 10; k++) {
+        var bx = ox + k * TS, by = oy + (ROWS - 1) * TS;
+        R(ctx, bx, by, TS, TS, "#1a120c");
+        for (var j = 0; j < 4; j++) R(ctx, bx + 1 + j * 4, by, 2, TS, "#8a9098");
+      }
+    }
+  }
+
+  function drawHero(ctx, ox, oy) {
+    var h = S.hero;
+    if (h.invT > 0 && Math.floor(h.invT * 16) % 2 === 0 && S.dead <= 0) return;
+    var x = Math.round(ox + h.x), y = Math.round(oy + h.y);
+    // Shadow.
+    R(ctx, x + 3, y + 14, 10, 2, "rgba(15,26,15,0.35)");
+    if (S.dead > 0) {
+      var dirs = ["down", "left", "up", "right"];
+      var dd = dirs[Math.floor(S.dead * 10) % 4];
+      var img = dd === "up" ? spr.hero.up0 : dd === "down" ? spr.hero.down0 : spr.hero.side0;
+      ctx.globalAlpha = Math.max(0, 1 - S.dead / 1.4);
+      g.drawSprite(img, x, y, { flipX: dd === "left" });
+      ctx.globalAlpha = 1;
+      return;
+    }
+    var walk = h.moving && h.attackT <= 0 && Math.floor(h.walkT * 7) % 2 === 1;
+    var key = h.dir === "up" ? "up" : h.dir === "down" ? "down" : "side";
+    if (h.holdT > 0) key = "down";
+    var spriteImg = spr.hero[key + (walk ? "1" : "0")];
+    var behind = h.attackT > 0 && h.dir === "up";
+    if (behind) drawSword(ctx, x, y);
+    g.drawSprite(spriteImg, x, y, { flipX: h.dir === "left" && h.holdT <= 0 });
+    if (h.attackT > 0 && !behind) drawSword(ctx, x, y);
+    if (h.holdT > 0 && h.holdItem) {
+      var it = h.holdItem === "ember" ? spr.ember : spr.item[h.holdItem];
+      var bob = Math.round(Math.sin(g.clock * 6));
+      if (h.holdItem === "ember") glowAt(ctx, x + 8, y - 6, 26, AMBER, 0.6);
+      ctx.drawImage(it, Math.round(x + 8 - it.width / 2), y - 4 - it.height + bob);
+      R(ctx, x + 2, y + 7, 3, 3, "#f2c79a");
+      R(ctx, x + 11, y + 7, 3, 3, "#f2c79a");
+    }
+  }
+
+  function drawSword(ctx, x, y) {
+    var h = S.hero;
+    var p = 1 - h.attackT / 0.24;
+    var base = { right: 0, down: Math.PI / 2, left: Math.PI, up: -Math.PI / 2 }[h.dir];
+    var sweep = h.dir === "left" || h.dir === "up" ? -1 : 1;
+    var a = base + sweep * (-1.25 + Math.min(1, p * 1.6) * 2.5);
+    var piv = { right: [11, 10], left: [5, 10], down: [9, 11], up: [7, 7] }[h.dir];
+    var px = x + piv[0], py = y + piv[1];
+    var ca = Math.cos(a), sa = Math.sin(a);
+    // Swoosh trail.
+    for (var k = 1; k <= 4; k++) {
+      var ta = a - sweep * k * 0.28;
+      ctx.globalAlpha = 0.45 - k * 0.09;
+      for (var r = 6; r <= 14; r += 2) R(ctx, Math.round(px + Math.cos(ta) * r), Math.round(py + Math.sin(ta) * r), 1, 1, "#ffffff");
+    }
+    ctx.globalAlpha = 1;
+    pixelLine(ctx, px + ca * 4, py + sa * 4, px + ca * 15, py + sa * 15, "#dfe8f2");
+    pixelLine(ctx, px + ca * 5 - sa, py + sa * 5 + ca, px + ca * 14 - sa, py + sa * 14 + ca, "#8a9aaa");
+    R(ctx, Math.round(px + ca * 15), Math.round(py + sa * 15), 1, 1, "#ffffff");
+    pixelLine(ctx, px + ca * 3 - sa * 3, py + sa * 3 + ca * 3, px + ca * 3 + sa * 3, py + sa * 3 - ca * 3, AMBER);
+    R(ctx, Math.round(px), Math.round(py), 2, 2, "#5a3a24");
+  }
+
+  function drawEnemy(ctx, e, ox, oy) {
+    var x = Math.round(ox + e.x), y = Math.round(oy + e.y);
+    var white = e.hurtT > 0 && Math.floor(e.hurtT * 30) % 2 === 0;
+    if (e.type === "bat") {
+      var fr = e.state === "sleep" ? "b" : Math.floor(e.phase * 1.4) % 2 ? "a" : "b";
+      R(ctx, x + 5, y + 14, 6, 2, "rgba(0,0,0,0.3)");
+      if (e.state === "sleep") ctx.globalAlpha = 0.85;
+      ctx.drawImage((white ? spr.batWhite : spr.bat)[fr], x, Math.round(y - e.z));
+      ctx.globalAlpha = 1;
+      if (e.state === "sleep" && Math.floor(g.clock * 2) % 2 === 0) g.text("z", x + 13, y - 2, { color: "#c8b090" });
+    } else {
+      var set = white ? spr.slimeWhite : e.type === "amber" ? spr.amber : spr.slime;
+      var squash = e.state === "idle" && e.t > (e.type === "amber" ? 0.55 : 0.85);
+      var sh = e.z > 0 ? 8 - Math.round(e.z) : 10;
+      R(ctx, x + 8 - sh / 2, y + 13, sh, 2, "rgba(15,26,15,0.35)");
+      ctx.drawImage(squash ? set.b : set.a, x, Math.round(y - e.z));
+    }
+  }
+
+  function drawBoss(ctx, ox, oy) {
+    var b = S.boss;
+    if (!b) return;
+    var t = g.clock;
+    var sx = b.shake ? Math.round(Math.sin(t * 60) * b.shake) : 0;
+    var x = Math.round(ox + b.x) + sx, y = Math.round(oy + b.y);
+    var white = b.flash > 0;
+    var stone = white ? "#ffffff" : "#7a6a5a", stoneD = white ? "#ffffff" : "#5a4a3c", stoneL = white ? "#ffffff" : "#a08a74";
+    // Shadow.
+    R(ctx, x - 15, y + 14, 30, 4, "rgba(0,0,0,0.45)");
+    // Legs.
+    R(ctx, x - 11, y + 6, 8, 10, OUT);
+    R(ctx, x + 3, y + 6, 8, 10, OUT);
+    R(ctx, x - 10, y + 7, 6, 8, stoneD);
+    R(ctx, x + 4, y + 7, 6, 8, stoneD);
+    // Body.
+    R(ctx, x - 14, y - 10, 28, 20, OUT);
+    R(ctx, x - 13, y - 9, 26, 18, stone);
+    R(ctx, x - 13, y - 9, 26, 3, stoneL);
+    R(ctx, x - 13, y + 5, 26, 4, stoneD);
+    R(ctx, x - 6, y - 3, 1, 6, stoneD);
+    R(ctx, x + 8, y - 6, 1, 5, stoneD);
+    // Ember core.
+    var pulse = 0.5 + 0.5 * Math.sin(t * (b.glow > 0 ? 30 : 5));
+    var coreC = b.state === "dying" ? "#fff6c8" : b.glow > 0 ? "#fff6c8" : AMBER;
+    R(ctx, x - 4, y - 4, 8, 8, "#3a1a08");
+    R(ctx, x - 3, y - 3, 6, 6, b.glow > 0 ? "#ff7a2a" : "#c4501e");
+    R(ctx, x - 2, y - 2, 4, 4, coreC);
+    glowAt(ctx, x, y, 14 + pulse * 6, "#ff7a2a", 0.35 + pulse * 0.25);
+    // Head.
+    R(ctx, x - 8, y - 19, 16, 11, OUT);
+    R(ctx, x - 7, y - 18, 14, 9, stone);
+    R(ctx, x - 7, y - 18, 14, 2, stoneL);
+    var eye = b.state === "windup" || b.phase2 ? "#ff5a2a" : AMBER;
+    R(ctx, x - 5, y - 14, 3, 2, eye);
+    R(ctx, x + 2, y - 14, 3, 2, eye);
+    // Arms (raised during the wind-up).
+    var lift = Math.round(b.arms * 12);
+    R(ctx, x - 22, y - 8 - lift, 9, 16, OUT);
+    R(ctx, x + 13, y - 8 - lift, 9, 16, OUT);
+    R(ctx, x - 21, y - 7 - lift, 7, 14, stone);
+    R(ctx, x + 14, y - 7 - lift, 7, 14, stone);
+    R(ctx, x - 21, y + 3 - lift, 7, 4, stoneD);
+    R(ctx, x + 14, y + 3 - lift, 7, 4, stoneD);
+  }
+
+  var glowCache = {};
+  function glowAt(ctx, x, y, r, color, a) {
+    var key = color;
+    var spr2 = glowCache[key];
+    if (!spr2) {
+      spr2 = cnv(64, 64);
+      var gx = spr2.getContext("2d");
+      var gr = gx.createRadialGradient(32, 32, 0, 32, 32, 32);
+      gr.addColorStop(0, hexA(color, 0.8));
+      gr.addColorStop(0.4, hexA(color, 0.3));
+      gr.addColorStop(1, hexA(color, 0));
+      gx.fillStyle = gr;
+      gx.fillRect(0, 0, 64, 64);
+      glowCache[key] = spr2;
+    }
+    ctx.globalCompositeOperation = "lighter";
+    ctx.globalAlpha = Math.min(1, a);
+    ctx.drawImage(spr2, x - r, y - r, r * 2, r * 2);
+    ctx.globalAlpha = 1;
+    ctx.globalCompositeOperation = "source-over";
+  }
+
+  var lightCache = null;
+  function drawDarkness(ctx, ox, oy) {
+    if (!dark) {
+      dark = cnv(PW, PH);
+      darkCtx = dark.getContext("2d");
+      lightCache = cnv(128, 128);
+      var lx = lightCache.getContext("2d");
+      var gr = lx.createRadialGradient(64, 64, 0, 64, 64, 64);
+      gr.addColorStop(0, "rgba(0,0,0,1)");
+      gr.addColorStop(0.55, "rgba(0,0,0,0.85)");
+      gr.addColorStop(1, "rgba(0,0,0,0)");
+      lx.fillStyle = gr;
+      lx.fillRect(0, 0, 128, 128);
+    }
+    var d = darkCtx;
+    d.globalCompositeOperation = "source-over";
+    d.fillStyle = S.flags.bossDead ? "rgba(8,5,4,0.35)" : "rgba(8,6,10,0.62)";
+    d.clearRect(0, 0, PW, PH);
+    d.fillRect(0, 0, PW, PH);
+    d.globalCompositeOperation = "destination-out";
+    var t = g.clock;
+    var hole = function (x, y, r) { d.drawImage(lightCache, x - r, y - r, r * 2, r * 2); };
+    var h = S.hero;
+    hole(h.x + 8, h.y + 8, 70);
+    var map = S.roomData.map;
+    for (var ty = 0; ty < ROWS; ty++) for (var tx = 0; tx < COLS; tx++) if (map[ty][tx] === "t") hole(tx * TS + 8, ty * TS + 10, 52 + Math.sin(t * 9 + tx) * 3);
+    for (var i = 0; i < S.shots.length; i++) hole(S.shots[i].x, S.shots[i].y, 26);
+    if (S.boss) hole(S.boss.x, S.boss.y, 46);
+    if (S.emberDrop) hole(S.emberDrop.x + 5, S.emberDrop.y + 5, 70);
+    d.globalCompositeOperation = "source-over";
+    ctx.drawImage(dark, ox, oy);
+    // Warm torch glows on top.
+    for (ty = 0; ty < ROWS; ty++) for (tx = 0; tx < COLS; tx++) if (map[ty][tx] === "t") glowAt(ctx, ox + tx * TS + 8, oy + ty * TS + 5, 18 + Math.sin(t * 11 + ty) * 2, "#ff9a3a", 0.5);
+  }
+
+  function drawRoomLive(ctx, ox, oy) {
+    var list = [];
+    var i;
+    for (i = 0; i < S.items.length; i++) list.push({ y: S.items[i].y + 6, k: 0, o: S.items[i] });
+    for (i = 0; i < S.npcs.length; i++) list.push({ y: S.npcs[i].y + 14, k: 1, o: S.npcs[i] });
+    for (i = 0; i < S.enemies.length; i++) list.push({ y: S.enemies[i].y + (S.enemies[i].type === "bat" ? 20 : 14), k: 2, o: S.enemies[i] });
+    list.push({ y: S.hero.y + 14, k: 3 });
+    if (S.boss) list.push({ y: S.boss.y + 14, k: 4 });
+    list.sort(function (a, b) { return a.y - b.y; });
+    var t = g.clock;
+    // Ember on the floor.
+    if (S.emberDrop) {
+      var ed = S.emberDrop;
+      var bob = Math.round(Math.sin(t * 4) * 2);
+      glowAt(ctx, ox + ed.x + 5, oy + ed.y + 5, 30 + Math.sin(t * 6) * 4, AMBER, 0.7);
+      R(ctx, ox + ed.x + 1, oy + ed.y + 11, 8, 2, "rgba(0,0,0,0.4)");
+      ctx.drawImage(spr.ember, Math.round(ox + ed.x), Math.round(oy + ed.y - 4 + bob));
+    }
+    // Shockwaves under everything.
+    for (i = 0; i < S.waves.length; i++) {
+      var w = S.waves[i];
+      if (w.r <= 0) continue;
+      var a = Math.max(0, 1 - w.r / 72);
+      ctx.strokeStyle = hexA("#ffb070", a);
+      ctx.lineWidth = 3;
+      ctx.beginPath();
+      ctx.ellipse(ox + w.x, oy + w.y, w.r, w.r / 1.6, 0, 0, Math.PI * 2);
+      ctx.stroke();
+      ctx.strokeStyle = hexA("#fff6c8", a);
+      ctx.lineWidth = 1;
+      ctx.stroke();
+    }
+    for (i = 0; i < list.length; i++) {
+      var it = list[i];
+      if (it.k === 0) drawItem(ctx, it.o, ox, oy);
+      else if (it.k === 1) drawNpc(ctx, it.o, ox, oy);
+      else if (it.k === 2) drawEnemy(ctx, it.o, ox, oy);
+      else if (it.k === 3) drawHero(ctx, ox, oy);
+      else drawBoss(ctx, ox, oy);
+    }
+    for (i = 0; i < S.shots.length; i++) {
+      var s = S.shots[i];
+      glowAt(ctx, ox + s.x, oy + s.y, 12, "#ff7a2a", 0.8);
+      R(ctx, Math.round(ox + s.x - s.vx * 0.06) - 2, Math.round(oy + s.y - s.vy * 0.06) - 2, 3, 3, "#c4501e");
+      R(ctx, Math.round(ox + s.x - s.vx * 0.03) - 2, Math.round(oy + s.y - s.vy * 0.03) - 2, 4, 4, "#ff7a2a");
+      R(ctx, Math.round(ox + s.x) - 3, Math.round(oy + s.y) - 3, 6, 6, OUT);
+      R(ctx, Math.round(ox + s.x) - 2, Math.round(oy + s.y) - 3, 4, 6, AMBER);
+      R(ctx, Math.round(ox + s.x) - 3, Math.round(oy + s.y) - 2, 6, 4, AMBER);
+      R(ctx, Math.round(ox + s.x) - 1, Math.round(oy + s.y) - 1, 2, 2, "#fff6c8");
+    }
+  }
+
+  function drawItem(ctx, it, ox, oy) {
+    if (!it.perm && it.t > 10 && Math.floor(it.t * 10) % 2 === 0) return;
+    var x = Math.round(ox + it.x), y = Math.round(oy + it.y - it.z);
+    R(ctx, Math.round(ox + it.x) + 1, Math.round(oy + it.y) + 7, 6, 1, "rgba(15,26,15,0.4)");
+    if (it.type === "coin") ctx.drawImage(Math.floor(g.clock * 6 + it.x) % 4 === 0 ? spr.item.coin1 : spr.item.coin0, x, y);
+    else if (it.type === "heart") ctx.drawImage(spr.item.heart, x, y + Math.round(Math.sin(g.clock * 5) * 1));
+  }
+
+  function drawNpc(ctx, n, ox, oy) {
+    var x = Math.round(ox + n.x), y = Math.round(oy + n.y);
+    var bob = Math.floor(n.t * 2) % 2;
+    R(ctx, x + 3, y + 14, 10, 2, "rgba(15,26,15,0.35)");
+    g.drawSprite(spr.npc[EQ.NPCS[n.id].sprite], x, y + bob, { flipX: n.face < 0 });
+    // Talk hint when the hero is close.
+    var h = S.hero;
+    if (!S.demo && !S.dialog && Math.abs(h.x - n.x) < 26 && Math.abs(h.y - n.y) < 26) {
+      var by = y - 9 + Math.round(Math.sin(g.clock * 6));
+      R(ctx, x + 4, by, 9, 8, OUT);
+      R(ctx, x + 5, by + 1, 7, 6, "#fff6c8");
+      g.text("!", x + 6, by, { color: OUT });
+    }
+  }
+
+  function drawHUD(ctx) {
+    R(ctx, 0, 0, W, TOP, OUT);
+    R(ctx, 0, TOP - 1, W, 1, AMBER);
+    R(ctx, 0, TOP - 2, W, 1, "#3a2a10");
+    // Hearts.
+    var hearts = S.maxHp / 2;
+    for (var i = 0; i < hearts; i++) {
+      var v = S.hp - i * 2;
+      var icon = v >= 2 ? spr.hud.heartFull : v === 1 ? spr.hud.heartHalf : spr.hud.heartEmpty;
+      var lowPulse = S.hp <= 2 && v > 0 && Math.floor(g.clock * 4) % 2 === 0;
+      ctx.drawImage(icon, 5 + i * 9, lowPulse ? 6 : 7);
+    }
+    // Level + XP.
+    var lx = 5 + Math.max(4, hearts) * 9 + 6;
+    g.text("LV" + S.lvl, lx, 4, { color: AMBER });
+    var nextXp = S.lvl < LEVELS.length ? LEVELS[S.lvl] : null;
+    var prevXp = LEVELS[S.lvl - 1];
+    var frac = nextXp ? g.clamp((S.xp - prevXp) / (nextXp - prevXp), 0, 1) : 1;
+    R(ctx, lx, 13, 30, 3, "#2a3a2a");
+    R(ctx, lx, 13, Math.round(30 * Math.min(1, frac)), 3, nextXp ? "#7fbf4d" : AMBER);
+    // Coins & keys.
+    var cx = lx + 40;
+    ctx.drawImage(spr.item.coin0, cx, 6);
+    g.text(String(S.coins), cx + 10, 6, { color: "#fff6c8" });
+    var kx = cx + 34;
+    ctx.drawImage(spr.item.key, kx, 5);
+    g.text(String(S.keys), kx + 9, 6, { color: "#fff6c8" });
+    if (S.bossKey) ctx.drawImage(spr.item.bosskey, kx + 18, 4);
+    // Lives (flames).
+    for (i = 0; i < S.lives; i++) ctx.drawImage(spr.hud.flame, 252 - i * 9, 6);
+    // Minimap.
+    var cave = S.room.charAt(0) === "d";
+    var cols = cave ? 2 : 3, rows = 2;
+    var mx = W - 5 - cols * 9, my = 3;
+    var parts = S.room.split(":")[1].split(",").map(Number);
+    for (var ry = 0; ry < rows; ry++) {
+      for (var rx = 0; rx < cols; rx++) {
+        var rk = (cave ? "d:" : "o:") + rx + "," + ry;
+        var here = parts[0] === rx && parts[1] === ry;
+        var col = here ? (Math.floor(g.clock * 3) % 2 ? AMBER : "#fff6c8") : S.visited[rk] ? (cave ? "#7a6048" : "#3f8034") : "#1e2a1e";
+        if (rk === "d:1,0" && !here) col = S.flags.bossDead ? "#7a6048" : "#7a2a08";
+        R(ctx, mx + rx * 9, my + ry * 7, 8, 6, col);
+      }
+    }
+  }
+
+  function drawDialog(ctx) {
+    var d = S.dialog;
+    var top = S.hero.y > PH / 2;
+    var y = top ? TOP + 4 : H - 48;
+    R(ctx, 6, y, W - 12, 44, OUT);
+    R(ctx, 7, y + 1, W - 14, 42, "#1b2a1b");
+    R(ctx, 7, y + 1, W - 14, 1, AMBER);
+    R(ctx, 7, y + 42, W - 14, 1, "#c47f1e");
+    R(ctx, 6, y, 1, 44, AMBER);
+    R(ctx, W - 7, y, 1, 44, AMBER);
+    var txt = d.pages[d.page].join("\n").slice(0, Math.floor(d.shown));
+    var lines = txt.split("\n");
+    for (var i = 0; i < lines.length; i++) {
+      var isName = i === 0 && /:$/.test(d.pages[d.page][0]);
+      g.text(lines[i], 14, y + 6 + i * 11, { color: isName ? AMBER : "#f2ead8" });
+    }
+    if (d.shown >= d.pages[d.page].join("\n").length && Math.floor(g.clock * 3) % 2 === 0) g.text("↓", W - 18, y + 33, { color: AMBER });
+  }
+
+  function drawBanner(ctx) {
+    var b = S.banner;
+    var dur = b.small ? 1.8 : 2.4;
+    var a = Math.min(1, b.t * 4, (dur - b.t) * 3);
+    if (a <= 0) return;
+    if (b.y == null) b.y = S.hero.y < PH / 2 ? H - (b.sub ? 30 : 20) : TOP + 10;
+    var y = b.y;
+    ctx.globalAlpha = a * 0.8;
+    R(ctx, 0, y - 4, W, b.sub ? 26 : 16, OUT);
+    ctx.globalAlpha = a;
+    R(ctx, 0, y - 4, W, 1, AMBER);
+    R(ctx, 0, y + (b.sub ? 21 : 11), W, 1, AMBER);
+    g.text(b.text, W / 2, y, { align: "center", color: b.gold ? AMBER : "#fff6c8", alpha: a, shadow: OUT });
+    if (b.sub) g.text(b.sub, W / 2, y + 11, { align: "center", color: "#b9c9a9", alpha: a });
+    ctx.globalAlpha = 1;
+  }
+
+  function drawBossBar(ctx) {
+    var b = S.boss;
+    if (!b || S.trans) return;
+    var w = 150, x = (W - w) / 2, y = H - 10;
+    R(ctx, x - 2, y - 2, w + 4, 7, OUT);
+    R(ctx, x, y, w, 3, "#3a1a10");
+    R(ctx, x, y, Math.round((w * b.hp) / b.maxHp), 3, b.phase2 ? "#ff5a2a" : AMBER);
+    g.text("GUARDIAN", W / 2, y - 10, { align: "center", color: AMBER, shadow: OUT });
+  }
+
+  function draw(ctx) {
+    var tr = S.trans;
+    ctx.fillStyle = OUT;
+    ctx.fillRect(0, 0, W, H);
+    ctx.save();
+    ctx.beginPath();
+    ctx.rect(0, TOP, PW, PH);
+    ctx.clip();
+    if (tr && tr.kind === "slide") {
+      var k = Math.min(1, tr.t / tr.dur);
+      k = k * k * (3 - 2 * k);
+      var dx = -tr.dir[0] * PW * k, dy = -tr.dir[1] * PH * k;
+      drawWorld(ctx, tr.from, dx, TOP + dy, false);
+      drawWorld(ctx, tr.to, dx + tr.dir[0] * PW, TOP + dy + tr.dir[1] * PH, false);
+      var h = S.hero;
+      var hx = h.x + dx, hy = h.y + dy;
+      // The hero rides along with the scroll, ending at the new edge.
+      var endX = tr.dir[0] ? (tr.dir[0] > 0 ? -4 : PW - 12) + dx + tr.dir[0] * PW : hx;
+      var endY = tr.dir[1] ? (tr.dir[1] > 0 ? -8 : PH - 16) + dy + tr.dir[1] * PH : hy;
+      var px = g.lerp(h.x, endX + tr.dir[0] * 0, k), py = g.lerp(h.y, endY, k);
+      if (!tr.dir[0]) px = hx - dx;
+      if (!tr.dir[1]) py = hy - dy;
+      var keep = { x: h.x, y: h.y };
+      h.x = px;
+      h.y = py;
+      drawHero(ctx, 0, TOP);
+      h.x = keep.x;
+      h.y = keep.y;
+      if (EQ.ROOMS[tr.from].cave || EQ.ROOMS[tr.to].cave) {
+        ctx.globalAlpha = 0.6;
+        R(ctx, 0, TOP, PW, PH, "#06050a");
+        ctx.globalAlpha = 1;
+      }
+    } else {
+      drawWorld(ctx, S.room, 0, TOP, true);
+      drawRoomLive(ctx, 0, TOP);
+      if (S.roomData.cave) drawDarkness(ctx, 0, TOP);
+      if (S.win > 0) {
+        ctx.globalAlpha = Math.min(0.35, S.win * 0.3);
+        R(ctx, 0, TOP, PW, PH, AMBER);
+        ctx.globalAlpha = 1;
+      }
+    }
+    if (tr && tr.kind === "fade") {
+      var f = tr.t < tr.dur / 2 ? tr.t / (tr.dur / 2) : 1 - (tr.t - tr.dur / 2) / (tr.dur / 2);
+      ctx.globalAlpha = Math.max(0, Math.min(1, f));
+      R(ctx, 0, TOP, PW, PH, "#000000");
+      ctx.globalAlpha = 1;
+    }
+    ctx.restore();
+    drawHUD(ctx);
+    if (S.banner && !S.dialog) drawBanner(ctx);
+    drawBossBar(ctx);
+    if (S.dialog) drawDialog(ctx);
+  }
+
+  // ------------------------------------------------------------------ run
+  Arcade.run({
+    id: "ember-quest",
+    title: "Ember Quest",
+    tagline: "A small hero. A long road.",
+    accent: "#f5b13d",
+    width: W,
+    height: H,
+    bg: "#0f1a0f",
+    touch: "dpad",
+    touchButtons: [{ id: "a", label: "SWORD" }, { id: "start", label: "TALK" }],
+    controls: [["ARROWS", "MOVE"], ["SPACE", "SWORD / TALK"], ["ENTER", "TALK"]],
+
+    init: function (rt) {
+      g = rt;
+      makeSprites();
+      Object.keys(EQ.ROOMS).forEach(roomLayer);
+      S = newState(true);
+      enterRoom("o:0,0", 9 * TS, 4 * TS, "down");
+      spawnEnemy("slime", 5 * TS, 7 * TS);
+      spawnEnemy("amber", 14 * TS, 6 * TS);
+      window.__emberQuest = { state: function () { return S; }, enterRoom: function (k, x, y, d) { enterRoom(k, x, y, d); } };
+    },
+    start: function () {
+      S = newState(false);
+      enterRoom("o:0,0", 9 * TS, 6 * TS, "up");
+      S.banner = { text: "EMBER VILLAGE", sub: "TALK TO ELDER BRAM (SPACE)", t: 0 };
+    },
+    update: function (rt, dt) {
+      update(dt);
+    },
+    attract: function (rt, dt) {
+      update(dt);
+    },
+    draw: function (rt, ctx) {
+      draw(ctx);
+    },
+  });
+})();
+</script>
+</body>
+</html>

@@ -1,0 +1,806 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover,user-scalable=no">
+<title>Starfall</title>
+</head>
+<body>
+<script src="../_shared/arcade.js"></script>
+<script>
+(function () {
+  "use strict";
+
+  // ------------------------------------------------------------ constants
+  var W = 320, H = 180;
+  var COLS = 11, ROWS = 5, CELLW = 20, CELLH = 13;
+  var LEFT = 5, RIGHT = W - 5;
+  var CANNON_Y = 156, GROUND = 167;
+  var SHIELD_Y = 134, SW = 22, SH = 16;
+  var STEP_X = 3, STEP_Y = 6;
+
+  var C = {
+    bg0: "#020208", bg1: "#0a0a2a", green: "#6dff8e", mag: "#ff4fd8", cyan: "#4ff0ff", yellow: "#ffd23f",
+    shield: "#3fd468", shieldHi: "#9dffb4", shieldLo: "#1f8a43", hud: "#d9ffe2", dim: "#5d7aa8", white: "#ffffff",
+  };
+
+  // Original sprite designs (two frames each).
+  var SPR = {
+    grub: [[
+      "..XXXXXXXX..",
+      ".XHHHHHHHHX.",
+      "XX.XXXXXX.XX",
+      "XX..XXXX..XX",
+      "XXXXXXXXXXXX",
+      ".XX.XXXX.XX.",
+      "XX...XX...XX",
+      ".X........X.",
+    ], [
+      "..XXXXXXXX..",
+      ".XHHHHHHHHX.",
+      "XX.XXXXXX.XX",
+      "XX..XXXX..XX",
+      "XXXXXXXXXXXX",
+      ".XX.XXXX.XX.",
+      "..XX.XX.XX..",
+      ".X..X..X..X.",
+    ]],
+    beetle: [[
+      "...X...X...",
+      "....X.X....",
+      "..XHHHHHX..",
+      ".XX.XXX.XX.",
+      "XXXXXXXXXXX",
+      "..XXXXXXX..",
+      ".X.X...X.X.",
+      "X.X.....X.X",
+    ], [
+      "..X.....X..",
+      "...X...X...",
+      "..XHHHHHX..",
+      ".XX.XXX.XX.",
+      "XXXXXXXXXXX",
+      "..XXXXXXX..",
+      "..X.X.X.X..",
+      ".X.......X.",
+    ]],
+    probe: [[
+      "...XX...",
+      "..XHHX..",
+      ".X.XX.X.",
+      "XXXXXXXX",
+      ".XXXXXX.",
+      "..X..X..",
+      ".XX..XX.",
+      "X......X",
+    ], [
+      "...XX...",
+      "..XHHX..",
+      ".X.XX.X.",
+      "XXXXXXXX",
+      ".XXXXXX.",
+      "..X..X..",
+      "..X..X..",
+      ".X.XX.X.",
+    ]],
+  };
+  var BOOM = [
+    "X...X.X...X",
+    ".X..X.X..X.",
+    "..X.....X..",
+    "XX.......XX",
+    "..X.....X..",
+    ".X..X.X..X.",
+    "X...X.X...X",
+  ];
+  var CANNON = [
+    "......W......",
+    ".....XWX.....",
+    ".....XXX.....",
+    "..XXXXXXXXX..",
+    ".XXXXXXXXXXX.",
+    "XXXHXXXXXHXXX",
+    "XXXXXXXXXXXXX",
+    ".DD.......DD.",
+  ];
+  var CANNON_BOOM = [[
+    "....X....X...",
+    "..X...X......",
+    "...X..XX.X...",
+    ".X.XXXXX..X..",
+    "..XXXXXXXX...",
+    "X.XXXXXXXXX.X",
+    "XXXXXXXXXXXXX",
+    ".XX..X.X..XX.",
+  ], [
+    "X.....X....X.",
+    "...X......X..",
+    ".X...X.X.....",
+    "...XX.XX.X...",
+    ".XX.XXXX.XX..",
+    "..XXX.XXXX.X.",
+    "XXXXXXXXXXXXX",
+    ".XX.X..X.XX..",
+  ]];
+  var SAUCER = [
+    ".....CCCCCC.....",
+    "...MMMMMMMMMM...",
+    "..MMMMMMMMMMMM..",
+    ".MM.MM.MM.MM.MM.",
+    "MMMMMMMMMMMMMMMM",
+    "..MMM..MM..MMM..",
+    "...M........M...",
+  ];
+  var SHIELD = [
+    "....XXXXXXXXXXXXXX....",
+    "...XXXXXXXXXXXXXXXX...",
+    "..XXXXXXXXXXXXXXXXXX..",
+    ".XXXXXXXXXXXXXXXXXXXX.",
+    "XXXXXXXXXXXXXXXXXXXXXX",
+    "XXXXXXXXXXXXXXXXXXXXXX",
+    "XXXXXXXXXXXXXXXXXXXXXX",
+    "XXXXXXXXXXXXXXXXXXXXXX",
+    "XXXXXXXXXXXXXXXXXXXXXX",
+    "XXXXXXXXXXXXXXXXXXXXXX",
+    "XXXXXXXXXXXXXXXXXXXXXX",
+    "XXXXXXX........XXXXXXX",
+    "XXXXXX..........XXXXXX",
+    "XXXXX............XXXXX",
+    "XXXXX............XXXXX",
+    "XXXXX............XXXXX",
+  ];
+  var BOMBS = [
+    [[".X.", "X..", ".X.", "..X", ".X.", "X..", ".X."], [".X.", "..X", ".X.", "X..", ".X.", "..X", ".X."]],
+    [[".X.", ".X.", ".X.", ".X.", "XXX", ".X.", ".X."], [".X.", "XXX", ".X.", ".X.", ".X.", ".X.", ".X."]],
+    [[".X.", ".XX", ".X.", "XX.", ".X.", ".XX", ".X."], [".X.", "XX.", ".X.", ".XX", ".X.", "XX.", ".X."]],
+  ];
+  var MARCH = [98, 87, 78, 73];
+
+  // ------------------------------------------------------------ helpers
+  function clamp(v, a, b) { return v < a ? a : v > b ? b : v; }
+  function rgb(hex) { var n = parseInt(hex.slice(1), 16); return [n >> 16, (n >> 8) & 255, n & 255]; }
+  function hexA(hex, a) { var c = rgb(hex); return "rgba(" + c[0] + "," + c[1] + "," + c[2] + "," + a + ")"; }
+  function mix(a, b, t) {
+    var A = rgb(a), B2 = rgb(b);
+    return "#" + ((1 << 24) | (Math.round(A[0] + (B2[0] - A[0]) * t) << 16) | (Math.round(A[1] + (B2[1] - A[1]) * t) << 8) | Math.round(A[2] + (B2[2] - A[2]) * t)).toString(16).slice(1);
+  }
+  function canvas(w, h) { var c = document.createElement("canvas"); c.width = w; c.height = h; return c; }
+  function makeGlow(color, r, a) {
+    var c = canvas(r * 2, r * 2), x = c.getContext("2d");
+    var gr = x.createRadialGradient(r, r, 0, r, r, r);
+    gr.addColorStop(0, hexA(color, a));
+    gr.addColorStop(0.5, hexA(color, a * 0.3));
+    gr.addColorStop(1, hexA(color, 0));
+    x.fillStyle = gr;
+    x.fillRect(0, 0, r * 2, r * 2);
+    return c;
+  }
+  function pad(n, d) { var s = String(Math.max(0, Math.floor(n))); while (s.length < d) s = "0" + s; return s; }
+
+  function makeBackground(g) {
+    var c = canvas(W, H), x = c.getContext("2d");
+    var gr = x.createLinearGradient(0, 0, 0, H);
+    gr.addColorStop(0, "#0a0a2a");
+    gr.addColorStop(0.55, "#06061c");
+    gr.addColorStop(0.85, "#071a1a");
+    gr.addColorStop(1, "#020208");
+    x.fillStyle = gr;
+    x.fillRect(0, 0, W, H);
+    // Distant planet limb glowing on the horizon.
+    var pg = x.createRadialGradient(W * 0.7, H + 260, 250, W * 0.7, H + 260, 300);
+    pg.addColorStop(0, "rgba(109,255,142,0.0)");
+    pg.addColorStop(0.82, "rgba(109,255,142,0.10)");
+    pg.addColorStop(0.9, "rgba(79,240,255,0.06)");
+    pg.addColorStop(1, "rgba(79,240,255,0)");
+    x.fillStyle = pg;
+    x.fillRect(0, 0, W, H);
+    // Nebula wisps.
+    for (var i = 0; i < 5; i++) {
+      var nx = g.rand(0, W), ny = g.rand(20, 110), nr = g.rand(40, 90);
+      var ng = x.createRadialGradient(nx, ny, 0, nx, ny, nr);
+      var col = i % 2 ? "255,79,216" : "79,240,255";
+      ng.addColorStop(0, "rgba(" + col + ",0.06)");
+      ng.addColorStop(1, "rgba(" + col + ",0)");
+      x.fillStyle = ng;
+      x.fillRect(0, 0, W, H);
+    }
+    // Stars.
+    for (var s = 0; s < 120; s++) {
+      var b = g.rand();
+      x.fillStyle = b > 0.9 ? "#ffffff" : b > 0.5 ? "rgba(180,200,255,0.6)" : "rgba(120,140,220,0.45)";
+      x.fillRect(Math.floor(g.rand(0, W)), Math.floor(g.rand(12, GROUND - 4)), 1, 1);
+    }
+    // Ground.
+    var gg = x.createLinearGradient(0, GROUND, 0, H);
+    gg.addColorStop(0, "#0b2a17");
+    gg.addColorStop(1, "#03100a");
+    x.fillStyle = gg;
+    x.fillRect(0, GROUND + 2, W, H - GROUND - 2);
+    // HUD band.
+    x.fillStyle = "rgba(2,2,8,0.55)";
+    x.fillRect(0, 0, W, 11);
+    return c;
+  }
+
+  // ------------------------------------------------------------ state
+  var bg, sprites, glows, cannonImg, cannonBoom, saucerImg, boomImgs, bombImgs, glowYellow, glowMag, glowGreen;
+  var aliens, order, moveIdx, dir, descendPass, passEdge, passTicks, marchAcc, noteI, freezeT;
+  var shields, groundBits, player, bullet, bombs, bombT, saucer, saucerT, booms, popups, stars;
+  var wave, lives, demo, phase, phaseT, nextLife, shots, saucerSndT, ai;
+
+  function buildSprites(g) {
+    var pal = function (base) { return { X: base, H: mix(base, "#ffffff", 0.55), W: "#ffffff", D: mix(base, "#000000", 0.45), C: C.cyan, M: C.mag }; };
+    sprites = {
+      grub: SPR.grub.map(function (r) { return g.sprite(r, pal(C.green)); }),
+      beetle: SPR.beetle.map(function (r) { return g.sprite(r, pal(C.mag)); }),
+      probe: SPR.probe.map(function (r) { return g.sprite(r, pal(C.cyan)); }),
+    };
+    boomImgs = {
+      grub: g.sprite(BOOM, { X: C.green }),
+      beetle: g.sprite(BOOM, { X: C.mag }),
+      probe: g.sprite(BOOM, { X: C.cyan }),
+      white: g.sprite(BOOM, { X: "#ffffff" }),
+    };
+    glows = { grub: makeGlow(C.green, 12, 0.28), beetle: makeGlow(C.mag, 12, 0.3), probe: makeGlow(C.cyan, 11, 0.3) };
+    cannonImg = g.sprite(CANNON, { X: C.green, W: "#ffffff", H: "#d6ffe0", D: "#2a7a48" });
+    cannonBoom = CANNON_BOOM.map(function (r) { return g.sprite(r, { X: C.green }); });
+    saucerImg = g.sprite(SAUCER, { M: C.mag, C: C.cyan });
+    bombImgs = BOMBS.map(function (fr) { return fr.map(function (r) { return g.sprite(r, { X: "#ffffff" }); }); });
+    glowYellow = makeGlow(C.yellow, 8, 0.6);
+    glowMag = makeGlow(C.mag, 22, 0.45);
+    glowGreen = makeGlow(C.green, 18, 0.35);
+  }
+
+  function makeShield(x) {
+    var bits = new Uint8Array(SW * SH);
+    for (var r = 0; r < SH; r++) for (var q = 0; q < SW; q++) bits[r * SW + q] = SHIELD[r][q] === "X" ? 1 : 0;
+    return { x: x, y: SHIELD_Y, bits: bits, cv: canvas(SW, SH), dirty: true };
+  }
+  function renderShield(s) {
+    var x = s.cv.getContext("2d");
+    x.clearRect(0, 0, SW, SH);
+    for (var r = 0; r < SH; r++) {
+      for (var q = 0; q < SW; q++) {
+        if (!s.bits[r * SW + q]) continue;
+        var edgeTop = r === 0 || !s.bits[(r - 1) * SW + q];
+        x.fillStyle = edgeTop ? C.shieldHi : r > 10 ? C.shieldLo : C.shield;
+        x.fillRect(q, r, 1, 1);
+      }
+    }
+    s.dirty = false;
+  }
+  function shieldSolid(px, py) {
+    for (var i = 0; i < shields.length; i++) {
+      var s = shields[i];
+      var lx = Math.floor(px - s.x), ly = Math.floor(py - s.y);
+      if (lx >= 0 && ly >= 0 && lx < SW && ly < SH && s.bits[ly * SW + lx]) return s;
+    }
+    return null;
+  }
+  function erode(g, s, px, py, rad) {
+    var cx = Math.floor(px - s.x), cy = Math.floor(py - s.y);
+    for (var dy = -rad - 1; dy <= rad + 1; dy++) {
+      for (var dx = -rad; dx <= rad; dx++) {
+        var lx = cx + dx, ly = cy + dy;
+        if (lx < 0 || ly < 0 || lx >= SW || ly >= SH) continue;
+        var d2 = dx * dx + dy * dy * 0.7;
+        if (d2 <= rad * rad || (d2 <= (rad + 1) * (rad + 1) && g.chance(0.45))) s.bits[ly * SW + lx] = 0;
+      }
+    }
+    s.dirty = true;
+    g.burst(px, py, { n: 5, colors: [C.shield, C.shieldHi], speed: 40, life: 0.35, gravity: 120 });
+  }
+
+  function spawnFormation() {
+    aliens = [];
+    var top = 30 + Math.min(5, wave - 1) * 6;
+    var x0 = Math.round((W - COLS * CELLW) / 2);
+    for (var r = 0; r < ROWS; r++) {
+      var type = r === 0 ? "probe" : r < 3 ? "beetle" : "grub";
+      var w = type === "probe" ? 8 : type === "beetle" ? 11 : 12;
+      for (var q = 0; q < COLS; q++) {
+        aliens.push({ type: type, row: r, col: q, w: w, h: 8, x: x0 + q * CELLW + Math.floor((CELLW - w) / 2), y: top + r * CELLH, frame: 0, alive: true, pts: type === "probe" ? 30 : type === "beetle" ? 20 : 10 });
+      }
+    }
+    order = [];
+    for (r = ROWS - 1; r >= 0; r--) for (q = 0; q < COLS; q++) order.push(r * COLS + q);
+    moveIdx = 0;
+    dir = 1;
+    descendPass = false;
+    passEdge = false;
+    passTicks = 0;
+    marchAcc = 0;
+    freezeT = 0;
+  }
+
+  function startWave(g) {
+    wave++;
+    spawnFormation();
+    shields = [];
+    for (var i = 0; i < 4; i++) shields.push(makeShield(Math.round((W * (i + 1)) / 5 - SW / 2)));
+    groundBits = new Uint8Array(W);
+    for (i = 0; i < W; i++) groundBits[i] = 1;
+    bombs = [];
+    bullet = null;
+    bombT = 1.6;
+    saucer = null;
+    saucerT = g.rand(14, 22);
+    phase = "play";
+    phaseT = 0;
+    popups.push({ x: W / 2, y: 98, text: "WAVE " + wave, t: 0, big: true });
+  }
+
+  function reset(g, isDemo) {
+    demo = isDemo;
+    wave = 0;
+    lives = 3;
+    nextLife = 1500;
+    shots = 0;
+    booms = [];
+    popups = [];
+    noteI = 0;
+    saucerSndT = 0;
+    player = { x: 30, alive: true, cool: 0, deadT: 0, flash: 0 };
+    ai = { target: 160, retarget: 0 };
+    startWave(g);
+  }
+
+  function alive() {
+    var n = 0;
+    for (var i = 0; i < aliens.length; i++) if (aliens[i].alive) n++;
+    return n;
+  }
+
+  // ------------------------------------------------------------ the march
+  function endPass(g) {
+    moveIdx = 0;
+    passTicks = 0;
+    if (descendPass) {
+      descendPass = false;
+      dir = -dir;
+    } else if (passEdge) descendPass = true;
+    passEdge = false;
+    if (!demo) g.tone({ freq: MARCH[noteI], dur: 0.1, vol: 0.45, type: "square" });
+    noteI = (noteI + 1) % 4;
+  }
+
+  function marchTick(g) {
+    passTicks++;
+    while (moveIdx < order.length && !aliens[order[moveIdx]].alive) moveIdx++;
+    if (moveIdx >= order.length) {
+      if (passTicks >= 3) endPass(g);
+      return;
+    }
+    var a = aliens[order[moveIdx]];
+    if (descendPass) a.y += STEP_Y;
+    else {
+      a.x += dir * STEP_X;
+      if (a.x <= LEFT || a.x + a.w >= RIGHT) passEdge = true;
+    }
+    a.frame ^= 1;
+    moveIdx++;
+    // Aliens chew through shields they overlap.
+    for (var i = 0; i < shields.length; i++) {
+      var s = shields[i];
+      if (a.x + a.w <= s.x || a.x >= s.x + SW || a.y + a.h <= s.y || a.y >= s.y + SH) continue;
+      for (var yy = Math.max(a.y, s.y); yy < Math.min(a.y + a.h, s.y + SH); yy++) {
+        for (var xx = Math.max(a.x, s.x); xx < Math.min(a.x + a.w, s.x + SW); xx++) s.bits[(yy - s.y) * SW + (xx - s.x)] = 0;
+      }
+      s.dirty = true;
+    }
+    if (a.y + a.h >= CANNON_Y) invade(g);
+  }
+
+  function invade(g) {
+    if (phase !== "play") return;
+    phase = "invaded";
+    phaseT = 0;
+    killPlayer(g, true);
+  }
+
+  // ------------------------------------------------------------ combat
+  function fire(g) {
+    if (bullet || !player.alive) return;
+    bullet = { x: Math.round(player.x + 6), y: CANNON_Y - 4 };
+    shots++;
+    player.flash = 0.08;
+    if (!demo) {
+      g.tone({ freq: 1500, to: 380, dur: 0.11, vol: 0.18, type: "square" });
+      g.noise({ dur: 0.05, vol: 0.08, filter: 7000 });
+    }
+  }
+
+  function killAlien(g, a) {
+    a.alive = false;
+    if (!demo) g.addScore(a.pts);
+    booms.push({ x: a.x + a.w / 2 - 5, y: a.y, t: 0, type: a.type });
+    var col = a.type === "probe" ? C.cyan : a.type === "beetle" ? C.mag : C.green;
+    g.burst(a.x + a.w / 2, a.y + 4, { n: 12, colors: [col, "#ffffff", col], speed: 70, life: 0.45 });
+    g.shake(1, 0.08);
+    freezeT = 0.07;
+    if (!demo) {
+      g.noise({ dur: 0.12, vol: 0.3, filter: 3000, to: 400 });
+      g.tone({ freq: 520, to: 140, dur: 0.12, vol: 0.18, type: "square" });
+    }
+    if (!alive()) {
+      phase = "cleared";
+      phaseT = 0;
+      bombs.length = 0;
+      bullet = null;
+      saucer = null;
+      if (!demo) {
+        g.sfx("win");
+        g.addScore(100 * wave);
+        popups.push({ x: W / 2, y: 84, text: "WAVE CLEAR  +" + 100 * wave, t: 0, big: false });
+      }
+    }
+  }
+
+  function killPlayer(g, invaded) {
+    if (!player.alive) return;
+    player.alive = false;
+    player.deadT = 0;
+    bombs.length = 0;
+    bullet = null;
+    g.shake(6, 0.5);
+    g.burst(player.x + 6, CANNON_Y + 4, { n: 40, colors: [C.green, "#ffffff", C.yellow], speed: 130, life: 0.9, gravity: 160 });
+    if (!demo) {
+      g.flash("#ffffff", 0.3, 0.45);
+      g.noise({ dur: 1.0, vol: 0.6, filter: 1500, to: 80 });
+      g.tone({ freq: 300, to: 50, dur: 0.9, vol: 0.3, type: "sawtooth" });
+    }
+    if (invaded) lives = 0;
+    else lives--;
+    if (phase === "play") phase = "dying";
+    phaseT = 0;
+  }
+
+  function dropBomb(g) {
+    // Bottom-most alien of a chosen column drops it.
+    var cols = [];
+    for (var q = 0; q < COLS; q++) {
+      for (var r = ROWS - 1; r >= 0; r--) {
+        var a = aliens[r * COLS + q];
+        if (a.alive) { cols.push(a); break; }
+      }
+    }
+    if (!cols.length) return;
+    var shooter;
+    if (g.chance(0.45)) {
+      var best = 1e9;
+      cols.forEach(function (a) { var d = Math.abs(a.x + a.w / 2 - (player.x + 6)); if (d < best) { best = d; shooter = a; } });
+    } else shooter = g.pick(cols);
+    var kind = g.randInt(0, 2);
+    bombs.push({ x: Math.round(shooter.x + shooter.w / 2 - 1), y: shooter.y + shooter.h, kind: kind, v: 70 + Math.min(40, wave * 5) + (kind === 1 ? 15 : 0), t: 0 });
+  }
+
+  function aiControl(g, dt) {
+    // Line up under the lowest alien, dodge bombs that are coming close.
+    ai.retarget -= dt;
+    if (ai.retarget <= 0) {
+      ai.retarget = g.rand(0.6, 1.4);
+      var cands = aliens.filter(function (a) { return a.alive; });
+      if (saucer && g.chance(0.5)) ai.target = saucer.x + 8 + saucer.vx * 0.5;
+      else if (cands.length) { var a = g.pick(cands); ai.target = a.x + a.w / 2; }
+    }
+    var px = player.x + 6, want = ai.target;
+    for (var i = 0; i < bombs.length; i++) {
+      var b = bombs[i];
+      if (b.y > CANNON_Y - 50 && Math.abs(b.x + 1 - px) < 10) want = px + (b.x + 1 < px ? 30 : -30);
+    }
+    var mv = clamp(want - px, -1, 1);
+    if (Math.abs(want - px) < 2) mv = 0;
+    player.x += mv * 90 * dt;
+    if (Math.abs(ai.target - px) < 4 && !bullet) fire(g);
+  }
+
+  function step(g, dt) {
+    var i, j;
+    for (i = booms.length - 1; i >= 0; i--) { booms[i].t += dt; if (booms[i].t > 0.25) booms.splice(i, 1); }
+    for (i = popups.length - 1; i >= 0; i--) { popups[i].t += dt; if (popups[i].t > (popups[i].big ? 1.8 : 1.2)) popups.splice(i, 1); }
+    player.flash = Math.max(0, player.flash - dt);
+    if (phase === "cleared") {
+      phaseT += dt;
+      if (phaseT > 1.8) startWave(g);
+      return;
+    }
+    if (phase === "dying" || phase === "invaded") {
+      phaseT += dt;
+      player.deadT += dt;
+      if (phaseT > 1.6) {
+        if (lives <= 0) {
+          if (demo) { reset(g, true); return; }
+          g.gameOver({ message: phase === "invaded" ? "INVADED!" : "GAME OVER", sub: "WAVE " + wave });
+          phase = "over";
+          return;
+        }
+        player = { x: 30, alive: true, cool: 0, deadT: 0, flash: 0 };
+        phase = "play";
+      }
+      return;
+    }
+    if (phase !== "play") return;
+
+    // Player.
+    if (demo) aiControl(g, dt);
+    else {
+      var inp = g.input;
+      player.x += clamp(inp.x, -1, 1) * 92 * dt;
+      if (inp.pressed("a") || (inp.a && !bullet)) fire(g);
+    }
+    player.x = clamp(player.x, LEFT, RIGHT - 13);
+
+    // March (frozen briefly while an alien explodes).
+    if (freezeT > 0) freezeT -= dt;
+    else {
+      marchAcc += 1 + Math.min(1.2, (wave - 1) * 0.15);
+      while (marchAcc >= 1 && phase === "play") {
+        marchAcc -= 1;
+        marchTick(g);
+      }
+      if (phase !== "play") return;
+    }
+
+    // Player bolt.
+    if (bullet) {
+      var hitSomething = false;
+      for (var sub = 0; sub < 5 && bullet; sub++) {
+        bullet.y -= 1;
+        var bx = bullet.x, by = bullet.y;
+        if (by < 12) { bullet = null; break; }
+        for (i = 0; i < aliens.length; i++) {
+          var a = aliens[i];
+          if (a.alive && bx >= a.x && bx < a.x + a.w && by >= a.y && by < a.y + a.h) {
+            killAlien(g, a);
+            bullet = null;
+            hitSomething = true;
+            break;
+          }
+        }
+        if (!bullet) break;
+        if (saucer && bx >= saucer.x && bx < saucer.x + 16 && by >= saucer.y && by < saucer.y + 7) {
+          var pts = g.pick([50, 100, 150, 100, 300]);
+          if (shots % 15 === 0) pts = 300;
+          if (!demo) {
+            g.addScore(pts);
+            [784, 988, 1175, 1568].forEach(function (f, k) { g.tone({ freq: f, dur: 0.08, vol: 0.25, delay: k * 0.05 }); });
+            g.flash(C.mag, 0.2, 0.25);
+          }
+          popups.push({ x: saucer.x + 8, y: saucer.y, text: String(pts), t: 0, big: false, color: C.yellow });
+          g.burst(saucer.x + 8, saucer.y + 3, { n: 30, colors: [C.mag, C.cyan, C.yellow, "#ffffff"], speed: 110, life: 0.8 });
+          g.shake(3, 0.2);
+          saucer = null;
+          bullet = null;
+          break;
+        }
+        for (j = 0; j < bombs.length; j++) {
+          var bm = bombs[j];
+          if (bx >= bm.x - 1 && bx <= bm.x + 3 && by >= bm.y && by <= bm.y + 7) {
+            g.burst(bx, by, { n: 6, colors: ["#ffffff", C.yellow], speed: 50, life: 0.25 });
+            bombs.splice(j, 1);
+            bullet = null;
+            break;
+          }
+        }
+        if (!bullet) break;
+        var sh = shieldSolid(bx, by);
+        if (sh) {
+          erode(g, sh, bx, by, 2);
+          bullet = null;
+          break;
+        }
+      }
+      if (hitSomething && phase !== "play") return;
+    }
+
+    // Bombs.
+    bombT -= dt;
+    var maxBombs = Math.min(6, 3 + Math.floor(wave / 2));
+    if (bombT <= 0) {
+      var n = alive();
+      bombT = Math.max(0.28, 1.15 - wave * 0.08 - (55 - n) * 0.006) * g.rand(0.6, 1.3);
+      if (bombs.length < maxBombs) dropBomb(g);
+    }
+    for (i = bombs.length - 1; i >= 0; i--) {
+      var b = bombs[i];
+      b.t += dt;
+      var steps = Math.max(1, Math.round(b.v * dt));
+      var gone = false;
+      for (var s2 = 0; s2 < steps && !gone; s2++) {
+        b.y += (b.v * dt) / steps;
+        var tipX = b.x + 1, tipY = b.y + 7;
+        var shs = shieldSolid(tipX, tipY);
+        if (shs) {
+          erode(g, shs, tipX, tipY, 2);
+          gone = true;
+        } else if (player.alive && tipY >= CANNON_Y + 1 && tipY <= CANNON_Y + 8 && tipX >= player.x && tipX < player.x + 13) {
+          gone = true;
+          killPlayer(g, false);
+          return;
+        } else if (tipY >= GROUND) {
+          for (var gx = tipX - 2; gx <= tipX + 2; gx++) if (gx >= 0 && gx < W && g.chance(0.7)) groundBits[gx] = 0;
+          g.burst(tipX, GROUND, { n: 5, colors: [C.green, "#ffffff"], speed: 40, life: 0.3, angle: -Math.PI / 2, spread: 2 });
+          gone = true;
+        }
+      }
+      if (gone) bombs.splice(i, 1);
+    }
+
+    // Saucer.
+    if (saucer) {
+      saucer.x += saucer.vx * dt;
+      if (!demo) {
+        saucerSndT -= dt;
+        if (saucerSndT <= 0) {
+          saucerSndT = 0.09;
+          g.tone({ freq: Math.floor(g.clock * 11) % 2 ? 1180 : 940, dur: 0.08, vol: 0.06, type: "triangle" });
+        }
+      }
+      if (saucer.x < -20 || saucer.x > W + 4) saucer = null;
+    } else if (alive() >= 8) {
+      saucerT -= dt;
+      if (saucerT <= 0) {
+        saucerT = g.rand(18, 28);
+        var fromLeft = g.chance(0.5);
+        saucer = { x: fromLeft ? -16 : W, y: 14, vx: fromLeft ? 48 : -48 };
+      }
+    }
+
+    // Extra life.
+    if (!demo && g.score >= nextLife) {
+      nextLife = 1e12;
+      lives = Math.min(6, lives + 1);
+      g.sfx("coin");
+      popups.push({ x: W / 2, y: 110, text: "EXTRA CANNON!", t: 0, big: false, color: C.green });
+    }
+  }
+
+  // ------------------------------------------------------------ draw
+  Arcade.run({
+    id: "starfall",
+    title: "Starfall",
+    tagline: "They march. You hold.",
+    accent: "#6dff8e",
+    width: W,
+    height: H,
+    bg: "#020208",
+    touch: "dpad",
+    touchButtons: [{ id: "a", label: "FIRE" }],
+    controls: [["←→", "MOVE"], ["SPACE", "FIRE (HOLD)"], ["P", "PAUSE"]],
+
+    init: function (g) {
+      bg = makeBackground(g);
+      buildSprites(g);
+      stars = [];
+      for (var i = 0; i < 26; i++) stars.push({ x: Math.floor(g.rand(0, W)), y: Math.floor(g.rand(12, 130)), p: g.rand(0, 6.28), s: g.rand(1, 3) });
+      reset(g, true);
+    },
+    start: function (g) {
+      reset(g, false);
+    },
+    attract: function (g, dt) {
+      step(g, dt);
+    },
+    update: function (g, dt) {
+      step(g, dt);
+    },
+    overUpdate: function (g, dt) {
+      for (var i = popups.length - 1; i >= 0; i--) { popups[i].t += dt; if (popups[i].t > 1.8) popups.splice(i, 1); }
+      for (i = booms.length - 1; i >= 0; i--) { booms[i].t += dt; if (booms[i].t > 0.25) booms.splice(i, 1); }
+    },
+    draw: function (g, ctx) {
+      var i;
+      ctx.fillStyle = C.bg0;
+      ctx.fillRect(-16, -16, W + 32, H + 32);
+      ctx.drawImage(bg, 0, 0);
+      for (i = 0; i < stars.length; i++) {
+        var st = stars[i];
+        if (Math.sin(g.clock * st.s + st.p) > 0.3) { ctx.fillStyle = "#ffffff"; ctx.fillRect(st.x, st.y, 1, 1); }
+      }
+
+      // Ground line (bombs bite chunks out of it).
+      ctx.fillStyle = C.green;
+      for (i = 0; i < W; i++) if (groundBits[i]) ctx.fillRect(i, GROUND, 1, 2);
+      ctx.fillStyle = "rgba(109,255,142,0.18)";
+      ctx.fillRect(0, GROUND - 1, W, 1);
+
+      // Shields.
+      for (i = 0; i < shields.length; i++) {
+        var s = shields[i];
+        if (s.dirty) renderShield(s);
+        ctx.globalCompositeOperation = "lighter";
+        ctx.globalAlpha = 0.5;
+        ctx.drawImage(glowGreen, s.x + SW / 2 - glowGreen.width / 2, s.y + SH / 2 - glowGreen.height / 2);
+        ctx.globalAlpha = 1;
+        ctx.globalCompositeOperation = "source-over";
+        ctx.drawImage(s.cv, s.x, s.y);
+      }
+
+      // Aliens.
+      ctx.globalCompositeOperation = "lighter";
+      for (i = 0; i < aliens.length; i++) {
+        var a = aliens[i];
+        if (!a.alive) continue;
+        var gl = glows[a.type];
+        ctx.drawImage(gl, a.x + a.w / 2 - gl.width / 2, a.y + 4 - gl.height / 2);
+      }
+      ctx.globalCompositeOperation = "source-over";
+      for (i = 0; i < aliens.length; i++) {
+        var al = aliens[i];
+        if (al.alive) ctx.drawImage(sprites[al.type][al.frame], Math.round(al.x), Math.round(al.y));
+      }
+      for (i = 0; i < booms.length; i++) {
+        var bo = booms[i];
+        ctx.drawImage(bo.t < 0.08 ? boomImgs.white : boomImgs[bo.type], Math.round(bo.x), Math.round(bo.y));
+      }
+
+      // Saucer.
+      if (saucer) {
+        var sx = Math.round(saucer.x);
+        ctx.globalCompositeOperation = "lighter";
+        ctx.drawImage(glowMag, sx + 8 - glowMag.width / 2, saucer.y + 3 - glowMag.height / 2);
+        ctx.globalCompositeOperation = "source-over";
+        ctx.drawImage(saucerImg, sx, saucer.y);
+        var li = Math.floor(g.clock * 8) % 4;
+        ctx.fillStyle = C.yellow;
+        for (var k = 0; k < 5; k++) if ((k + li) % 4 === 0) ctx.fillRect(sx + 1 + k * 3, saucer.y + 3, 2, 1);
+      }
+
+      // Bombs.
+      for (i = 0; i < bombs.length; i++) {
+        var bm = bombs[i];
+        var fr = Math.floor(bm.t * 10) % 2;
+        ctx.globalCompositeOperation = "lighter";
+        ctx.globalAlpha = 0.6;
+        ctx.drawImage(glowYellow, Math.round(bm.x) + 1 - glowYellow.width / 2, Math.round(bm.y) + 3 - glowYellow.height / 2);
+        ctx.globalAlpha = 1;
+        ctx.globalCompositeOperation = "source-over";
+        ctx.drawImage(bombImgs[bm.kind][fr], Math.round(bm.x), Math.round(bm.y));
+      }
+
+      // Player bolt.
+      if (bullet) {
+        ctx.globalCompositeOperation = "lighter";
+        ctx.drawImage(glowYellow, bullet.x - glowYellow.width / 2, bullet.y + 2 - glowYellow.height / 2);
+        ctx.globalCompositeOperation = "source-over";
+        ctx.fillStyle = C.yellow;
+        ctx.fillRect(bullet.x, bullet.y + 1, 1, 4);
+        ctx.fillStyle = "#ffffff";
+        ctx.fillRect(bullet.x, bullet.y, 1, 2);
+      }
+
+      // Cannon.
+      if (player.alive && g.state !== "over") {
+        var px = Math.round(player.x);
+        ctx.drawImage(cannonImg, px, CANNON_Y);
+        if (player.flash > 0) {
+          ctx.globalCompositeOperation = "lighter";
+          ctx.drawImage(glowYellow, px + 6 - glowYellow.width / 2, CANNON_Y - 2 - glowYellow.height / 2);
+          ctx.globalCompositeOperation = "source-over";
+        }
+      } else if (!player.alive && player.deadT < 1.5) {
+        ctx.drawImage(cannonBoom[Math.floor(player.deadT * 10) % 2], Math.round(player.x), CANNON_Y);
+      }
+
+      // Popups.
+      for (i = 0; i < popups.length; i++) {
+        var p = popups[i];
+        if (g.state === "title" && p.big) continue;
+        var al2 = Math.min(1, (p.big ? 1.8 : 1.2) - p.t) * 1.5;
+        if (p.big) g.text(p.text, p.x, p.y, { align: "center", scale: 2, color: "#ffffff", shadow: C.mag, alpha: Math.min(1, al2) });
+        else g.text(p.text, p.x, p.y - p.t * 10, { align: "center", color: p.color || C.yellow, alpha: Math.min(1, al2), shadow: C.bg0 });
+      }
+
+      // HUD.
+      g.text("SCORE " + pad(g.score, 5), 4, 2, { color: C.hud });
+      g.text("HI " + pad(Math.max(g.best, g.score), 5), W / 2, 2, { align: "center", color: C.dim });
+      g.text(demo ? "DEMO" : "WAVE " + wave, W - 4, 2, { align: "right", color: C.green });
+      var lv = Math.max(0, lives - (player.alive ? 1 : 0));
+      g.text(String(Math.max(0, lives)), 5, 171, { color: C.green });
+      for (i = 0; i < Math.min(lv, 5); i++) ctx.drawImage(cannonImg, 16 + i * 16, 171);
+    },
+  });
+})();
+</script>
+</body>
+</html>

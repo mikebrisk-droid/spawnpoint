@@ -1,0 +1,1484 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover,user-scalable=no">
+<title>Flipper Fever</title>
+</head>
+<body>
+<script src="../_shared/arcade.js"></script>
+<script src="table.js"></script>
+<script>
+(function () {
+  "use strict";
+
+  var FT = window.FlipperTable;
+  var W = 480, H = 270, PR = 2;
+  var X0 = 150; // table offset inside the 16:9 frame
+  var TH = FT.TH;
+  var COL = {
+    bg: "#12051a", plum: "#3a0a4a", violet: "#7a1a8a", pink: "#ff3ea5", cyan: "#43e8ff", yellow: "#ffe14d",
+    white: "#fff6fb", ink: "#0a0210", dmd: "#ffc93c", dmdOff: "#2b0c16", dim: "#b07ac0",
+  };
+  var MULT_POS = [[60, 191], [75, 186], [91, 186], [106, 191]];
+  var TARGET_ARROW_Y = 160;
+
+  var g, table, S;
+  var layer, ballSpr, bumperSpr = {}, glows = {};
+  var dmdCanvas, dmdCtx, dmdMesh;
+
+  // ------------------------------------------------------------------ utils
+  function cnv(w, h) {
+    var c = document.createElement("canvas");
+    c.width = Math.max(1, w);
+    c.height = Math.max(1, h);
+    return c;
+  }
+  function hexA(hex, a) {
+    var n = parseInt(hex.slice(1), 16);
+    return "rgba(" + (n >> 16) + "," + ((n >> 8) & 255) + "," + (n & 255) + "," + a + ")";
+  }
+  function fmt(n) {
+    return String(Math.floor(n)).replace(/\B(?=(\d{3})+(?!\d))/g, ",");
+  }
+  function tx(x) { return X0 + x; }
+  function snap(v) { return Math.round(v * PR) / PR; }
+
+  function makeGlow(color, r) {
+    var s = Math.ceil(r * PR);
+    var c = cnv(s * 2, s * 2);
+    var x = c.getContext("2d");
+    var gr = x.createRadialGradient(s, s, 0, s, s, s);
+    gr.addColorStop(0, hexA(color, 0.75));
+    gr.addColorStop(0.35, hexA(color, 0.28));
+    gr.addColorStop(1, hexA(color, 0));
+    x.fillStyle = gr;
+    x.fillRect(0, 0, s * 2, s * 2);
+    c.rad = r;
+    return c;
+  }
+  function glow(ctx, spr, x, y, scale, alpha) {
+    if (alpha != null && alpha <= 0.01) return;
+    var r = spr.rad * (scale || 1);
+    ctx.globalAlpha = alpha == null ? 1 : Math.min(1, alpha);
+    ctx.globalCompositeOperation = "lighter";
+    ctx.drawImage(spr, x - r, y - r, r * 2, r * 2);
+    ctx.globalCompositeOperation = "source-over";
+    ctx.globalAlpha = 1;
+  }
+
+  // ------------------------------------------------------------------ art
+  function neon(x, pts, color, width, closed) {
+    x.lineCap = "round";
+    x.lineJoin = "round";
+    var passes = [[width + 5, 0.07], [width + 2.6, 0.16], [width + 1, 0.45], [width, 1], [Math.max(0.5, width * 0.4), -1]];
+    for (var p = 0; p < passes.length; p++) {
+      x.beginPath();
+      x.moveTo(pts[0], pts[1]);
+      for (var i = 2; i < pts.length; i += 2) x.lineTo(pts[i], pts[i + 1]);
+      if (closed) x.closePath();
+      x.lineWidth = passes[p][0];
+      x.strokeStyle = passes[p][1] < 0 ? "rgba(255,255,255,0.75)" : hexA(color, passes[p][1]);
+      x.stroke();
+    }
+  }
+  function offsetPts(pts) {
+    var out = [];
+    for (var i = 0; i < pts.length; i += 2) out.push(tx(pts[i]), pts[i + 1]);
+    return out;
+  }
+  function tablePath(x) {
+    x.beginPath();
+    x.moveTo(tx(6), TH);
+    x.lineTo(tx(6), 92);
+    x.arc(tx(90), 92, 84, Math.PI, Math.PI * 2);
+    x.lineTo(tx(174), TH);
+    x.closePath();
+  }
+  function roundRect(x, rx, ry, rw, rh, r) {
+    x.beginPath();
+    x.moveTo(rx + r, ry);
+    x.lineTo(rx + rw - r, ry);
+    x.quadraticCurveTo(rx + rw, ry, rx + rw, ry + r);
+    x.lineTo(rx + rw, ry + rh - r);
+    x.quadraticCurveTo(rx + rw, ry + rh, rx + rw - r, ry + rh);
+    x.lineTo(rx + r, ry + rh);
+    x.quadraticCurveTo(rx, ry + rh, rx, ry + rh - r);
+    x.lineTo(rx, ry + r);
+    x.quadraticCurveTo(rx, ry, rx + r, ry);
+    x.closePath();
+  }
+
+  function drawPanel(x, px, color) {
+    var gr = x.createLinearGradient(0, 4, 0, H - 4);
+    gr.addColorStop(0, "#26092f");
+    gr.addColorStop(0.5, "#170620");
+    gr.addColorStop(1, "#100417");
+    roundRect(x, px, 4, 142, H - 8, 6);
+    x.fillStyle = gr;
+    x.fill();
+    // Diagonal pin-stripes.
+    x.save();
+    roundRect(x, px, 4, 142, H - 8, 6);
+    x.clip();
+    x.strokeStyle = hexA(COL.violet, 0.12);
+    x.lineWidth = 1;
+    for (var k = -300; k < 300; k += 9) {
+      x.beginPath();
+      x.moveTo(px + k, 4);
+      x.lineTo(px + k + 270, H - 4);
+      x.stroke();
+    }
+    x.restore();
+    x.lineWidth = 1;
+    roundRect(x, px + 0.5, 4.5, 141, H - 9, 6);
+    x.strokeStyle = hexA(color, 0.9);
+    x.stroke();
+    roundRect(x, px + 3.5, 7.5, 135, H - 15, 4);
+    x.strokeStyle = hexA(COL.violet, 0.55);
+    x.stroke();
+  }
+
+  function makeLayer() {
+    var c = cnv(W * PR, H * PR);
+    var x = c.getContext("2d");
+    x.scale(PR, PR);
+    x.fillStyle = COL.bg;
+    x.fillRect(0, 0, W, H);
+
+    drawPanel(x, 4, COL.pink);
+    drawPanel(x, 334, COL.cyan);
+
+    // ---- table body
+    x.fillStyle = "#0b0210";
+    x.fillRect(X0, 0, 180, H);
+    var rail = x.createLinearGradient(X0, 0, X0 + 6, 0);
+    rail.addColorStop(0, "#2a0c34");
+    rail.addColorStop(0.5, "#6a2a7a");
+    rail.addColorStop(1, "#1a0620");
+    x.fillStyle = rail;
+    x.fillRect(X0, 0, 5, H);
+    x.save();
+    x.translate(2 * X0 + 180, 0);
+    x.scale(-1, 1);
+    x.fillStyle = rail;
+    x.fillRect(X0, 0, 5, H);
+    x.restore();
+
+    x.save();
+    tablePath(x);
+    x.clip();
+    var pf = x.createLinearGradient(0, 0, 0, TH);
+    pf.addColorStop(0, "#4a0f5c");
+    pf.addColorStop(0.45, "#2c0838");
+    pf.addColorStop(1, "#1a0524");
+    x.fillStyle = pf;
+    x.fillRect(X0, 0, 180, TH);
+    // Sunburst behind the bumpers.
+    var cx = tx(90), cy = 96;
+    for (var i = 0; i < 28; i++) {
+      var a0 = (i / 28) * Math.PI * 2;
+      var a1 = ((i + 0.5) / 28) * Math.PI * 2;
+      x.beginPath();
+      x.moveTo(cx, cy);
+      x.lineTo(cx + Math.cos(a0) * 260, cy + Math.sin(a0) * 260);
+      x.lineTo(cx + Math.cos(a1) * 260, cy + Math.sin(a1) * 260);
+      x.closePath();
+      x.fillStyle = i % 2 ? "rgba(67,232,255,0.035)" : "rgba(255,62,165,0.06)";
+      x.fill();
+    }
+    var halo = x.createRadialGradient(cx, cy, 4, cx, cy, 70);
+    halo.addColorStop(0, "rgba(255,62,165,0.28)");
+    halo.addColorStop(1, "rgba(255,62,165,0)");
+    x.fillStyle = halo;
+    x.fillRect(X0, 0, 180, 200);
+    // Dot grid.
+    x.fillStyle = hexA(COL.violet, 0.45);
+    for (var gy = 4; gy < TH; gy += 6) for (var gx = 4; gx < 180; gx += 6) x.fillRect(tx(gx), gy, 0.5, 0.5);
+    // Rings around the bumper cluster.
+    x.strokeStyle = hexA(COL.cyan, 0.16);
+    x.lineWidth = 1;
+    x.beginPath();
+    x.arc(cx, 92, 44, 0, Math.PI * 2);
+    x.stroke();
+    x.strokeStyle = hexA(COL.pink, 0.12);
+    x.beginPath();
+    x.arc(cx, 92, 52, 0, Math.PI * 2);
+    x.stroke();
+    // Shooter lane channel.
+    x.fillStyle = "rgba(5,1,10,0.55)";
+    x.fillRect(tx(160), 100, 14, TH);
+    for (var cy2 = 130; cy2 < 240; cy2 += 12) {
+      x.strokeStyle = hexA(COL.cyan, 0.18);
+      x.beginPath();
+      x.moveTo(tx(163), cy2 + 4);
+      x.lineTo(tx(167), cy2);
+      x.lineTo(tx(171), cy2 + 4);
+      x.stroke();
+    }
+    // Drain glow.
+    var dg = x.createLinearGradient(0, 236, 0, TH);
+    dg.addColorStop(0, "rgba(0,0,0,0)");
+    dg.addColorStop(1, "rgba(0,0,0,0.75)");
+    x.fillStyle = dg;
+    x.fillRect(X0, 236, 180, 40);
+    // Playfield lettering.
+    Arcade.text(x, "FEVER", tx(83), 204, { align: "center", color: hexA(COL.pink, 0.28) });
+    x.restore();
+
+    // Apron plates.
+    x.fillStyle = "#1b0622";
+    x.strokeStyle = hexA(COL.pink, 0.6);
+    x.lineWidth = 1;
+    x.beginPath();
+    x.moveTo(tx(16), 252);
+    x.lineTo(tx(62), 252);
+    x.lineTo(tx(68), TH);
+    x.lineTo(tx(16), TH);
+    x.closePath();
+    x.fill();
+    x.stroke();
+    x.beginPath();
+    x.moveTo(tx(150), 252);
+    x.lineTo(tx(104), 252);
+    x.lineTo(tx(98), TH);
+    x.lineTo(tx(150), TH);
+    x.closePath();
+    x.fill();
+    x.stroke();
+    Arcade.text(x, "FLIPPER", tx(40), 258, { align: "center", color: COL.cyan });
+    Arcade.text(x, "FEVER", tx(126), 258, { align: "center", color: COL.pink });
+
+    // Unlit inserts.
+    for (i = 0; i < 4; i++) insertShape(x, MULT_POS[i][0], MULT_POS[i][1], "#2a0a33", hexA(COL.yellow, 0.35), (i + 2) + "×", hexA(COL.yellow, 0.35));
+    for (i = 0; i < 4; i++) arrowShape(x, FT.TARGET_X[i] + 4, TARGET_ARROW_Y, "#2a0a33", hexA(COL.yellow, 0.3));
+    for (i = 0; i < 3; i++) {
+      x.fillStyle = "#2a0a33";
+      x.beginPath();
+      x.arc(tx(FT.LANES[i]), 33, 3, 0, Math.PI * 2);
+      x.fill();
+      x.strokeStyle = hexA(COL.cyan, 0.4);
+      x.stroke();
+    }
+    // Ball-save shield.
+    shieldShape(x, 83, 230, "#2a0a33", hexA(COL.cyan, 0.4));
+
+    // Sling bodies.
+    for (i = 0; i < 2; i++) {
+      var s = table.slings[i];
+      x.beginPath();
+      x.moveTo(tx(s.a[0]), s.a[1]);
+      x.lineTo(tx(s.b[0]), s.b[1]);
+      x.lineTo(tx(s.c[0]), s.c[1]);
+      x.closePath();
+      var sg = x.createLinearGradient(0, s.a[1], 0, s.c[1]);
+      sg.addColorStop(0, "#5a1470");
+      sg.addColorStop(1, "#2a0838");
+      x.fillStyle = sg;
+      x.fill();
+    }
+
+    // Walls as neon tubes.
+    for (i = 0; i < table.polys.length; i++) {
+      var p = table.polys[i];
+      var col = p.style === "guide" ? COL.pink : p.style === "post" ? COL.yellow : p.style === "sling" ? COL.pink : COL.cyan;
+      var wdt = p.style === "post" ? 2.4 : p.style === "outer" ? 1.4 : 1.6;
+      neon(x, offsetPts(p.pts), col, wdt);
+    }
+    for (i = 0; i < 2; i++) {
+      s = table.slings[i];
+      neon(x, [tx(s.a[0]), s.a[1], tx(s.b[0]), s.b[1], tx(s.c[0]), s.c[1]], COL.pink, 1.6);
+    }
+    // Gate.
+    neon(x, [tx(174), 100, tx(160), 112], COL.cyan, 0.8);
+    // Saucer hole.
+    var sx = tx(FT.SAUCER.x), sy = FT.SAUCER.y;
+    x.fillStyle = "#06010a";
+    x.beginPath();
+    x.arc(sx, sy, 6, 0, Math.PI * 2);
+    x.fill();
+    x.strokeStyle = hexA(COL.yellow, 0.5);
+    x.lineWidth = 1;
+    x.beginPath();
+    x.arc(sx, sy, 6.5, 0, Math.PI * 2);
+    x.stroke();
+    // Flipper pivots' shadows.
+    x.fillStyle = "rgba(0,0,0,0.35)";
+    for (i = 0; i < 2; i++) {
+      x.beginPath();
+      x.arc(tx(table.flippers[i].x) + 1, table.flippers[i].y + 2, 5, 0, Math.PI * 2);
+      x.fill();
+    }
+
+    // ---- static panel text
+    Arcade.text(x, "BALL", 16, 86, { color: COL.dim });
+    Arcade.text(x, "MULTIPLIER", 16, 104, { color: COL.dim });
+    Arcade.text(x, "FEVER", 16, 136, { color: COL.dim });
+    Arcade.text(x, "TILT NOT INCLUDED.", 75, 250, { align: "center", color: hexA(COL.pink, 0.55) });
+
+    Arcade.text(x, "HIGH SCORE", 346, 58, { color: hexA(COL.cyan, 0.8) });
+    Arcade.text(x, "HOW TO PLAY", 346, 100, { color: hexA(COL.cyan, 0.8) });
+    var tips = ["ROLL ALL 3 TOP LANES", "TO RAISE MULTIPLIER", "", "DROP THE 4 TARGETS", "TO FEED THE FEVER", "", "FEVER FULL? HIT THE", "SAUCER: MULTIBALL!"];
+    for (i = 0; i < tips.length; i++) Arcade.text(x, tips[i], 346, 112 + i * 9, { color: i % 3 === 1 ? "#d9a8e6" : "#f2d6f7" });
+    return c;
+  }
+
+  function insertShape(x, ix, iy, fill, stroke, label, labelColor) {
+    roundRect(x, tx(ix) - 7, iy - 4.5, 14, 9, 3);
+    x.fillStyle = fill;
+    x.fill();
+    x.strokeStyle = stroke;
+    x.lineWidth = 0.75;
+    x.stroke();
+    if (label) Arcade.text(x, label, tx(ix) + 1, iy - 3, { align: "center", color: labelColor });
+  }
+  function arrowShape(x, ax, ay, fill, stroke) {
+    x.beginPath();
+    x.moveTo(tx(ax), ay - 4);
+    x.lineTo(tx(ax) + 3.5, ay + 2);
+    x.lineTo(tx(ax) - 3.5, ay + 2);
+    x.closePath();
+    x.fillStyle = fill;
+    x.fill();
+    x.strokeStyle = stroke;
+    x.lineWidth = 0.75;
+    x.stroke();
+  }
+  function shieldShape(x, sx, sy, fill, stroke) {
+    x.beginPath();
+    x.moveTo(tx(sx) - 4, sy - 4);
+    x.lineTo(tx(sx) + 4, sy - 4);
+    x.lineTo(tx(sx) + 4, sy);
+    x.lineTo(tx(sx), sy + 4);
+    x.lineTo(tx(sx) - 4, sy);
+    x.closePath();
+    x.fillStyle = fill;
+    x.fill();
+    x.strokeStyle = stroke;
+    x.lineWidth = 0.75;
+    x.stroke();
+  }
+
+  function makeBall() {
+    var s = 10 * PR;
+    var c = cnv(s, s);
+    var x = c.getContext("2d");
+    var r = 4 * PR;
+    var m = s / 2;
+    var gr = x.createRadialGradient(m - r * 0.35, m - r * 0.4, r * 0.1, m, m, r);
+    gr.addColorStop(0, "#ffffff");
+    gr.addColorStop(0.3, "#e6e9f5");
+    gr.addColorStop(0.72, "#8d91ad");
+    gr.addColorStop(1, "#38304e");
+    x.fillStyle = gr;
+    x.beginPath();
+    x.arc(m, m, r, 0, Math.PI * 2);
+    x.fill();
+    x.fillStyle = "rgba(255,62,165,0.55)";
+    x.beginPath();
+    x.arc(m + r * 0.25, m + r * 0.55, r * 0.32, 0, Math.PI * 2);
+    x.fill();
+    x.fillStyle = "rgba(67,232,255,0.5)";
+    x.beginPath();
+    x.arc(m - r * 0.55, m + r * 0.2, r * 0.22, 0, Math.PI * 2);
+    x.fill();
+    return c;
+  }
+
+  function makeBumper(color, lit) {
+    var R = 14;
+    var s = R * 2 * PR;
+    var c = cnv(s, s);
+    var x = c.getContext("2d");
+    x.scale(PR, PR);
+    // Skirt.
+    x.fillStyle = lit ? hexA(color, 0.5) : "#1c0624";
+    x.beginPath();
+    x.arc(R, R + 1, 11.5, 0, Math.PI * 2);
+    x.fill();
+    x.lineWidth = 1.2;
+    x.strokeStyle = lit ? "#ffffff" : color;
+    x.beginPath();
+    x.arc(R, R + 1, 11, 0, Math.PI * 2);
+    x.stroke();
+    // Cap.
+    var gr = x.createRadialGradient(R - 2, R - 3, 1, R, R, 9);
+    gr.addColorStop(0, "#ffffff");
+    gr.addColorStop(lit ? 0.6 : 0.25, lit ? "#ffffff" : hexA(color, 1));
+    gr.addColorStop(1, lit ? color : "#3a0a4a");
+    x.fillStyle = gr;
+    x.beginPath();
+    x.arc(R, R, 8.5, 0, Math.PI * 2);
+    x.fill();
+    x.strokeStyle = lit ? "#ffffff" : hexA("#ffffff", 0.6);
+    x.lineWidth = 0.75;
+    x.beginPath();
+    x.arc(R, R, 5, 0, Math.PI * 2);
+    x.stroke();
+    // Star on the cap.
+    x.fillStyle = lit ? color : "#ffffff";
+    x.beginPath();
+    for (var i = 0; i < 10; i++) {
+      var a = -Math.PI / 2 + (i * Math.PI) / 5;
+      var rr = i % 2 ? 1.4 : 3.4;
+      if (i === 0) x.moveTo(R + Math.cos(a) * rr, R + Math.sin(a) * rr);
+      else x.lineTo(R + Math.cos(a) * rr, R + Math.sin(a) * rr);
+    }
+    x.closePath();
+    x.fill();
+    c.rad = R;
+    return c;
+  }
+
+  function makeDMD() {
+    dmdCanvas = cnv(88, 24);
+    dmdCtx = dmdCanvas.getContext("2d");
+    var w = 88 * 3, h = 24 * 3;
+    dmdMesh = cnv(w, h);
+    var x = dmdMesh.getContext("2d");
+    x.fillStyle = "rgba(6,1,4,0.82)";
+    for (var i = 0; i < 88; i++) x.fillRect(i * 3 + 2, 0, 1, h);
+    for (var j = 0; j < 24; j++) x.fillRect(0, j * 3 + 2, w, 1);
+  }
+
+  // ------------------------------------------------------------------ state
+  function newState(demo) {
+    return {
+      demo: demo,
+      ball: 1,
+      phase: "serve",
+      phaseT: 0,
+      mult: 1,
+      bonus: 0,
+      lanes: [false, false, false],
+      laneFlash: [0, 0, 0],
+      skill: false,
+      skillT: 0,
+      targetFlash: [0, 0, 0, 0],
+      bankT: 0,
+      fever: 0,
+      feverReady: false,
+      feverOn: false,
+      saveT: 0,
+      saveArmed: true,
+      bumperFlash: [0, 0, 0],
+      bumperRing: [0, 0, 0],
+      slingFlash: [0, 0],
+      saucerFlash: 0,
+      inlaneFlash: [0, 0],
+      multFlash: 0,
+      popups: [],
+      pull: 0,
+      charging: false,
+      plungeTick: 0,
+      plungeAnim: 0,
+      autoLaunch: 0,
+      hitStop: 0,
+      dmd: [],
+      score: 0,
+      bonusTotal: 0,
+      bonusShown: 0,
+      wallSfx: 0,
+      drained: 0,
+      ai: { hold: [0, 0], cool: [0, 0], launchT: 0, power: 0.6 },
+      feverTextT: 0,
+    };
+  }
+
+  function score() {
+    return S.demo ? S.score : g.score;
+  }
+
+  function award(base, x, y, label, color) {
+    var pts = base * S.mult * (S.feverOn ? 2 : 1);
+    if (S.demo) S.score += pts;
+    else g.addScore(pts);
+    if (x != null && S.popups.length < 24) S.popups.push({ x: x, y: y, text: label || fmt(pts), t: 0, color: color || "#ffffff" });
+    return pts;
+  }
+  function addFever(n) {
+    if (S.feverOn || S.feverReady) return;
+    S.fever = Math.min(100, S.fever + n);
+    if (S.fever >= 100) {
+      S.feverReady = true;
+      dmdShow("FEVER READY", "HIT SAUCER", 2.2);
+      if (!S.demo) g.sfx("power");
+    }
+  }
+  function dmdShow(l1, l2, dur, big) {
+    S.dmd.push({ l1: l1, l2: l2 || "", dur: dur || 1.5, t: 0, big: !!big });
+    if (S.dmd.length > 3) S.dmd.splice(0, S.dmd.length - 3);
+  }
+
+  function resetBallState() {
+    S.mult = 1;
+    S.bonus = 0;
+    S.lanes = [false, false, false];
+    S.saveArmed = true;
+    S.saveT = 0;
+    S.skill = true;
+    S.skillT = 0;
+  }
+
+  function serve() {
+    table.serve();
+    S.phase = "serve";
+    S.phaseT = 0;
+    S.pull = 0;
+    S.charging = false;
+    S.ai.launchT = 0;
+    S.ai.power = 0.25 + g.rand() * 0.75;
+  }
+
+  function startGame(demo) {
+    S = newState(demo);
+    table.reset();
+    resetBallState();
+    serve();
+    if (!demo) dmdShow("BALL 1", "SHOOT!", 1.6);
+  }
+
+  // ------------------------------------------------------------------ sound
+  var quiet = function () { return S && S.demo; };
+  function sfxFlip(on) {
+    if (quiet()) return;
+    if (on) {
+      g.noise({ dur: 0.035, vol: 0.2, filter: 2600, to: 800 });
+      g.tone({ freq: 150, to: 70, dur: 0.05, vol: 0.2, type: "square" });
+    } else g.noise({ dur: 0.03, vol: 0.1, filter: 1200 });
+  }
+  function sfxBumper(i) {
+    if (quiet()) return;
+    var f = [330, 392, 262][i] || 330;
+    g.tone({ freq: f * 2, to: f, dur: 0.07, vol: 0.3, type: "square" });
+    g.tone({ freq: f / 2, to: 55, dur: 0.12, vol: 0.32, type: "triangle" });
+    g.noise({ dur: 0.04, vol: 0.22, filter: 5000 });
+  }
+  function sfxSling() {
+    if (quiet()) return;
+    g.noise({ dur: 0.05, vol: 0.28, filter: 7000, to: 1500 });
+    g.tone({ freq: 720, to: 300, dur: 0.05, vol: 0.18, type: "square" });
+  }
+  function sfxTarget(i) {
+    if (quiet()) return;
+    g.tone({ freq: 523 + i * 110, to: 210, dur: 0.1, vol: 0.28, type: "square" });
+    g.noise({ dur: 0.06, vol: 0.28, filter: 2500 });
+  }
+  function sfxLane(i) {
+    if (quiet()) return;
+    g.tone({ freq: 1046 + i * 140, dur: 0.06, vol: 0.22, type: "triangle" });
+    g.tone({ freq: 1568 + i * 140, dur: 0.09, vol: 0.2, type: "triangle", delay: 0.05 });
+  }
+  function sfxArp(base, n, step, type) {
+    if (quiet()) return;
+    for (var i = 0; i < n; i++) g.tone({ freq: base * Math.pow(2, (i * step) / 12), dur: 0.09, vol: 0.28, type: type || "square", delay: i * 0.055 });
+  }
+
+  // ------------------------------------------------------------------ events
+  function onEvent(type, a, b) {
+    if (!S) return;
+    var i, x, y;
+    if (type === "bumper") {
+      var bm = table.bumpers[a];
+      S.bumperFlash[a] = 1;
+      S.bumperRing[a] = 1;
+      S.bonus += 10;
+      S.skillT = 99;
+      award(S.feverOn ? 500 : 100, tx(bm.x), bm.y - 14, null, a === 2 ? COL.cyan : "#ffd0e8");
+      addFever(3);
+      sfxBumper(a);
+      var ang = Math.atan2(b.y - bm.y, b.x - bm.x);
+      g.burst(tx(bm.x + Math.cos(ang) * 9), bm.y + Math.sin(ang) * 9, { n: 8, colors: [a === 2 ? COL.cyan : COL.pink, "#ffffff"], speed: 90, life: 0.3, angle: ang, spread: 1.6 });
+      if (!S.demo) g.shake(1.5, 0.08);
+    } else if (type === "sling") {
+      S.slingFlash[a] = 1;
+      S.skillT = 99;
+      award(10);
+      addFever(1);
+      sfxSling();
+      var sl = table.slings[a];
+      g.burst(tx((sl.a[0] + sl.c[0]) / 2), (sl.a[1] + sl.c[1]) / 2, { n: 6, colors: [COL.pink, "#ffffff"], speed: 70, life: 0.25 });
+    } else if (type === "target") {
+      S.targetFlash[a] = 1;
+      S.bonus += 50;
+      S.skillT = 99;
+      x = tx(FT.TARGET_X[a] + FT.TARGET_W / 2);
+      award(500, x, FT.TARGET_Y - 8, null, COL.yellow);
+      addFever(5);
+      sfxTarget(a);
+      g.burst(x, FT.TARGET_Y, { n: 10, colors: [COL.yellow, "#ffffff", COL.pink], speed: 80, life: 0.35 });
+      var all = true;
+      for (i = 0; i < table.targets.length; i++) if (table.targets[i].on) all = false;
+      if (all) {
+        S.bankT = 1.4;
+        S.bonus += 500;
+        award(5000, tx(84), FT.TARGET_Y - 18, null, COL.yellow);
+        addFever(20);
+        dmdShow("TARGETS", "COMPLETE", 1.6);
+        sfxArp(392, 5, 4, "square");
+        if (!S.demo) {
+          S.hitStop = 0.07;
+          g.flash(COL.yellow, 0.16, 0.25);
+          g.shake(3, 0.2);
+        }
+      }
+    } else if (type === "zone") {
+      if (a <= 2) laneHit(a);
+      else if (a <= 4) {
+        S.inlaneFlash[a - 3] = 1;
+        award(100);
+        addFever(2);
+        if (!quiet()) g.tone({ freq: 880, dur: 0.05, vol: 0.18, type: "triangle" });
+      } else {
+        award(500);
+        dmdShow("OUTLANE", "", 1.2, true);
+        if (!quiet()) g.tone({ freq: 220, to: 110, dur: 0.3, vol: 0.25, type: "sawtooth" });
+      }
+    } else if (type === "saucer") {
+      S.saucerFlash = 1;
+      S.skillT = 99;
+      S.bonus += 300;
+      if (S.feverOn) {
+        award(25000, tx(FT.SAUCER.x + 12), FT.SAUCER.y - 12, "JACKPOT", COL.yellow);
+        dmdShow("JACKPOT!", fmt(25000 * S.mult * 2), 2, true);
+        sfxArp(523, 8, 3, "square");
+        if (!S.demo) {
+          S.hitStop = 0.09;
+          g.flash("#ffffff", 0.2, 0.35);
+          g.shake(4, 0.3);
+        }
+        g.burst(tx(FT.SAUCER.x), FT.SAUCER.y, { n: 40, colors: [COL.yellow, COL.pink, COL.cyan, "#ffffff"], speed: 160, life: 0.8 });
+      } else if (S.feverReady) {
+        award(5000, tx(FT.SAUCER.x + 12), FT.SAUCER.y - 12, null, COL.yellow);
+        startFever();
+      } else {
+        award(2500, tx(FT.SAUCER.x + 12), FT.SAUCER.y - 12, null, COL.yellow);
+        addFever(8);
+        sfxArp(330, 4, 5, "triangle");
+      }
+    } else if (type === "eject") {
+      if (!quiet()) {
+        g.noise({ dur: 0.08, vol: 0.3, filter: 1800 });
+        g.tone({ freq: 200, to: 420, dur: 0.08, vol: 0.25, type: "square" });
+      }
+      g.burst(tx(FT.SAUCER.x), FT.SAUCER.y, { n: 10, colors: [COL.yellow, "#ffffff"], speed: 80, life: 0.3 });
+    } else if (type === "wall") {
+      if (S.wallSfx <= 0 && !quiet()) {
+        S.wallSfx = 0.05;
+        g.tone({ freq: 160 + Math.min(a, 600) * 0.3, to: 90, dur: 0.035, vol: Math.min(0.2, a / 3000), type: "triangle" });
+      }
+    } else if (type === "flipperHit") {
+      if (!quiet() && a > 300) g.noise({ dur: 0.03, vol: Math.min(0.2, a / 4000), filter: 1500 });
+    } else if (type === "drain") {
+      S.drained++;
+    }
+  }
+
+  function laneHit(i) {
+    S.laneFlash[i] = 1;
+    S.bonus += 200;
+    if (S.skill && S.skillT < 4) {
+      award(10000, tx(FT.LANES[i]), 46, "SKILL SHOT", COL.yellow);
+      dmdShow("SKILL SHOT", fmt(10000 * S.mult), 2);
+      sfxArp(659, 6, 4, "triangle");
+      if (!S.demo) {
+        g.flash(COL.yellow, 0.2, 0.3);
+        S.hitStop = 0.06;
+      }
+    }
+    S.skill = false;
+    if (S.lanes[i]) {
+      award(100, tx(FT.LANES[i]), 46);
+      sfxLane(i);
+      return;
+    }
+    S.lanes[i] = true;
+    award(1000, tx(FT.LANES[i]), 46, null, COL.cyan);
+    addFever(6);
+    sfxLane(i);
+    g.burst(tx(FT.LANES[i]), 33, { n: 8, colors: [COL.cyan, "#ffffff"], speed: 60, life: 0.3 });
+    if (S.lanes[0] && S.lanes[1] && S.lanes[2]) {
+      S.lanes = [false, false, false];
+      S.laneFlash = [1.2, 1.2, 1.2];
+      if (S.mult < 5) {
+        S.mult++;
+        S.multFlash = 1.5;
+        dmdShow("MULTIPLIER", S.mult + "×", 1.8);
+        if (!quiet()) g.sfx("power");
+        if (!S.demo) g.flash(COL.cyan, 0.15, 0.2);
+      } else {
+        award(10000, tx(90), 52, null, COL.cyan);
+        dmdShow("LANES", "10,000", 1.5);
+        sfxArp(523, 4, 4);
+      }
+    }
+  }
+
+  function startFever() {
+    S.feverReady = false;
+    S.feverOn = true;
+    S.fever = 100;
+    S.feverTextT = 0;
+    dmdShow("FEVER", "MULTIBALL!", 2.4, true);
+    S.saveT = 8;
+    var nb = table.serve();
+    nb.y -= 0.01;
+    S.autoLaunch = 0.6;
+    if (!S.demo) {
+      g.flash(COL.pink, 0.3, 0.45);
+      g.shake(4, 0.35);
+      S.hitStop = 0.12;
+      sfxArp(392, 10, 2, "square");
+    }
+  }
+
+  function rotateLanes(dir) {
+    if (!(S.lanes[0] || S.lanes[1] || S.lanes[2])) return;
+    if (S.lanes[0] && S.lanes[1] && S.lanes[2]) return;
+    var l = S.lanes;
+    S.lanes = dir > 0 ? [l[2], l[0], l[1]] : [l[1], l[2], l[0]];
+  }
+
+  // ------------------------------------------------------------------ AI (attract mode)
+  function aiFlippers(dt) {
+    var want = [false, false];
+    for (var k = 0; k < 2; k++) {
+      var f = table.flippers[k];
+      var c = Math.cos(f.rest), s = Math.sin(f.rest);
+      for (var i = 0; i < table.balls.length; i++) {
+        var b = table.balls[i];
+        var rx = b.x - f.x, ry = b.y - f.y;
+        var lx = rx * c + ry * s;
+        var ly = -rx * s + ry * c;
+        var up = k === 0 ? ly : -ly;
+        if (lx > f.len * 0.25 && lx < f.len + 4 && up > -16 && up < 2 && b.vy > -30) want[k] = true;
+      }
+      var ai = S.ai;
+      if (ai.hold[k] > 0) ai.hold[k] -= dt;
+      else if (ai.cool[k] > 0) ai.cool[k] -= dt;
+      else if (want[k] && g.rand() < 0.85) {
+        ai.hold[k] = 0.2;
+        ai.cool[k] = 0.22;
+      }
+    }
+    return [S.ai.hold[0] > 0, S.ai.hold[1] > 0];
+  }
+
+  // ------------------------------------------------------------------ simulation
+  function tick(dt, demo) {
+    var i;
+    // Timers that run even during hit-stop.
+    for (i = 0; i < 3; i++) {
+      S.bumperFlash[i] = Math.max(0, S.bumperFlash[i] - dt * 6);
+      S.bumperRing[i] = Math.max(0, S.bumperRing[i] - dt * 3);
+      S.laneFlash[i] = Math.max(0, S.laneFlash[i] - dt * 2);
+    }
+    for (i = 0; i < 2; i++) {
+      S.slingFlash[i] = Math.max(0, S.slingFlash[i] - dt * 7);
+      S.inlaneFlash[i] = Math.max(0, S.inlaneFlash[i] - dt * 2);
+    }
+    for (i = 0; i < 4; i++) S.targetFlash[i] = Math.max(0, S.targetFlash[i] - dt * 3);
+    S.saucerFlash = Math.max(0, S.saucerFlash - dt * 2);
+    S.multFlash = Math.max(0, S.multFlash - dt);
+    S.plungeAnim = Math.max(0, S.plungeAnim - dt * 5);
+    S.wallSfx -= dt;
+    S.feverTextT += dt;
+    for (i = S.popups.length - 1; i >= 0; i--) {
+      S.popups[i].t += dt;
+      if (S.popups[i].t > 0.9) S.popups.splice(i, 1);
+    }
+    if (S.dmd.length) {
+      S.dmd[0].t += dt;
+      if (S.dmd[0].t > S.dmd[0].dur) S.dmd.shift();
+    }
+    if (S.hitStop > 0) {
+      S.hitStop -= dt;
+      return;
+    }
+    S.phaseT += dt;
+
+    if (S.phase === "bonus") {
+      tickBonus(dt);
+      return;
+    }
+
+    // Flippers.
+    var held;
+    if (demo) held = aiFlippers(dt);
+    else {
+      var inp = g.input;
+      // Mouse / touch: hold the left or right half of the screen to flip
+      // (the plunger lane and right panel charge the plunger instead).
+      var p = g.pointer;
+      var pz = p.down ? (onPlungerZone(p) ? 0 : p.x < W / 2 ? -1 : 1) : 0;
+      held = [inp.left || inp.b || pz < 0, inp.right || inp.c || pz > 0];
+      if (held[0] && !S.heldL) {
+        sfxFlip(true);
+        rotateLanes(-1);
+      }
+      if (held[1] && !S.heldR) {
+        sfxFlip(true);
+        rotateLanes(1);
+      }
+      if ((S.heldL && !held[0]) || (S.heldR && !held[1])) sfxFlip(false);
+      S.heldL = held[0];
+      S.heldR = held[1];
+    }
+
+    // Plunger.
+    var onPlunger = table.ballOnPlunger();
+    if (S.autoLaunch > 0) {
+      S.autoLaunch -= dt;
+      if (S.autoLaunch <= 0 && onPlunger) launch(0.85);
+    } else if (demo) {
+      if (onPlunger && table.liveCount() >= 1) {
+        S.ai.launchT += dt;
+        S.pull = Math.min(S.ai.power, S.ai.launchT / 0.9);
+        if (S.ai.launchT > 1.3) launch(S.ai.power);
+      }
+    } else {
+      var ptr = g.pointer;
+      var hold = g.input.a || g.input.down || g.input.held("start") || (ptr.down && onPlungerZone(ptr));
+      var tap = g.input.pressed("a") || g.input.pressed("down") || g.input.pressed("start") || (ptr.pressed && onPlungerZone(ptr));
+      // Charging needs a fresh press, so the key that started the game never fires the ball.
+      if (onPlunger && tap) S.charging = true;
+      if (onPlunger && S.charging && hold) {
+        S.pull = Math.min(1, S.pull + dt * 1.25);
+        S.plungeTick -= dt;
+        if (S.plungeTick <= 0 && S.pull < 1) {
+          S.plungeTick = 0.07;
+          g.tone({ freq: 200 + S.pull * 500, dur: 0.03, vol: 0.12, type: "square" });
+        }
+      } else if (S.charging) {
+        launch(S.pull);
+      } else if (!onPlunger) {
+        S.pull = 0;
+      }
+    }
+    table.plunger.pull = S.pull;
+
+    // Ball save runs once the ball is in play.
+    var inLane = false;
+    for (i = 0; i < table.balls.length; i++) if (table.inShooter(table.balls[i])) inLane = true;
+    if (S.saveT > 0 && !inLane) S.saveT -= dt;
+    if (S.phase === "serve" && !inLane && table.liveCount() > 0) S.phase = "live";
+    if (S.skill && !inLane) {
+      S.skillT += dt;
+      if (S.skillT > 4) S.skill = false;
+    }
+
+    S.drained = 0;
+    table.step(dt, held[0], held[1]);
+
+    // Drop-target bank reset.
+    if (S.bankT > 0) {
+      S.bankT -= dt;
+      if (S.bankT <= 0) {
+        table.resetTargets();
+        if (!quiet()) g.tone({ freq: 300, to: 600, dur: 0.15, vol: 0.2, type: "square" });
+      }
+    }
+
+    // Stuck-ball safety nudge (never needed in normal play).
+    for (i = 0; i < table.balls.length; i++) {
+      var b = table.balls[i];
+      var slow = b.vx * b.vx + b.vy * b.vy < 36;
+      if (slow && !table.inShooter(b) && table.saucer.ball !== b && !held[0] && !held[1]) {
+        b.still += dt;
+        if (b.still > 2.5) {
+          b.still = 0;
+          b.vy = -260;
+          b.vx = (g.rand() - 0.5) * 220;
+          S.popups.push({ x: tx(b.x), y: b.y - 10, text: "NUDGE", t: 0, color: COL.cyan });
+        }
+      } else b.still = 0;
+    }
+
+    if (S.drained) handleDrain(demo);
+  }
+
+  function onPlungerZone(p) {
+    return !!table.ballOnPlunger() && (p.x > tx(156) || (p.x > tx(150) && p.y > 150));
+  }
+
+  function launch(power) {
+    if (table.launch(Math.max(0.04, power))) {
+      if (!quiet()) {
+        g.noise({ dur: 0.14, vol: 0.32, filter: 1400, to: 400 });
+        g.tone({ freq: 140, to: 420 + power * 300, dur: 0.12, vol: 0.25, type: "triangle" });
+      }
+      S.plungeAnim = 1;
+      if (S.saveArmed) {
+        S.saveArmed = false;
+        S.saveT = 10;
+      }
+    }
+    S.charging = false;
+    S.pull = 0;
+  }
+
+  function handleDrain(demo) {
+    var live = table.liveCount();
+    if (S.feverOn && live <= 1) {
+      S.feverOn = false;
+      S.fever = 0;
+      dmdShow("FEVER", "OVER", 1.4, true);
+    }
+    if (live > 0) return;
+    if (S.saveT > 0) {
+      dmdShow("BALL SAVED", "", 1.6, true);
+      if (!quiet()) sfxArp(784, 3, 5, "triangle");
+      table.serve();
+      S.autoLaunch = 0.7;
+      return;
+    }
+    S.phase = "bonus";
+    S.phaseT = 0;
+    S.bonusTotal = S.bonus * S.mult;
+    S.bonusShown = 0;
+    if (!quiet()) {
+      g.tone({ freq: 330, to: 70, dur: 0.6, vol: 0.3, type: "sawtooth" });
+      g.shake(2, 0.2);
+    }
+    if (!demo) g.flash(COL.pink, 0.2, 0.2);
+  }
+
+  function tickBonus(dt) {
+    var t = S.phaseT;
+    if (t > 0.6 && S.bonusShown < S.bonusTotal) {
+      var stepV = Math.max(10, Math.ceil(S.bonusTotal / 40 / 10) * 10);
+      var before = S.bonusShown;
+      S.bonusShown = Math.min(S.bonusTotal, S.bonusShown + stepV);
+      if (Math.floor(before / (stepV * 2)) !== Math.floor(S.bonusShown / (stepV * 2)) && !quiet()) {
+        g.tone({ freq: 600 + (S.bonusShown / Math.max(1, S.bonusTotal)) * 600, dur: 0.025, vol: 0.12, type: "square" });
+      }
+    }
+    var done = S.bonusShown >= S.bonusTotal && t > 1.4;
+    if (done && t > 2.3) {
+      if (S.demo) S.score += S.bonusTotal;
+      else g.addScore(S.bonusTotal);
+      if (!S.demo && S.ball >= 3) {
+        g.gameOver({ sub: "MULTIPLIER BEST " + S.bestMult + "×" });
+        return;
+      }
+      if (!S.demo) S.ball++;
+      resetBallState();
+      serve();
+      if (!S.demo) dmdShow("BALL " + S.ball, "SHOOT!", 1.6);
+    }
+  }
+
+  // ------------------------------------------------------------------ drawing
+  function drawFlipper(ctx, f, lit) {
+    var a = f.ang;
+    var px = tx(f.x), py = f.y;
+    var t = FT.flipperTip(f);
+    var qx = tx(t.x), qy = t.y;
+    ctx.beginPath();
+    ctx.arc(px, py, f.r0, a + Math.PI / 2, a + Math.PI * 1.5);
+    ctx.arc(qx, qy, f.r1, a - Math.PI / 2, a + Math.PI / 2);
+    ctx.closePath();
+    ctx.fillStyle = lit ? "#ffffff" : "#f6e9ff";
+    ctx.fill();
+    ctx.lineWidth = 1.2;
+    ctx.strokeStyle = COL.pink;
+    ctx.stroke();
+    // Rubber stripe.
+    ctx.lineWidth = 0.8;
+    ctx.strokeStyle = hexA(COL.cyan, 0.9);
+    ctx.beginPath();
+    ctx.moveTo(px + Math.cos(a) * 3, py + Math.sin(a) * 3);
+    ctx.lineTo(qx - Math.cos(a) * 1.5, qy - Math.sin(a) * 1.5);
+    ctx.stroke();
+    ctx.fillStyle = COL.yellow;
+    ctx.beginPath();
+    ctx.arc(px, py, 1.6, 0, Math.PI * 2);
+    ctx.fill();
+  }
+
+  function laneLit(i) {
+    if (S.skill && S.phase === "serve") return Math.floor(g.clock * 6) % 3 === i;
+    if (S.laneFlash[i] > 1) return Math.floor(g.clock * 12) % 2 === 0;
+    return S.lanes[i];
+  }
+
+  function drawTable(ctx) {
+    var i, t = g.clock;
+    var fever = S.feverOn;
+    var rainbow = [COL.pink, COL.yellow, COL.cyan];
+
+    // Fever pulse over the playfield.
+    if (fever) {
+      ctx.save();
+      tablePath(ctx);
+      ctx.clip();
+      ctx.globalAlpha = 0.12 + 0.08 * Math.sin(t * 10);
+      ctx.fillStyle = rainbow[Math.floor(t * 4) % 3];
+      ctx.fillRect(X0, 0, 180, TH);
+      ctx.restore();
+      ctx.globalAlpha = 1;
+    }
+
+    // Lane lamps.
+    for (i = 0; i < 3; i++) {
+      var lx = tx(FT.LANES[i]);
+      if (laneLit(i)) {
+        glow(ctx, glows.cyan, lx, 33, 0.7, 0.9);
+        ctx.fillStyle = "#c9fbff";
+        ctx.beginPath();
+        ctx.arc(lx, 33, 2.6, 0, Math.PI * 2);
+        ctx.fill();
+      }
+      if (S.laneFlash[i] > 0) glow(ctx, glows.white, lx, 33, 0.8, S.laneFlash[i] * 0.6);
+    }
+    // Target arrows.
+    var upCount = 0;
+    for (i = 0; i < 4; i++) if (table.targets[i].on) upCount++;
+    for (i = 0; i < 4; i++) {
+      var on = table.targets[i].on && (upCount > 1 || Math.floor(t * 8) % 2 === 0);
+      if (S.bankT > 0) on = Math.floor(t * 10 + i) % 2 === 0;
+      if (on) {
+        var ax = FT.TARGET_X[i] + 4;
+        arrowShape(ctx, ax, TARGET_ARROW_Y, COL.yellow, "#ffffff");
+        glow(ctx, glows.yellow, tx(ax), TARGET_ARROW_Y, 0.5, 0.45);
+      }
+    }
+    // Multiplier inserts.
+    for (i = 0; i < 4; i++) {
+      var lit = S.mult >= i + 2;
+      if (S.multFlash > 0 && S.mult === i + 2) lit = Math.floor(t * 10) % 2 === 0;
+      if (lit) {
+        insertShape(ctx, MULT_POS[i][0], MULT_POS[i][1], COL.yellow, "#ffffff", (i + 2) + "×", "#3a0a4a");
+        glow(ctx, glows.yellow, tx(MULT_POS[i][0]), MULT_POS[i][1], 0.7, 0.45);
+      }
+    }
+    // Ball-save shield.
+    if (S.saveT > 0 && (S.saveT > 2 || Math.floor(t * 8) % 2 === 0)) {
+      shieldShape(ctx, 83, 230, COL.cyan, "#ffffff");
+      glow(ctx, glows.cyan, tx(83), 230, 0.7, 0.6);
+    }
+    // Inlane flashes.
+    for (i = 0; i < 2; i++) if (S.inlaneFlash[i] > 0) glow(ctx, glows.pink, tx(i ? 143 : 23), 188, 0.8, S.inlaneFlash[i]);
+    // Saucer.
+    var sx = tx(FT.SAUCER.x), sy = FT.SAUCER.y;
+    if (S.feverReady || fever) {
+      var pulse = 0.6 + 0.4 * Math.sin(t * 9);
+      ctx.strokeStyle = fever ? rainbow[Math.floor(t * 8) % 3] : COL.yellow;
+      ctx.lineWidth = 1.5;
+      ctx.beginPath();
+      ctx.arc(sx, sy, 8 + pulse * 2, 0, Math.PI * 2);
+      ctx.stroke();
+      glow(ctx, glows.yellow, sx, sy, 1, 0.5 * pulse);
+      g.text(fever ? "JACKPOT" : "FEVER", sx + 2, sy - 19, { align: "center", color: COL.yellow, outline: COL.ink });
+    }
+    if (S.saucerFlash > 0) glow(ctx, glows.white, sx, sy, 1.2, S.saucerFlash);
+
+    // Drop targets.
+    for (i = 0; i < 4; i++) {
+      var X = tx(FT.TARGET_X[i]);
+      if (table.targets[i].on) {
+        ctx.fillStyle = "#b8860b";
+        ctx.fillRect(X, FT.TARGET_Y - 1.5, FT.TARGET_W, 3.5);
+        ctx.fillStyle = COL.yellow;
+        ctx.fillRect(X, FT.TARGET_Y - 2, FT.TARGET_W, 2.5);
+        ctx.fillStyle = "#fffbe0";
+        ctx.fillRect(X + 1, FT.TARGET_Y - 2, FT.TARGET_W - 2, 0.8);
+        glow(ctx, glows.yellow, X + 4, FT.TARGET_Y, 0.55, 0.35);
+      } else {
+        ctx.fillStyle = "#0a0210";
+        ctx.fillRect(X, FT.TARGET_Y - 1, FT.TARGET_W, 2);
+      }
+      if (S.targetFlash[i] > 0) glow(ctx, glows.white, X + 4, FT.TARGET_Y, 0.9, S.targetFlash[i]);
+    }
+
+    // Sling rubbers.
+    for (i = 0; i < 2; i++) {
+      var s = table.slings[i];
+      var fl = S.slingFlash[i];
+      var mx = (s.a[0] + s.c[0]) / 2, my = (s.a[1] + s.c[1]) / 2;
+      var nx = s.face.nx, ny = s.face.ny;
+      // Make sure the bulge points away from the sling body.
+      var cxs = (s.a[0] + s.b[0] + s.c[0]) / 3, cys = (s.a[1] + s.b[1] + s.c[1]) / 3;
+      if ((mx - cxs) * nx + (my - cys) * ny < 0) {
+        nx = -nx;
+        ny = -ny;
+      }
+      var bulge = fl * 3;
+      ctx.strokeStyle = fl > 0 ? "#ffffff" : "#ffd2ea";
+      ctx.lineWidth = 1.6;
+      ctx.beginPath();
+      ctx.moveTo(tx(s.c[0]), s.c[1]);
+      ctx.quadraticCurveTo(tx(mx + nx * bulge), my + ny * bulge, tx(s.a[0]), s.a[1]);
+      ctx.stroke();
+      if (fl > 0) glow(ctx, glows.pink, tx(mx), my, 1.3, fl);
+    }
+
+    // Bumpers.
+    for (i = 0; i < 3; i++) {
+      var bm = table.bumpers[i];
+      var colName = fever ? ["pink", "yellow", "cyan"][(i + Math.floor(t * 6)) % 3] : i === 2 ? "cyan" : "pink";
+      var bx = tx(bm.x), by = bm.y;
+      glow(ctx, glows[colName], bx, by, 1.4, 0.35 + S.bumperFlash[i] * 0.6);
+      ctx.drawImage(bumperSpr[colName], bx - 14, by - 14, 28, 28);
+      if (S.bumperFlash[i] > 0) {
+        ctx.globalAlpha = S.bumperFlash[i];
+        ctx.drawImage(bumperSpr[colName + "Lit"], bx - 14, by - 14, 28, 28);
+        ctx.globalAlpha = 1;
+      }
+      if (S.bumperRing[i] > 0) {
+        ctx.strokeStyle = hexA(colName === "cyan" ? COL.cyan : colName === "yellow" ? COL.yellow : COL.pink, S.bumperRing[i]);
+        ctx.lineWidth = 1;
+        ctx.beginPath();
+        ctx.arc(bx, by, 12 + (1 - S.bumperRing[i]) * 10, 0, Math.PI * 2);
+        ctx.stroke();
+      }
+    }
+
+    // Plunger.
+    var py = FT.PLUNGER_Y + S.pull * FT.PLUNGER_TRAVEL - S.plungeAnim * 3;
+    var plx = tx(FT.SHOOTER_X);
+    ctx.strokeStyle = "#9aa0b8";
+    ctx.lineWidth = 1;
+    ctx.beginPath();
+    for (var k = 0; k <= 8; k++) {
+      var yy = py + 4 + ((TH - py - 4) * k) / 8;
+      ctx.lineTo(plx + (k % 2 ? 3 : -3), yy);
+    }
+    ctx.stroke();
+    ctx.fillStyle = "#d8dcf0";
+    ctx.fillRect(plx - 1, py, 2, TH - py);
+    ctx.fillStyle = S.charging ? COL.yellow : COL.pink;
+    roundRect(ctx, plx - 5, py, 10, 4, 1.5);
+    ctx.fill();
+    if (S.charging) glow(ctx, glows.yellow, plx, py + 2, 0.9, 0.4 + S.pull * 0.6);
+
+    // Balls.
+    for (i = 0; i < table.balls.length; i++) drawBall(ctx, table.balls[i]);
+
+    // Flippers.
+    var heldL = table.flippers[0].ang < table.flippers[0].rest - 0.01;
+    var heldR = table.flippers[1].ang > table.flippers[1].rest + 0.01;
+    drawFlipper(ctx, table.flippers[0], heldL);
+    drawFlipper(ctx, table.flippers[1], heldR);
+
+    // Score popups.
+    for (i = 0; i < S.popups.length; i++) {
+      var p = S.popups[i];
+      var a = p.t < 0.6 ? 1 : 1 - (p.t - 0.6) / 0.3;
+      g.text(p.text, p.x, p.y - p.t * 14, { align: "center", color: p.color, alpha: a, outline: COL.ink });
+    }
+  }
+
+  function drawBall(ctx, b) {
+    var x = tx(b.x), y = b.y;
+    var sp = Math.sqrt(b.vx * b.vx + b.vy * b.vy);
+    if (sp > 260 && b.trail.length >= 6) {
+      var n = b.trail.length / 2;
+      for (var k = 0; k < n - 1; k++) {
+        var a = ((k + 1) / n) * Math.min(1, (sp - 260) / 400) * 0.5;
+        ctx.globalAlpha = a;
+        ctx.fillStyle = S.feverOn ? COL.pink : COL.cyan;
+        var r = 1.2 + (k / n) * 2.2;
+        ctx.beginPath();
+        ctx.arc(tx(b.trail[k * 2]), b.trail[k * 2 + 1], r, 0, Math.PI * 2);
+        ctx.fill();
+      }
+      ctx.globalAlpha = 1;
+    }
+    ctx.fillStyle = "rgba(0,0,0,0.35)";
+    ctx.beginPath();
+    ctx.arc(x + 1.2, y + 1.8, 4, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.drawImage(ballSpr, snap(x - 5), snap(y - 5), 10, 10);
+  }
+
+  // ---- DMD
+  function dmdText(str, x, y, scale, align, color) {
+    Arcade.text(dmdCtx, str, x, y, { scale: scale || 1, align: align || "center", color: color || COL.dmd });
+  }
+  function fitScale(str) {
+    return Arcade.textWidth(str, 2) <= 86 ? 2 : 1;
+  }
+  function renderDMD() {
+    var d = dmdCtx;
+    var t = g.clock;
+    d.fillStyle = COL.dmdOff;
+    d.fillRect(0, 0, 88, 24);
+    var msg = S.dmd.length ? S.dmd[0] : null;
+    var sc;
+    if (g.state === "title" && !msg) {
+      var cyc = Math.floor(t / 2.6) % 4;
+      if (cyc === 0) {
+        dmdText("FLIPPER", 44, 2, 1);
+        dmdText("FEVER", 44, 10, 2);
+      } else if (cyc === 1) {
+        dmdText("HIGH SCORE", 44, 2, 1);
+        var bs = fmt(g.best);
+        dmdText(bs, 44, fitScale(bs) === 2 ? 10 : 13, fitScale(bs));
+      } else if (cyc === 2) {
+        if (Math.floor(t * 3) % 2 === 0) dmdText("PRESS", 44, 2, 1);
+        dmdText("START", 44, 10, 2);
+      } else {
+        dmdText("TILT NOT", 44, 3, 1);
+        dmdText("INCLUDED", 44, 13, 1);
+      }
+      // Wipe bar.
+      var ph = (t % 2.6) / 2.6;
+      if (ph < 0.08) {
+        d.fillStyle = COL.dmd;
+        d.fillRect(Math.floor((ph / 0.08) * 88), 0, 3, 24);
+      }
+    } else if (g.state === "over" && !msg) {
+      dmdText("GAME OVER", 44, 2, 1);
+      var s2 = fmt(g.score);
+      dmdText(s2, 44, fitScale(s2) === 2 ? 10 : 13, fitScale(s2));
+    } else if (msg) {
+      var blink = msg.t < 0.5 && Math.floor(msg.t * 12) % 2 === 1;
+      if (!blink) {
+        if (msg.l2) {
+          dmdText(msg.l1, 44, 2, 1);
+          sc = fitScale(msg.l2);
+          dmdText(msg.l2, 44, sc === 2 ? 10 : 13, sc);
+        } else {
+          sc = fitScale(msg.l1);
+          dmdText(msg.l1, 44, sc === 2 ? 5 : 9, sc);
+        }
+      }
+      if (msg.t < 0.25) {
+        d.globalAlpha = 1 - msg.t / 0.25;
+        d.fillStyle = COL.dmd;
+        d.fillRect(0, 0, 88, 24);
+        d.globalAlpha = 1;
+      }
+    } else if (S.phase === "bonus") {
+      dmdText("BONUS " + fmt(S.bonus) + " ×" + S.mult, 44, 2, 1);
+      var bv = fmt(S.bonusShown);
+      dmdText(bv, 44, fitScale(bv) === 2 ? 10 : 13, fitScale(bv));
+    } else {
+      dmdText("BALL " + S.ball, 1, 1, 1, "left");
+      dmdText(S.mult + "×", 87, 1, 1, "right");
+      var s1 = fmt(score());
+      sc = fitScale(s1);
+      dmdText(s1, 44, sc === 2 ? 9 : 12, sc);
+      if (table.ballOnPlunger() && S.phase === "serve" && S.autoLaunch <= 0 && !S.demo && Math.floor(t * 2) % 2 === 0) {
+        d.fillStyle = COL.dmdOff;
+        d.fillRect(0, 0, 88, 8);
+        dmdText(g.isTouch ? "HOLD FIRE" : g.gamepad ? "HOLD A" : "HOLD SPACE", 44, 1, 1);
+      }
+    }
+  }
+  function drawDMD(ctx) {
+    renderDMD();
+    var X = 339, Y = 12, w = 132, h = 36;
+    ctx.fillStyle = "#050103";
+    roundRect(ctx, X - 3, Y - 3, w + 6, h + 6, 3);
+    ctx.fill();
+    ctx.strokeStyle = hexA(COL.cyan, 0.6);
+    ctx.lineWidth = 1;
+    ctx.stroke();
+    ctx.drawImage(dmdCanvas, X, Y, w, h);
+    ctx.drawImage(dmdMesh, X, Y, w, h);
+    // Bloom.
+    ctx.save();
+    ctx.imageSmoothingEnabled = true;
+    ctx.globalCompositeOperation = "lighter";
+    ctx.globalAlpha = 0.28;
+    ctx.drawImage(dmdCanvas, X - 2, Y - 2, w + 4, h + 4);
+    ctx.restore();
+  }
+
+  // ---- panels
+  function drawPanels(ctx) {
+    var t = g.clock;
+    var i;
+    // Neon logo with a little flicker.
+    var flick = Math.floor(t * 13) % 37 === 0 ? 0.35 : 1;
+    glow(ctx, glows.cyan, 75, 22, 3.2, 0.32 * flick);
+    glow(ctx, glows.pink, 75, 52, 3.6, 0.42);
+    g.text("FLIPPER", 75, 12, { scale: 3, align: "center", color: flick < 1 ? "#5aa9b8" : "#bff8ff", shadow: "#1b6c80" });
+    g.text("FEVER", 76, 38, { scale: 4, align: "center", color: "#ffd2ea", shadow: COL.pink });
+    var lineA = 0.5 + 0.5 * Math.sin(t * 3);
+    ctx.fillStyle = hexA(COL.pink, 0.4 + lineA * 0.4);
+    ctx.fillRect(16, 73, 118, 1);
+
+    // Balls.
+    for (i = 0; i < 3; i++) {
+      var bx = 64 + i * 14, by = 89;
+      var state = S.demo || g.state === "title" ? 1 : i + 1 < S.ball ? 0 : i + 1 === S.ball ? 2 : 1;
+      if (g.state === "over") state = 0;
+      if (state === 2) glow(ctx, glows.cyan, bx, by, 0.8, 0.6 + 0.3 * Math.sin(t * 6));
+      ctx.globalAlpha = state === 0 ? 0.2 : 1;
+      ctx.drawImage(ballSpr, bx - 5, by - 5, 10, 10);
+      ctx.globalAlpha = 1;
+    }
+
+    // Multiplier lamps.
+    for (i = 0; i < 5; i++) {
+      var mx = 16 + i * 24, my = 114;
+      var on = S.mult >= i + 1;
+      var flash = S.multFlash > 0 && S.mult === i + 1 && Math.floor(t * 10) % 2 === 0;
+      roundRect(ctx, mx, my, 21, 12, 3);
+      ctx.fillStyle = on && !flash ? COL.yellow : "#2a0a33";
+      ctx.fill();
+      ctx.strokeStyle = on ? "#ffffff" : hexA(COL.yellow, 0.35);
+      ctx.lineWidth = 0.75;
+      ctx.stroke();
+      g.text((i + 1) + "×", mx + 11, my + 3, { align: "center", color: on && !flash ? "#3a0a4a" : hexA(COL.yellow, 0.5) });
+      if (on) glow(ctx, glows.yellow, mx + 10, my + 6, 0.8, 0.3);
+    }
+
+    // Fever meter.
+    var pct = S.feverOn ? 100 : S.fever;
+    var label = S.feverOn ? "MULTIBALL!" : S.feverReady ? "READY!" : Math.floor(pct) + "%";
+    var blink = (S.feverOn || S.feverReady) && Math.floor(t * 4) % 2 === 0;
+    g.text(label, 134, 136, { align: "right", color: blink ? "#ffffff" : COL.pink });
+    for (i = 0; i < 10; i++) {
+      var seg = pct >= (i + 1) * 10;
+      var segX = 16 + i * 12;
+      var c = S.feverOn ? [COL.pink, COL.yellow, COL.cyan][(i + Math.floor(t * 10)) % 3] : i < 4 ? COL.cyan : i < 8 ? COL.pink : COL.yellow;
+      ctx.fillStyle = seg ? c : "#2a0a33";
+      ctx.fillRect(segX, 147, 10, 10);
+      if (seg) {
+        ctx.fillStyle = "rgba(255,255,255,0.45)";
+        ctx.fillRect(segX, 147, 10, 2);
+      }
+    }
+    if (pct > 0) glow(ctx, glows.pink, 16 + (pct / 100) * 120, 152, 1, 0.4);
+
+    // Status lamps.
+    var lamps = [
+      ["BALL SAVE", S.saveT > 0 && (S.saveT > 2 || Math.floor(t * 8) % 2 === 0), COL.cyan],
+      ["SKILL SHOT", S.skill && (S.phase === "serve" || Math.floor(t * 8) % 2 === 0), COL.yellow],
+    ];
+    for (i = 0; i < lamps.length; i++) {
+      var lx = 16, ly = 172 + i * 18;
+      var lon = lamps[i][1];
+      roundRect(ctx, lx, ly, 118, 13, 3);
+      ctx.fillStyle = lon ? lamps[i][2] : "#1e0726";
+      ctx.fill();
+      ctx.strokeStyle = hexA(lamps[i][2], lon ? 1 : 0.3);
+      ctx.lineWidth = 0.75;
+      ctx.stroke();
+      g.text(lamps[i][0], 75, ly + 3, { align: "center", color: lon ? COL.ink : hexA(lamps[i][2], 0.45) });
+    }
+
+    // Chase lights around both panels.
+    drawChase(ctx, 4, t, [COL.pink, COL.yellow]);
+    drawChase(ctx, 334, t, [COL.cyan, COL.pink]);
+
+    // Right panel: best + launch meter.
+    g.text(fmt(Math.max(g.best, S.demo ? 0 : g.score)), 346, 70, { scale: 2, color: "#ffffff", shadow: hexA(COL.cyan, 0.8) });
+
+    var showPower = !S.demo && table.ballOnPlunger() && g.state === "play" && S.autoLaunch <= 0;
+    g.text("LAUNCH", 346, 190, { color: showPower ? COL.yellow : hexA(COL.yellow, 0.35) });
+    g.text("SKILL", 346 + FT.SKILL_HI * 120, 190, { align: "right", color: hexA(COL.yellow, showPower ? 0.9 : 0.35) });
+    for (i = 0; i < 12; i++) {
+      var on2 = S.pull * 12 > i;
+      var mid = (i + 0.5) / 12;
+      var skillCell = mid > FT.SKILL_LO && mid < FT.SKILL_HI;
+      ctx.fillStyle = on2 ? (skillCell ? COL.yellow : i < 6 ? COL.cyan : COL.pink) : skillCell ? "#4a3a10" : "#2a0a33";
+      ctx.fillRect(346 + i * 10, 201, 8, 8);
+    }
+    if (showPower && !S.charging && Math.floor(t * 2.5) % 2 === 0) {
+      g.text(g.isTouch ? "HOLD FIRE, RELEASE" : g.gamepad ? "HOLD A, RELEASE" : "HOLD SPACE, RELEASE", 405, 215, { align: "center", color: "#ffffff" });
+    }
+    if (g.isTouch) {
+      g.text("FLIP: SIDE BUTTONS", 405, 238, { align: "center", color: hexA(COL.cyan, 0.7) });
+    } else if (g.gamepad) {
+      g.text("FLIP: LB / RB", 405, 238, { align: "center", color: hexA(COL.cyan, 0.7) });
+    } else {
+      g.text("LEFT  ← OR Z", 346, 232, { color: hexA(COL.cyan, 0.7) });
+      g.text("RIGHT → OR /", 346, 243, { color: hexA(COL.cyan, 0.7) });
+    }
+  }
+
+  function drawChase(ctx, px, t, cols) {
+    var w = 142, h = H - 8, step = 9;
+    var per = 2 * (w + h);
+    var n = Math.floor(per / step);
+    var off = Math.floor(t * 12);
+    for (var i = 0; i < n; i++) {
+      var d = i * step;
+      var x, y;
+      if (d < w) { x = px + d; y = 4; }
+      else if (d < w + h) { x = px + w; y = 4 + (d - w); }
+      else if (d < 2 * w + h) { x = px + w - (d - w - h); y = 4 + h; }
+      else { x = px; y = 4 + h - (d - 2 * w - h); }
+      var on = (i + off) % 4 === 0;
+      ctx.fillStyle = on ? cols[(i >> 2) % cols.length] : "#3a0f44";
+      ctx.fillRect(Math.round(x) - 1, Math.round(y) - 1, 2, 2);
+    }
+  }
+
+  // ------------------------------------------------------------------ run
+  Arcade.run({
+    id: "flipper-fever",
+    title: "Flipper Fever",
+    tagline: "Tilt not included.",
+    accent: "#ff3ea5",
+    width: W,
+    height: H,
+    pixelRatio: PR,
+    bg: "#12051a",
+    touch: "buttons",
+    touchButtons: [
+      { id: "left", label: "FLIP", side: "left" },
+      { id: "right", label: "FLIP" },
+      { id: "a", label: "FIRE" },
+    ],
+    keys: { KeyZ: "left", ShiftLeft: "left", Slash: "right", ShiftRight: "right", Period: "right" },
+    controls: [["← Z", "LEFT FLIPPER"], ["→ /", "RIGHT FLIPPER"], ["SPACE", "LAUNCH"]],
+    customTitle: true,
+
+    init: function (rt) {
+      g = rt;
+      table = new FT.Table({ rand: function () { return g.rand(); }, emit: onEvent });
+      layer = makeLayer();
+      ballSpr = makeBall();
+      bumperSpr.pink = makeBumper(COL.pink, false);
+      bumperSpr.pinkLit = makeBumper(COL.pink, true);
+      bumperSpr.cyan = makeBumper(COL.cyan, false);
+      bumperSpr.cyanLit = makeBumper(COL.cyan, true);
+      bumperSpr.yellow = makeBumper(COL.yellow, false);
+      bumperSpr.yellowLit = makeBumper(COL.yellow, true);
+      glows.pink = makeGlow(COL.pink, 12);
+      glows.cyan = makeGlow(COL.cyan, 12);
+      glows.yellow = makeGlow(COL.yellow, 12);
+      glows.white = makeGlow("#ffffff", 12);
+      makeDMD();
+      startGame(true);
+      window.__flipperFever = { state: function () { return S; }, table: table };
+    },
+    start: function () {
+      startGame(false);
+      S.bestMult = 1;
+    },
+    update: function (rt, dt) {
+      tick(dt, false);
+      if (S.mult > (S.bestMult || 1)) S.bestMult = S.mult;
+    },
+    attract: function (rt, dt) {
+      tick(dt, true);
+    },
+    draw: function (rt, ctx) {
+      ctx.drawImage(layer, 0, 0, W, H);
+      drawTable(ctx);
+      drawPanels(ctx);
+      drawDMD(ctx);
+      if (g.state === "title") {
+        var blink = Math.floor(g.clock * 2.2) % 2 === 0;
+        roundRect(ctx, X0 + 18, 163, 144, 19, 4);
+        ctx.fillStyle = "rgba(10,2,16,0.82)";
+        ctx.fill();
+        ctx.strokeStyle = hexA(COL.pink, blink ? 1 : 0.5);
+        ctx.lineWidth = 1;
+        ctx.stroke();
+        var prompt = g.gamepad ? "PRESS A TO START" : g.isTouch ? "TAP TO START" : "PRESS ENTER TO START";
+        g.text(prompt, X0 + 90, 169, { align: "center", color: blink ? "#ffffff" : "#c890d8", shadow: COL.pink });
+      }
+    },
+  });
+})();
+</script>
+</body>
+</html>
