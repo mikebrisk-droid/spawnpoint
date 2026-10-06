@@ -88,6 +88,28 @@ def C(name, r, depth, loc, m, verts=24, rot=(0, 0, 0), bevel=0.0):
     return _keep(o)
 
 
+def TEXT(name, body, size, center, m, spacing=1.0, width=None, depth=0.0016):
+    """Raised capitals in Blender's built-in font, facing -Y and centred on `center`
+    (cap height ~0.73 x size); shrunk to `width` if wider."""
+    cu = bpy.data.curves.new(name, "FONT")
+    cu.body = body
+    cu.size = size
+    cu.space_character = spacing
+    cu.align_x, cu.align_y = "CENTER", "BOTTOM_BASELINE"
+    cu.extrude = depth / 2
+    cu.resolution_u = 4
+    cu.materials.append(m)
+    o = bpy.data.objects.new(name, cu)
+    bpy.context.scene.collection.objects.link(o)
+    o.rotation_euler = (math.radians(90), 0, 0)
+    bpy.context.view_layer.update()
+    k = min(1.0, width / o.dimensions.x) if width else 1.0
+    o.scale = (k, k, 1.0)
+    x, y, z = center
+    o.location = (x, y - depth / 2, z - 0.365 * size * k)
+    return _keep(o)
+
+
 def S(name, r, loc, m, seg=16, rings=10, scale=(1, 1, 1), rot=(0, 0, 0)):
     o = lib.sphere(name, r, loc, m, segments=seg, rings=rings, scale=scale)
     o.rotation_euler = rot
@@ -1219,8 +1241,9 @@ def build_statue():
     B("ped_reveal", (0.975, 0.775, 0.014), (0, 0, 0.392), bz, bevel=0.002)
     B("ped_cap", (1.08, 0.88, 0.1), (0, 0, 0.45), st, bevel=0.014, seg=2)
     B("ped_plaque", (0.36, 0.008, 0.1), (0, -0.384, 0.26), bz, bevel=0.004, seg=2)
-    B("ped_plaque_line", (0.27, 0.004, 0.008), (0, -0.389, 0.275), dm)
-    B("ped_plaque_line2", (0.19, 0.004, 0.006), (0, -0.389, 0.248), dm)
+    # the hero's name, raised dark letters on the bronze (plaque face at y = -0.388)
+    TEXT("ped_plaque_the", "THE", 0.02, (0, -0.3877, 0.284), dm, spacing=1.6)
+    TEXT("ped_plaque_name", "BRISKINATOR", 0.042, (0, -0.3877, 0.244), dm, spacing=1.15, width=0.3)
     objs.append(finalize("pedestal"))
 
     # ---------------- figure, normalised units (1.0 = 2.0 m), scaled onto the pedestal at the end
@@ -1413,6 +1436,9 @@ def preview_statue(root):
     render_view("statue", "close", (0.9, -2.4, 1.1), (0, 0, 1.6), lens=35, res=(720, 960))
     render_view("statue", "room_angle", (-2.4, -4.2, 0.45), (0, 0, 1.35), lens=30, res=(720, 960))
     render_view("statue", "bust", (0.7, -1.7, 2.0), (0, 0, 1.85), lens=40, res=(720, 720))
+    # the room lights the plaque from the front; the preview rig only backlights it
+    area_light("pv_plaque_key", (0, -0.8, 0.4), (0.5, 0.5), 4, color=(1.0, 0.92, 0.82), rot=(math.radians(90), 0, 0))
+    render_view("statue", "plaque", (0.0, -1.2, 0.3), (0, -0.39, 0.26), lens=70, res=(720, 360))
 
 
 # ======================================================================== main
